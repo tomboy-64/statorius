@@ -562,3 +562,36 @@ fn render_records(ui: &mut egui::Ui, content: &AnswerContent) {
         ui.add(egui::Label::new(record).extend());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elapsed_times_use_two_units_at_most() {
+        for (secs, text) in [
+            (0, "0s ago"),
+            (59, "59s ago"),
+            (60, "1m 0s ago"),
+            (3599, "59m 59s ago"),
+            (3600, "1h 0m ago"),
+            (90_061, "25h 1m ago"),
+        ] {
+            assert_eq!(format_elapsed(Duration::from_secs(secs)), text);
+        }
+    }
+
+    #[test]
+    fn long_records_are_cut_between_characters() {
+        assert_eq!(shorten(&"\u{e4}".repeat(70)), "\u{e4}".repeat(70));
+        assert_eq!(shorten(&"\u{e4}".repeat(71)), format!("{}\u{2026}", "\u{e4}".repeat(70)));
+    }
+
+    #[test]
+    fn failures_do_not_count_into_the_average() {
+        let ms = |n| Some(Duration::from_millis(n));
+        assert_eq!(rolling_average(&[ms(10), None, ms(20)].into()), ms(15));
+        assert_eq!(rolling_average(&[None, None].into()), None);
+        assert_eq!(rolling_average(&VecDeque::new()), None);
+    }
+}

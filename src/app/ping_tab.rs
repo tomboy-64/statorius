@@ -1171,7 +1171,13 @@ fn expand_cidr_v4(base: Ipv4Addr, prefix_len: u8) -> Result<Vec<IpAddr>, String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::test_support::{ListFile, TestApp, test_app};
+    use crate::net::dns_ping::{AnswerContent, DnsReply};
+    use crate::net::dns_query::{DnsAnswer, ResponseFlags};
+    use crate::net::tls::{CertReport, Problem};
+    use crate::state::PingResult;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use crate::app::test_support::{ListFile, Screen, TestApp, test_app};
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -1385,5 +1391,304 @@ mod tests {
         t.app.load_ping_targets("test-there-is-no-such-list");
         assert!(t.app.ping_list_io_message.unwrap().0);
         assert!(t.app.ping_list_load_state.is_none());
+    }
+
+    #[test]
+    fn a_target_is_entered_and_controlled_with_the_mouse() {
+        let mut screen = Screen::new(test_app());
+        screen.write(0, "192.0.2.1");
+        screen.choose(0, "TCP");
+        screen.click_nth("Ping", 1); // after the tab
+        assert!(screen.shows("port") && started(&mut screen).is_empty());
+        screen.write(1, "443");
+        screen.write(2, "3"); // count
+        screen.write(0, "192.0.2.1");
+        screen.press_enter();
+        assert_eq!(started(&mut screen), ["192.0.2.1 TCP/443"]);
+
+        let method = PingMethod::Tcp { port: 443 };
+        let key = method.key(ip("192.0.2.1"), 0);
+        screen.app.state.ensure_target(ip("192.0.2.1"), 0, method, Some(3), Some("web".to_owned()));
+        screen.draw();
+        assert!(screen.shows("TCP/443") && screen.shows("web") && screen.shows("0s ago*"));
+        screen.click("\u{23f9}");
+        assert!(matches!(screen.pings.try_recv(), Ok(WorkerCommand::Stop(k)) if k == key));
+        screen.app.state.set_running(&key, false);
+        screen.draw();
+        screen.click("\u{25b6}");
+        // Resumes with everything it was started with.
+        let Ok(WorkerCommand::Start(r)) = screen.pings.try_recv() else { panic!("not resumed") };
+        assert_eq!((r.method.key(r.target, r.scope), r.count, r.label.as_deref()), (key.clone(), Some(3), Some("web")));
+        screen.click("X");
+        assert!(matches!(screen.pings.try_recv(), Ok(WorkerCommand::Delete(k)) if k == key));
+    }
+
+    #[test]
+    fn the_method_decides_which_fields_are_shown() {
+        let mut screen = Screen::new(test_app());
+        assert!(screen.shows("Payload size:") && !screen.shows("Port:"));
+        for (method, port) in [("UDP", "53"), ("DNS", "53"), ("HTTP", "80")] {
+            screen.choose(0, method);
+            assert!(screen.shows("Port:") && screen.shows(port), "{method}: {:?}", screen.texts());
+        }
+        screen.click("SSL");
+        assert!(screen.app.ping_http_tls && screen.shows("443"));
+        assert!(screen.shows("Path:") && screen.shows("the IP address"));
+        // A hostname target is also the host to ask for.
+        screen.write(0, "www.example.com");
+        assert!(!screen.shows("the IP address"));
+
+        screen.choose(0, "DNS");
+        assert!(screen.shows("Ask for:"));
+        screen.choose(1, "PTR");
+        assert!(screen.app.ping_dns_type == RecordType::PTR && screen.shows("203.0.113.5"));
+        screen.click("TCP");
+        assert!(screen.app.ping_dns_use_tcp);
+    }
+
+    #[test]
+    fn a_hostname_shows_its_lookup_and_turns_red_if_it_fails() {
+        let mut screen = Screen::new(test_app());
+        screen.write(0, "no.example");
+        screen.press_enter();
+        assert!(screen.shows("resolving"));
+        let Ok(DnsCommand::Resolve { respond_to, .. }) = screen.lookups.try_recv() else { panic!("no lookup") };
+        respond_to.send(Err("NXDOMAIN".to_owned())).unwrap();
+        screen.draw();
+        assert!(!screen.shows("resolving"));
+        assert_eq!(screen.color("no.example"), egui::Color32::RED);
+        // Another text is no failure yet.
+        screen.write(0, "yes.example");
+        assert_ne!(screen.color("yes.example"), egui::Color32::RED);
+    }
+
+    #[test]
+    fn target_lists_are_saved_and_opened_with_the_icons() {
+        let file = ListFile::new("clicked.ips");
+        let mut screen = Screen::new(test_app());
+        let icmp = PingMethod::Icmp { payload_size: 56 };
+        screen.app.state.ensure_target(ip("192.0.2.1"), 0, icmp, None, None);
+        screen.click("\u{1F4BE}");
+        screen.write(3, "never.ips");
+        screen.click("Cancel");
+        assert!(!screen.shows("Save as:"));
+        screen.click("\u{1F4BE}");
+        screen.write(3, &file.name);
+        screen.click("Save");
+        assert_eq!(std::fs::read_to_string(&file.path).unwrap().trim(), "192.0.2.1");
+
+        std::fs::write(&file.path, "192.0.2.7\nfe80::1\n").unwrap();
+        screen.click("\u{1F4C1}");
+        assert!(screen.shows("Open:"));
+        screen.click("Cancel");
+        assert!(!screen.shows("Open:"));
+        screen.click("\u{1F4C1}");
+        screen.write(3, &file.name);
+        screen.press_enter();
+        assert_eq!(started(&mut screen), ["192.0.2.7 ICMP"]);
+        // The bad line gets a window that stays until it is closed.
+        assert!(screen.shows("1 entry could not be added:") && screen.shows("fe80::1: "));
+        screen.click("OK");
+        assert!(!screen.shows("could not be added"));
+    }
+
+    const GREEN: egui::Color32 = egui::Color32::from_rgb(60, 170, 60);
+    const RED: egui::Color32 = egui::Color32::from_rgb(210, 60, 60);
+    const AMBER: egui::Color32 = egui::Color32::from_rgb(200, 160, 40);
+    const RTT: Duration = Duration::from_millis(12);
+
+    /// The list with one pinger that got these results.
+    fn list_with(method: PingMethod, results: &[PingResult], cert: Option<CertReport>) -> (Screen, PingKey) {
+        let screen = Screen::new(test_app());
+        let key = method.key(ip("192.0.2.1"), 0);
+        screen.app.state.ensure_target(key.target, 0, method, None, None);
+        if let Some(cert) = cert {
+            screen.app.state.record_certificate(&key, Arc::new(cert));
+        }
+        for result in results {
+            screen.app.state.record_result(&key, result.clone());
+        }
+        let mut screen = screen;
+        screen.draw();
+        (screen, key)
+    }
+
+    fn rejected() -> PingResult {
+        PingResult::Rejected { short: "refused (RST)".to_owned(), detail: "port 9 is closed".to_owned() }
+    }
+
+    #[test]
+    fn every_result_has_its_color_and_explanation() {
+        let tcp = || PingMethod::Tcp { port: 9 };
+        for (result, text, color, tooltip) in [
+            (PingResult::Success(RTT), "12.0ms", GREEN, None),
+            (PingResult::Timeout, "timeout", RED, Some("No reply within the timeout")),
+            (PingResult::Silent, "no reply", AMBER, Some("open or")),
+            (rejected(), "refused (RST)", RED, Some("port 9 is closed")),
+            (PingResult::Error("no socket".to_owned()), "error", RED, Some("no socket")),
+        ] {
+            let (mut screen, _) = list_with(tcp(), &[result], None);
+            assert_eq!(screen.color(text), color, "{text}");
+            if let Some(tooltip) = tooltip {
+                assert!(!screen.shows(tooltip));
+                screen.point_at(text);
+                assert!(screen.shows(tooltip), "{text}: {:?}", screen.texts());
+            }
+        }
+    }
+
+    #[test]
+    fn the_average_sums_up_the_window_and_lists_it_on_hover() {
+        let tcp = || PingMethod::Tcp { port: 9 };
+        for (results, badge) in [
+            (vec![PingResult::Success(Duration::from_millis(10)), PingResult::Success(Duration::from_millis(30))], "20.0ms"),
+            (vec![PingResult::Silent, PingResult::Silent], "no reply"),
+            (vec![PingResult::Timeout, rejected()], "rejected"),
+            (vec![PingResult::Timeout, PingResult::Error("x".to_owned())], "no response"),
+        ] {
+            let (screen, _) = list_with(tcp(), &results, None);
+            let badges = screen.texts().iter().filter(|(t, c)| t == badge && *c == egui::Color32::WHITE).count();
+            assert_eq!(badges, 1, "{badge}: {:?}", screen.texts());
+        }
+        // One answer is enough for an average.
+        let (mut screen, _) = list_with(tcp(), &[PingResult::Success(RTT), rejected()], None);
+        assert_eq!(screen.color("12.0ms"), egui::Color32::WHITE);
+        screen.point_at("12.0ms");
+        assert!(screen.shows("Last 2 ping(s), newest first:") && screen.shows("port 9 is closed"));
+    }
+
+    const DAY: i64 = 24 * 60 * 60;
+
+    /// Expires in half a day more than `days`.
+    fn cert(fingerprint: &str, days: i64, problems: &[Problem]) -> CertReport {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        CertReport {
+            fingerprint: fingerprint.to_owned(),
+            subject: "CN=www.example.com".to_owned(),
+            issuer: "CN=Test CA".to_owned(),
+            names: (1..=7).map(|n| format!("host{n}.example.com")).collect(),
+            not_before: now - 300 * DAY,
+            not_after: now + days * DAY + DAY / 2,
+            problems: problems.to_vec(),
+            ..CertReport::default()
+        }
+    }
+
+    fn https() -> PingMethod {
+        PingMethod::Http { port: 443, request: Arc::new(HttpRequest::new("", "", true).unwrap()) }
+    }
+
+    fn status(code: u16) -> PingResult {
+        PingResult::HttpStatus { rtt: RTT, code, line: format!("HTTP/1.1 {code} Because") }
+    }
+
+    /// Red only without a status code, amber for a certificate that needs a
+    /// look, green if all is fine.
+    #[test]
+    fn ssl_results_have_the_agreed_colors() {
+        for (result, cert, text, color, verdict, verdict_color) in [
+            (status(200), cert("aa", 60, &[]), "200", GREEN, "SSL: valid, 60 days left", GREEN),
+            (status(503), cert("aa", 60, &[]), "503", GREEN, "SSL: valid", GREEN),
+            (status(200), cert("aa", 5, &[]), "200", AMBER, "SSL: valid, 5 days left", AMBER),
+            (status(200), cert("aa", 60, &[Problem::SelfSigned, Problem::WrongName]), "200", AMBER, "SSL: self-signed, wrong name", AMBER),
+            (PingResult::Timeout, cert("aa", 60, &[Problem::Expired]), "none", RED, "SSL: expired", AMBER),
+        ] {
+            let (mut screen, _) = list_with(https(), &[result], Some(cert));
+            assert_eq!(screen.color(&format!("\u{b7} {text}")), color, "{verdict}");
+            assert_eq!(screen.color(verdict), verdict_color, "{verdict}");
+            // All details on hover.
+            screen.point_at(verdict);
+            assert!(screen.shows("CN=Test CA") && screen.shows("host5.example.com and 2 more"));
+        }
+        let (mut screen, _) = list_with(https(), &[status(200)], Some(cert("aa", 5, &[])));
+        screen.point_at("SSL: ");
+        assert!(screen.shows("Issued by an authority this computer trusts") && screen.shows("Expires soon"));
+        let (mut screen, _) = list_with(https(), &[status(200)], Some(cert("aa", 60, &[Problem::Expired])));
+        screen.point_at("SSL: ");
+        assert!(screen.shows("The certificate's validity period is over") && !screen.shows("this computer trusts"));
+        screen.point_at("\u{b7} 200");
+        assert!(screen.shows("HTTP/1.1 200 Because\nSSL certificate: expired"));
+    }
+
+    #[test]
+    fn the_http_history_shows_codes_and_certificates() {
+        let results = [status(200), status(200), status(503), rejected()];
+        let (mut screen, key) = list_with(https(), &results, Some(cert("AA:AA:AA:AA:AA", 60, &[])));
+        let renewed = cert("BB:BB:BB:BB:BB", 90, &[Problem::UnknownIssuer]);
+        screen.app.state.record_certificate(&key, Arc::new(renewed));
+        screen.draw();
+        screen.click("History (2 codes, 2 certificates)");
+        assert!(screen.shows("4 requests, 3 answered, 1 without a status code"));
+        assert!(screen.shows("Timeline, newest first") && screen.shows("Reason"));
+        assert_eq!(screen.color("503"), GREEN);
+        screen.click("SSL certificates (2)");
+        assert!(!screen.shows("Reason") && screen.shows("Issued to"));
+        // The history is newest first, the outcomes are in order of appearance.
+        assert!(screen.shows("AA:AA:AA:AA\u{2026}") && screen.shows("BB:BB:BB:BB\u{2026}"));
+        assert_eq!(screen.color("unknown issuer"), AMBER);
+        screen.click("HTTP codes (2)");
+        assert!(screen.shows("Reason"));
+        // The same button closes it.
+        screen.click("History (2 codes, 2 certificates)");
+        assert!(!screen.shows("Timeline"));
+        // A deleted pinger takes its window along.
+        screen.click("History (2 codes, 2 certificates)");
+        screen.app.state.remove(&key);
+        screen.draw();
+        assert!(!screen.shows("Timeline") && screen.app.ping_history_open.is_empty());
+    }
+
+    fn reply(code: u16, records: &[&str], copies: u32, details: bool) -> DnsReply {
+        let records: Vec<String> = records.iter().map(|r| r.to_string()).collect();
+        let details = details.then(|| DnsAnswer {
+            response_code: "NOERROR".to_owned(),
+            flags: ResponseFlags {
+                authoritative: false,
+                truncated: false,
+                recursion_available: true,
+                authenticated_data: false,
+                checking_disabled: false,
+            },
+            message_size: 61,
+            retried_over_tcp: false,
+            answers: records.clone(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        });
+        DnsReply { rtt: RTT, copies, content: AnswerContent { code, records }, details }
+    }
+
+    fn dns() -> PingMethod {
+        let query = DnsPingQuery::new("example.com", RecordType::A, false).unwrap();
+        PingMethod::Dns { port: 53, query: Arc::new(query) }
+    }
+
+    #[test]
+    fn contradicting_dns_answers_stand_out() {
+        let replies = vec![reply(0, &["192.0.2.80"], 2, true), reply(3, &[], 1, false)];
+        let (mut screen, _) = list_with(dns(), &[PingResult::Dns(Arc::new(replies))], None);
+        assert_eq!(screen.color("NOERROR/NXDOMAIN"), GREEN);
+        assert!(screen.shows("192.0.2.80 | no records"), "{:?}", screen.texts());
+        assert_eq!(screen.color("2 different answers"), AMBER);
+        screen.point_at("NOERROR/NXDOMAIN");
+        for text in ["(received 2 times)", "61 bytes", "status: NXDOMAIN", "could not be decoded"] {
+            assert!(screen.shows(text), "{text}: {:?}", screen.texts());
+        }
+    }
+
+    #[test]
+    fn the_dns_history_shows_answers_and_outages() {
+        let answer = |r: &str| PingResult::Dns(Arc::new(vec![reply(0, &[r], 1, true)]));
+        let results = [answer("192.0.2.80"), answer("192.0.2.81"), PingResult::Timeout];
+        let (mut screen, _) = list_with(dns(), &results, None);
+        // Without an answer there is no code: "timeout · none".
+        assert_eq!(screen.color("\u{b7} none"), RED);
+        screen.click("History (2 answers)");
+        assert!(screen.shows("3 queries, 2 answered, 1 without a DNS response"), "{:?}", screen.texts());
+        for text in ["192.0.2.80", "192.0.2.81"] {
+            let lines = screen.texts().iter().filter(|(t, _)| t == text).count();
+            assert_eq!(lines, 2, "{text} once as a result and once in the timeline");
+        }
+        assert_eq!(screen.color("timeout"), RED);
     }
 }
