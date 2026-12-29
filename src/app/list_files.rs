@@ -38,7 +38,8 @@ fn load_from(directories: &[PathBuf], filename: &str) -> Result<(PathBuf, String
     let first = paths.clone().next().ok_or(NO_DIRECTORY)?;
     let path = paths.find(|p| Path::exists(p)).unwrap_or(first);
     match std::fs::read_to_string(&path) {
-        Ok(contents) => Ok((path, contents)),
+        // Notepad and others on Windows begin a file with a byte order mark.
+        Ok(contents) => Ok((path, contents.trim_start_matches('\u{feff}').to_owned())),
         Err(e) => Err(format!("Failed to open '{}': {e}", path.display())),
     }
 }
@@ -61,6 +62,9 @@ mod tests {
         assert_eq!(save_in(&directories, "old.ips", "192.0.2.2"), Ok(config.join("old.ips")));
         assert_eq!(load_from(&directories, "old.ips"), Ok((config.join("old.ips"), "192.0.2.2".to_owned())));
         assert_eq!(std::fs::read_to_string(program.join("old.ips")).unwrap(), "192.0.2.1");
+
+        std::fs::write(config.join("notepad.ips"), "\u{feff}192.0.2.1\r\n192.0.2.2").unwrap();
+        assert_eq!(load_from(&directories, "notepad.ips").unwrap().1, "192.0.2.1\r\n192.0.2.2");
 
         let error = load_from(&directories, "none.ips").unwrap_err();
         assert!(error.contains(&config.join("none.ips").display().to_string()), "{error}");
