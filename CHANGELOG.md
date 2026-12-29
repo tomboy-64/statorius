@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0-pre6
+
+- L2 mode shows round-trip times below a millisecond, as on most local networks. Before, they were cut to whole milliseconds and showed as 0.
+- L2 mode accepts only VLANs from 1 to 4094 and says so for anything else. Before, a number above 4094 was sent with a wrong tag, and text was silently sent without one.
+
 ## 0.9.0-pre5
 
 - Large sweeps and target lists start all their hosts. Before, a sweep of more than about 100 addresses lost the rest with "Failed to queue".
