@@ -693,7 +693,9 @@ fn dns_file_path(filename: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::test_support::{ListFile, test_app};
+    use crate::app::ActiveTab;
+    use crate::app::test_support::{ListFile, Screen, test_app};
+    use std::time::Duration;
 
     #[test]
     fn servers_are_added_by_address_only_and_once() {
@@ -762,5 +764,159 @@ mod tests {
         };
         assert_eq!((name.as_str(), options.record_type), ("example.com", RecordType::MX));
         assert_eq!(servers, ["192.0.2.53".parse::<IpAddr>().unwrap()]);
+    }
+
+    fn dns_tab() -> Screen {
+        let mut t = test_app();
+        t.app.active_tab = ActiveTab::Dns;
+        // Not the servers of the computer the tests run on.
+        t.app.dns_shared.set(Vec::new());
+        Screen::new(t)
+    }
+
+    #[test]
+    fn servers_are_added_checked_and_removed() {
+        let mut screen = dns_tab();
+        assert!(screen.shows("No DNS servers configured or added yet."));
+        screen.write(0, "dns.example");
+        screen.click("+");
+        assert!(screen.app.dns_add_error.is_some());
+        for server in ["192.0.2.53", "192.0.2.54"] {
+            screen.write(0, server);
+            screen.press_enter();
+        }
+        assert!(screen.app.dns_add_error.is_none());
+        screen.click("192.0.2.53");
+        assert_eq!(selected(&screen.app), ["192.0.2.54"]);
+        screen.click_nth("x", 0);
+        assert!(!screen.shows("192.0.2.53") && screen.shows("192.0.2.54"));
+        assert_eq!(selected(&screen.app), ["192.0.2.54"]);
+    }
+
+    #[test]
+    fn server_lists_are_saved_and_opened_with_the_icons() {
+        let file = ListFile::new("clicked.dns");
+        let mut screen = dns_tab();
+        screen.write(0, "192.0.2.53");
+        screen.press_enter();
+        screen.click("\u{1F4BE}");
+        screen.write(1, &file.name);
+        screen.click("Save");
+        assert_eq!(std::fs::read_to_string(&file.path).unwrap().trim(), "192.0.2.53");
+
+        let mut screen = dns_tab();
+        screen.click("\u{1F4C1}");
+        screen.write(1, &file.name);
+        screen.press_enter();
+        assert_eq!(selected(&screen.app), ["192.0.2.53"]);
+        for icon in ["\u{1F4BE}", "\u{1F4C1}"] {
+            screen.click(icon);
+            screen.click("Cancel");
+            assert!(!screen.shows("Save as:") && !screen.shows("Open:"));
+        }
+    }
+
+    fn answer(code: &str, records: &[&str]) -> DnsAnswer {
+        DnsAnswer {
+            response_code: code.to_owned(),
+            flags: ResponseFlags {
+                authoritative: true,
+                truncated: false,
+                recursion_available: true,
+                authenticated_data: false,
+                checking_disabled: false,
+            },
+            message_size: 77,
+            retried_over_tcp: true,
+            answers: records.iter().map(|r| r.to_string()).collect(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_query_shows_what_each_server_answered() {
+        let mut screen = dns_tab();
+        screen.write(0, "192.0.2.53");
+        screen.press_enter();
+        screen.click("Query");
+        assert!(screen.shows("Enter a name to query"));
+        screen.write(1, "example.com");
+        screen.choose(0, "MX");
+        for option in ["Recursion desired", "TCP", "+dnssec", "+cdflag"] {
+            screen.click(option);
+        }
+        screen.click("Query");
+        assert!(!screen.enabled("Query"));
+        let Ok(DnsCommand::Query { options, respond_to, .. }) = screen.lookups.try_recv() else {
+            panic!("no query")
+        };
+        assert_eq!(options.record_type, RecordType::MX);
+        assert!(!options.recursion_desired && options.use_tcp && options.dnssec_ok && options.checking_disabled);
+        let outcome = |server: &str, result| QueryOutcome {
+            server: server.parse().unwrap(),
+            elapsed: Duration::from_millis(12),
+            result,
+        };
+        let outcomes = vec![
+            outcome("192.0.2.53", Ok(answer("NOERROR", &["example.com. 60 IN MX 10 mail."]))),
+            outcome("192.0.2.54", Err("no reply".to_owned())),
+        ];
+        assert!(respond_to.send(outcomes).is_ok());
+        screen.draw();
+        for text in ["status: NOERROR", "77 bytes", "flags: aa ra", "retried over TCP", "ANSWER", "MX 10 mail."] {
+            assert!(screen.shows(text), "{text}: {:?}", screen.texts());
+        }
+        assert!(!screen.shows("AUTHORITY"), "empty sections are left out");
+        assert_eq!(screen.color("no reply"), egui::Color32::RED);
+        assert!(screen.enabled("Query"));
+
+        // The worker ended without an answer.
+        screen.click("Query");
+        drop(screen.lookups.try_recv());
+        screen.draw();
+        assert!(screen.shows("went away before answering") && screen.enabled("Query"));
+    }
+
+    #[test]
+    fn a_trace_shows_every_hop_and_why_it_ended() {
+        let mut screen = dns_tab();
+        screen.click("+trace");
+        // They have no effect on a trace.
+        assert!(!screen.enabled("Recursion desired") && !screen.enabled("TCP") && !screen.enabled("+cdflag"));
+        screen.write(1, "example.com");
+        screen.press_enter();
+        let Ok(DnsCommand::Trace { name, respond_to, .. }) = screen.lookups.try_recv() else {
+            panic!("no trace")
+        };
+        assert_eq!(name, "example.com");
+        let hop = |server: &str, label: Option<&str>, result| TraceHop {
+            server: server.parse().unwrap(),
+            server_label: label.map(str::to_owned),
+            elapsed: Duration::from_millis(5),
+            result,
+        };
+        let outcome = TraceOutcome {
+            hops: vec![
+                hop("198.41.0.4", Some("a.root-servers.net"), Ok(answer("NOERROR", &[]))),
+                hop("192.0.2.1", None, Err("timed out".to_owned())),
+            ],
+            note: Some("no server left".to_owned()),
+        };
+        assert!(respond_to.send(outcome).is_ok());
+        screen.draw();
+        for text in ["#1  a.root-servers.net (198.41.0.4)", "#2  192.0.2.1", "timed out", "no server left"] {
+            assert!(screen.shows(text), "{text}: {:?}", screen.texts());
+        }
+    }
+
+    #[test]
+    fn all_flags_have_their_short_name() {
+        let mut flags = answer("", &[]).flags;
+        (flags.truncated, flags.authenticated_data, flags.checking_disabled) = (true, true, true);
+        assert_eq!(format_flags(&flags), "aa tc ra ad cd");
+        (flags.authoritative, flags.truncated, flags.recursion_available) = (false, false, false);
+        (flags.authenticated_data, flags.checking_disabled) = (false, false);
+        assert_eq!(format_flags(&flags), "-");
     }
 }

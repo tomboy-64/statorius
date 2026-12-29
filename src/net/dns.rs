@@ -101,7 +101,7 @@ impl SharedDnsServers {
         self.0.lock().unwrap().clone()
     }
 
-    fn set(&self, servers: Vec<IpAddr>) {
+    pub(crate) fn set(&self, servers: Vec<IpAddr>) {
         *self.0.lock().unwrap() = servers;
     }
 }
