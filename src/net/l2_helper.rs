@@ -85,7 +85,12 @@ pub async fn run_l2_helper(endpoint: String) {
         eprintln!("l2-helper: failed to report status to the GUI");
         return;
     }
+    let following =
+        l2_engine::follow_network_changes(ctx, job_tx.clone(), l2_engine::NETWORK_CHECK_INTERVAL);
+    let following = tokio::spawn(following);
     serve(reader, writer, job_tx, dhcp_rx).await;
+    // The engine only ends once nobody can send it jobs anymore.
+    following.abort();
 }
 
 /// Works for the GUI until it says to stop or goes away.

@@ -121,11 +121,20 @@ pub fn same_network_v6((ours, prefix_len): (Ipv6Addr, u8), other: Ipv6Addr) -> b
 pub fn resolve_default_interface() -> Result<InterfaceContext, String> {
     let iface = default_net::get_default_interface()
         .map_err(|e| format!("Could not determine the default network interface: {e}"))?;
+    context_of(iface)
+}
 
+/// The current state of the interface with this name.
+pub fn resolve_interface(name: &str) -> Result<InterfaceContext, String> {
+    let mut interfaces = default_net::get_interfaces().into_iter();
+    context_of(interfaces.find(|iface| iface.name == name).ok_or_else(|| format!("No interface '{name}'"))?)
+}
+
+fn context_of(iface: default_net::Interface) -> Result<InterfaceContext, String> {
     let mac_bytes = iface
         .mac_addr
         .as_ref()
-        .ok_or_else(|| "Default interface has no MAC address".to_owned())?
+        .ok_or_else(|| "The network interface has no MAC address".to_owned())?
         .octets();
     let mac = MacAddr::new(
         mac_bytes[0],
@@ -139,7 +148,7 @@ pub fn resolve_default_interface() -> Result<InterfaceContext, String> {
     let ipv4_net = iface
         .ipv4
         .first()
-        .ok_or_else(|| "Default interface has no IPv4 address".to_owned())?;
+        .ok_or_else(|| "The network interface has no IPv4 address".to_owned())?;
 
     let gateway = iface.gateway.as_ref().and_then(|g| match g.ip_addr {
         std::net::IpAddr::V4(ipv4) => Some(ipv4),
