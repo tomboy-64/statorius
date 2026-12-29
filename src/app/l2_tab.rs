@@ -18,6 +18,8 @@ use super::StatoriusApp;
 #[derive(Clone, PartialEq)]
 pub(super) enum L2InputValidation {
     Invalid,
+    /// The address is fine, but the VLAN field isn't; says why.
+    InvalidVlan(String),
     Checking,
     Duplicate(Vec<String>),
     Clear,
@@ -65,7 +67,13 @@ impl StatoriusApp {
                 self.l2_input_validation = L2InputValidation::Invalid;
             }
             Some(ip) => {
-                let vlan = parse_vlan(&self.l2_pinger_vlan_input);
+                let vlan = match parse_vlan(&self.l2_pinger_vlan_input) {
+                    Ok(vlan) => vlan,
+                    Err(e) => {
+                        self.l2_input_validation = L2InputValidation::InvalidVlan(e);
+                        return;
+                    }
+                };
                 self.l2_input_validation = L2InputValidation::Checking;
                 let (tx, rx) = oneshot::channel();
                 let job = L2JobRequest::CheckDuplicate {
@@ -111,7 +119,13 @@ impl StatoriusApp {
             return;
         }
 
-        let vlan = parse_vlan(&self.l2_pinger_vlan_input);
+        let vlan = match parse_vlan(&self.l2_pinger_vlan_input) {
+            Ok(vlan) => vlan,
+            Err(e) => {
+                self.l2_pinger_error = Some(e);
+                return;
+            }
+        };
         if let Some(v) = vlan {
             if !self.known_vlans.contains(&v) {
                 self.known_vlans.push(v);
@@ -307,14 +321,17 @@ fn parse_ip(s: &str) -> Option<IpAddr> {
     s.trim().parse().ok()
 }
 
-/// Empty VLAN field means "no tag"; anything unparseable is also treated as
-/// "no tag" for now rather than raising a separate validation error.
-fn parse_vlan(s: &str) -> Option<u16> {
+/// Empty VLAN field means "no tag"; anything else has to be a usable VLAN id.
+/// The tag has 12 bits for it, of which 0 means "no VLAN" and 4095 is reserved
+/// (IEEE 802.1Q).
+fn parse_vlan(s: &str) -> Result<Option<u16>, String> {
     let t = s.trim();
     if t.is_empty() {
-        None
-    } else {
-        t.parse::<u16>().ok()
+        return Ok(None);
+    }
+    match t.parse::<u16>() {
+        Ok(vlan @ 1..=4094) => Ok(Some(vlan)),
+        _ => Err(format!("'{t}' isn't a valid VLAN - enter 1 to 4094, or nothing for no VLAN")),
     }
 }
 
@@ -395,6 +412,7 @@ fn render_l2_input_indicator(ui: &mut egui::Ui, validation: &L2InputValidation) 
             egui::Color32::BLACK,
             "Not a valid IPv4/IPv6 address (e.g. 192.168.1.50 or 2001:db8::50)".to_owned(),
         ),
+        L2InputValidation::InvalidVlan(reason) => (egui::Color32::BLACK, reason.clone()),
         L2InputValidation::Checking => (
             egui::Color32::from_rgb(210, 180, 20),
             "Checking whether this IP is already in use...".to_owned(),
@@ -509,7 +527,33 @@ mod tests {
         for bad in ["192.168.1.5", "192.168.1.5/33", "2001:db8::1/129", "192.168.1/24", "/24", "a/b", ""] {
             assert_eq!(parse_cidr(bad), None, "{bad:?}");
         }
-        assert_eq!((parse_vlan(""), parse_vlan(" 12 ")), (None, Some(12)));
+    }
+
+    #[test]
+    fn only_usable_vlans_are_accepted() {
+        assert_eq!(parse_vlan(" "), Ok(None));
+        for (text, vlan) in [("1", 1), (" 12 ", 12), ("4094", 4094)] {
+            assert_eq!(parse_vlan(text), Ok(Some(vlan)));
+        }
+        for bad in ["0", "4095", "5000", "65536", "-1", "abc"] {
+            assert!(parse_vlan(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_bad_vlan_starts_nothing_and_checks_nothing() {
+        let mut t = test_app();
+        t.app.l2_pinger_source_input = "10.0.0.1".to_owned();
+        t.app.l2_pinger_target_input = "10.0.0.2/24".to_owned();
+        t.app.l2_pinger_vlan_input = "5000".to_owned();
+        t.app.submit_l2_pinger();
+        assert!(t.app.l2_pinger_error.as_ref().unwrap().contains("VLAN"));
+        assert!(t.l2_pings.try_recv().is_err());
+        assert!(t.app.known_vlans.is_empty());
+
+        t.app.update_l2_input_validation();
+        assert!(matches!(&t.app.l2_input_validation, L2InputValidation::InvalidVlan(e) if e.contains("5000")));
+        assert!(t.app.l2_input_check_rx.is_none());
     }
 
     #[test]
