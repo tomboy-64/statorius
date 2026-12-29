@@ -80,7 +80,10 @@ pub struct L2PingEntry {
     pub method: L2PingMethod,
     pub phase: L2Phase,
     pub last_result: Option<PingResult>,
+    /// When the target last answered.
     pub last_updated: Option<Instant>,
+    /// When pinging was (re)started, as long as there was no answer.
+    pub started_at: Instant,
     pub attempts: u32,
     pub successes: u32,
     pub history: VecDeque<Option<Duration>>,
@@ -109,6 +112,7 @@ impl L2PingEntry {
             phase: L2Phase::Idle,
             last_result: None,
             last_updated: None,
+            started_at: Instant::now(),
             attempts: 0,
             successes: 0,
             history: VecDeque::with_capacity(HISTORY_LEN),
@@ -147,6 +151,9 @@ impl L2PingerState {
         entry.vlan = vlan;
         entry.timeout = timeout;
         entry.method = method;
+        if entry.successes == 0 {
+            entry.started_at = Instant::now();
+        }
     }
 
     pub(crate) fn set_phase(&self, key: L2PingerKey, phase: L2Phase) {
@@ -176,13 +183,13 @@ impl L2PingerState {
         };
         if sample.is_some() {
             entry.successes += 1;
+            entry.last_updated = Some(Instant::now());
         }
         if entry.history.len() == HISTORY_LEN {
             entry.history.pop_front();
         }
         entry.history.push_back(sample);
         entry.last_result = Some(result);
-        entry.last_updated = Some(Instant::now());
     }
 
     pub(crate) fn set_running(&self, key: L2PingerKey, running: bool) {
@@ -648,5 +655,20 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(state.snapshot().is_empty());
         }
+    }
+
+    #[test]
+    fn since_counts_from_the_last_answer() {
+        let state = L2PingerState::new();
+        let key: L2PingerKey = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        state.ensure_target(key.0, key.1, 24, None, Duration::from_secs(1), L2PingMethod::Icmp);
+        state.record_result(key, PingResult::Timeout);
+        assert_eq!(state.snapshot()[0].last_updated, None);
+        state.record_result(key, PingResult::Success(Duration::from_millis(1)));
+        let answered = state.snapshot()[0].last_updated;
+        assert!(answered.is_some());
+        std::thread::sleep(Duration::from_millis(5));
+        state.record_result(key, PingResult::Timeout);
+        assert_eq!(state.snapshot()[0].last_updated, answered);
     }
 }

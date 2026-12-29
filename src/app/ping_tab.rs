@@ -14,7 +14,7 @@ use crate::state::{PingEntry, PingKey, PingMethod, PingRequest, WorkerCommand, D
 
 use super::dns_tab::QUERY_TYPE_CHOICES;
 use super::widgets::{
-    render_cert_status, render_dns_history, render_dns_result, render_http_history, render_last_code_indicator, render_last_indicator, render_ping_average_indicator, render_since_indicator_pending,
+    render_cert_status, render_dns_history, render_dns_result, render_http_history, render_last_code_indicator, render_last_indicator, render_ping_average_indicator, render_since_indicator,
 };
 use super::{PingMethodChoice, StatoriusApp, list_files};
 
@@ -833,7 +833,7 @@ impl StatoriusApp {
                         } else {
                             render_last_indicator(ui, &entry.last_result);
                         }
-                        render_since_indicator_pending(ui, &entry.last_updated, entry.started_at);
+                        render_since_indicator(ui, &entry.last_updated, entry.started_at);
                         render_ping_average_indicator(ui, &entry.samples, warning.is_some());
                         render_controls(ui, entry, &self.tx, &mut self.ping_history_open);
                         ui.end_row();

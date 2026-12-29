@@ -302,7 +302,7 @@ impl StatoriusApp {
                         });
                         render_l2_phase_indicator(ui, &entry);
                         render_last_indicator(ui, &entry.last_result);
-                        render_since_indicator(ui, &entry.last_updated);
+                        render_since_indicator(ui, &entry.last_updated, entry.started_at);
                         render_average_indicator(ui, &entry.history);
                         render_l2_pinger_controls(ui, &entry, &self.l2_pinger_tx);
                         ui.end_row();

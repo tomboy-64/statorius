@@ -82,30 +82,14 @@ pub(super) fn render_last_code_indicator(
     });
 }
 
-/// Timer showing how long ago the last result was recorded, with second
+/// Timer showing how long ago the last response arrived, with second
 /// precision - refreshed every frame since this reads `Instant::elapsed()`
-/// directly rather than a value cached at receive-time. Shared by both the
-/// plain ping list and the L2 pinger list.
-pub(super) fn render_since_indicator(ui: &mut egui::Ui, last_updated: &Option<Instant>) {
-    match last_updated {
-        None => {
-            ui.colored_label(egui::Color32::GRAY, "...");
-        }
-        Some(instant) => {
-            ui.label(format_elapsed(instant.elapsed()));
-        }
-    }
-}
-
-/// Ping-tab variant of the "Since" timer that never goes blank: once a
-/// response has been recorded it behaves exactly like
-/// `render_since_indicator`; until then it counts up from `started_at` (when
+/// directly rather than a value cached at receive-time. Until there is a
+/// response, it counts up from `started_at` (when
 /// pinging began) and appends a `*` to flag that nothing has answered yet.
 /// The `*` disappears by itself the moment `last_updated` becomes `Some`.
-/// Backend-agnostic - ICMP, TCP, UDP, HTTP and DNS all feed the same
-/// `last_updated`/`started_at` pair. (The L2 list keeps using the plain
-/// version above.)
-pub(super) fn render_since_indicator_pending(
+/// Shared by the plain ping list and the L2 pinger list.
+pub(super) fn render_since_indicator(
     ui: &mut egui::Ui,
     last_updated: &Option<Instant>,
     started_at: Instant,
