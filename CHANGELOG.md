@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0-pre2
+
+- DNS pings in the Ping tab: each attempt sends one query to the target server and shows the response code next to the time (`12.3ms · NOERROR`) and the records it returned. Any DNS response counts as an answer, including NXDOMAIN, REFUSED and SERVFAIL; only getting none is a failure, shown as `none` with the reason (timeout, port unreachable, not DNS, ...).
+- The name (default `example.com`), record type, port (default 53) and UDP or TCP are configurable. Different queries to the same server are separate pingers. A truncated UDP response is completed over TCP.
+- If one query gets several answers that differ, all are shown and the row is marked (`2 different answers`). Responses that say the same, in whatever record order, are one answer; the tooltip tells how often it was received.
+- Each DNS pinger keeps a history until it is deleted, opened with its History button: every different answer with its count, times and when it was last seen, and a timeline of the changes including outages. Record order and TTLs don't count as a change.
+- The Proto column's tooltips no longer show a placeholder box instead of an arrow, which the font doesn't have.
+
 ## 0.9.0-pre1
 
 - HTTP pings in the Ping tab: each attempt opens a new connection, sends a plain-text `GET` and shows the status code next to the time (`12.3ms · 200`). Any status code counts as an answer; only getting none is a failure, shown as `none` with the reason (timeout, refused, connection closed, not HTTP, ...). Redirects are shown, not followed. HTTPS is not supported yet.

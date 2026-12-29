@@ -263,29 +263,26 @@ impl UdpProbeBackend {
     }
 }
 
-impl UdpProbeBackend {
-    /// Maps an I/O error from `send`/`recv` on the connected UDP socket:
-    /// which error kind an ICMP Port Unreachable surfaces as differs by OS
-    /// (`ConnectionRefused` on Linux/macOS, `ConnectionReset` on Windows),
-    /// so both count as the explicit "port unreachable"; other unreachable
-    /// codes map via `classify_unreachable`; anything else is a local error.
-    fn io_failure(&self, e: std::io::Error) -> PingResult {
-        if matches!(
-            e.kind(),
-            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-        ) {
-            return PingResult::Rejected {
-                short: "port unreachable".to_owned(),
-                detail: format!(
-                    "ICMP port unreachable for UDP/{}: host is up, nothing listens there ({e})",
-                    self.port
-                ),
-            };
-        }
-        match classify_unreachable(&e) {
-            Some((short, detail)) => PingResult::Rejected { short, detail },
-            None => PingResult::Error(e.to_string()),
-        }
+/// Maps an I/O error from a UDP socket connected to `port`:
+/// which error kind an ICMP Port Unreachable surfaces as differs by OS
+/// (`ConnectionRefused` on Linux/macOS, `ConnectionReset` on Windows),
+/// so both count as the explicit "port unreachable"; other unreachable
+/// codes map via `classify_unreachable`; anything else is a local error.
+pub(super) fn udp_failure(e: std::io::Error, port: u16) -> PingResult {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+    ) {
+        return PingResult::Rejected {
+            short: "port unreachable".to_owned(),
+            detail: format!(
+                "ICMP port unreachable for UDP/{port}: host is up, nothing listens there ({e})"
+            ),
+        };
+    }
+    match classify_unreachable(&e) {
+        Some((short, detail)) => PingResult::Rejected { short, detail },
+        None => PingResult::Error(e.to_string()),
     }
 }
 
@@ -299,18 +296,18 @@ impl PingBackend for UdpProbeBackend {
             Err(e) => return PingResult::Error(format!("socket bind failed: {e}")),
         };
         if let Err(e) = socket.connect(addr).await {
-            return self.io_failure(e);
+            return udp_failure(e, self.port);
         }
 
         let start = Instant::now();
         if let Err(e) = socket.send(&[]).await {
-            return self.io_failure(e);
+            return udp_failure(e, self.port);
         }
 
         let mut buf = [0u8; 512];
         match timeout(UDP_TIMEOUT, socket.recv(&mut buf)).await {
             Ok(Ok(_n)) => PingResult::Success(start.elapsed()),
-            Ok(Err(e)) => self.io_failure(e),
+            Ok(Err(e)) => udp_failure(e, self.port),
             Err(_) => PingResult::Silent,
         }
     }

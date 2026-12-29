@@ -1,17 +1,20 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use eframe::egui;
+use hickory_resolver::proto::rr::RecordType;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::net::dns::DnsCommand;
+use crate::net::dns_ping::{DnsPingQuery, DEFAULT_DNS_NAME, DEFAULT_DNS_PORT};
 use crate::net::http_ping::{self, HttpRequest, DEFAULT_HTTP_PORT};
 use crate::net::scope;
-use crate::state::{PingEntry, PingMethod, PingRequest, WorkerCommand, DEFAULT_ICMP_PAYLOAD_SIZE};
+use crate::state::{PingEntry, PingKey, PingMethod, PingRequest, WorkerCommand, DEFAULT_ICMP_PAYLOAD_SIZE};
 
+use super::dns_tab::QUERY_TYPE_CHOICES;
 use super::widgets::{
-    render_last_http_indicator, render_last_indicator, render_ping_average_indicator, render_since_indicator_pending,
+    render_dns_history, render_dns_result, render_last_code_indicator, render_last_indicator, render_ping_average_indicator, render_since_indicator_pending,
 };
 use super::{PingMethodChoice, StatoriusApp};
 
@@ -68,8 +71,8 @@ pub(super) struct PingListLoadState {
 impl StatoriusApp {
     /// Builds a `PingMethod` from the Method selector and its associated
     /// port/size field, exactly as currently typed. An empty port defaults
-    /// to `DEFAULT_UDP_PORT` for UDP and `DEFAULT_HTTP_PORT` for HTTP; TCP
-    /// has no such default and errors instead, same as a non-numeric payload
+    /// to `DEFAULT_UDP_PORT` for UDP, `DEFAULT_HTTP_PORT` for HTTP and
+    /// `DEFAULT_DNS_PORT` for DNS; TCP has no such default and errors instead, same as a non-numeric payload
     /// size or port. `hostname` is the target if it is a name rather than an
     /// address; HTTP then asks for that name instead of the Host field's.
     fn current_ping_method(&self, hostname: Option<&str>) -> Result<PingMethod, String> {
@@ -110,6 +113,20 @@ impl StatoriusApp {
                 let host = hostname.unwrap_or(&self.ping_http_host_input);
                 let request = HttpRequest::new(host, &self.ping_http_path_input)?;
                 Ok(PingMethod::Http { port, request: Arc::new(request) })
+            }
+            PingMethodChoice::Dns => {
+                let text = self.ping_port_input.trim();
+                let port: u16 = if text.is_empty() {
+                    DEFAULT_DNS_PORT
+                } else {
+                    text.parse().map_err(|_| format!("'{text}' isn't a valid port number"))?
+                };
+                let query = DnsPingQuery::new(
+                    &self.ping_dns_name_input,
+                    self.ping_dns_type,
+                    self.ping_dns_use_tcp,
+                )?;
+                Ok(PingMethod::Dns { port, query: Arc::new(query) })
             }
         }
     }
@@ -264,7 +281,7 @@ impl StatoriusApp {
 
     /// Checks whether the in-flight hostname lookup (if any) has finished,
     /// and applies its result: on success, every resolved A/AAAA address (ICMP)
-    /// or just one of them (TCP/UDP/HTTP) is started as a ping target immediately (labelled with the hostname,
+    /// or just one of them (TCP/UDP/HTTP/DNS) is started as a ping target immediately (labelled with the hostname,
     /// `target_input` is left untouched); on failure, `dns_failed_for` is
     /// set so the input renders in red until the user edits it. Called once per frame from `ui_ping_tab`, the same way the
     /// L2 tab polls its own duplicate-check oneshot.
@@ -284,7 +301,7 @@ impl StatoriusApp {
                     return;
                 };
 
-                // A TCP/UDP/HTTP ping against a hostname probes one endpoint, not
+                // A TCP/UDP/HTTP/DNS ping against a hostname probes one endpoint, not
                 // every A/AAAA record behind it (a name with several
                 // records would otherwise start several pingers for the one
                 // port the user typed): the first IPv4 address, or the first
@@ -598,12 +615,14 @@ impl StatoriusApp {
                     PingMethodChoice::Tcp => "TCP",
                     PingMethodChoice::Udp => "UDP",
                     PingMethodChoice::Http => "HTTP",
+                    PingMethodChoice::Dns => "DNS",
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Icmp, "ICMP");
                     ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Tcp, "TCP");
                     ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Udp, "UDP");
                     ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Http, "HTTP");
+                    ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Dns, "DNS");
                 });
 
             match self.ping_method_choice {
@@ -647,6 +666,15 @@ impl StatoriusApp {
                     )
                         .on_hover_text(format!("Defaults to {DEFAULT_HTTP_PORT} if left empty."));
                 }
+                PingMethodChoice::Dns => {
+                    ui.label("Port:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ping_port_input)
+                            .desired_width(50.0)
+                            .hint_text(DEFAULT_DNS_PORT.to_string()),
+                    )
+                        .on_hover_text(format!("Defaults to {DEFAULT_DNS_PORT} if left empty."));
+                }
             }
 
             ui.label("Count:");
@@ -662,6 +690,9 @@ impl StatoriusApp {
 
         if self.ping_method_choice == PingMethodChoice::Http {
             self.ui_http_fields(ui);
+        }
+        if self.ping_method_choice == PingMethodChoice::Dns {
+            self.ui_dns_fields(ui);
         }
 
         if let Some(err) = &self.last_error {
@@ -740,6 +771,9 @@ impl StatoriusApp {
         ui.label("Targets:");
         ui.add_space(4.0);
 
+        // Read the worker's shared state directly - this IS the update
+        // mechanism, there is no separate results channel.
+        let entries = self.state.snapshot();
         egui::ScrollArea::vertical().id_salt("ping_scroll").show(ui, |ui| {
             egui::Grid::new("ping_results_grid")
                 .num_columns(6)
@@ -754,24 +788,34 @@ impl StatoriusApp {
                     ui.strong("");
                     ui.end_row();
 
-                    // Read the worker's shared state directly - this IS the
-                    // update mechanism, there is no separate results channel.
-                    for entry in self.state.snapshot() {
+                    for entry in &entries {
                         ui.label(&entry.target_text);
                         ui.label(entry.method.label())
                             .on_hover_text(entry.method.wire_description());
                         if entry.key.http.is_some() {
-                            render_last_http_indicator(ui, &entry.last_result);
+                            render_last_code_indicator(
+                                ui,
+                                &entry.last_result,
+                                "No HTTP status code was received",
+                            );
+                        } else if entry.key.dns.is_some() {
+                            render_last_code_indicator(
+                                ui,
+                                &entry.last_result,
+                                "No DNS response was received",
+                            );
                         } else {
                             render_last_indicator(ui, &entry.last_result);
                         }
                         render_since_indicator_pending(ui, &entry.last_updated, entry.started_at);
                         render_ping_average_indicator(ui, &entry.samples);
-                        render_controls(ui, &entry, &self.tx);
+                        render_controls(ui, entry, &self.tx, &mut self.ping_dns_history_open);
                         ui.end_row();
                     }
                 });
         });
+
+        self.ui_dns_history_windows(ui.ctx(), &entries);
 
         // Error window: only ever shown after a file load finishes with at
         // least one entry that was neither a valid IP nor a resolvable
@@ -854,6 +898,65 @@ impl StatoriusApp {
     }
 }
 
+impl StatoriusApp {
+    /// What a DNS ping asks the server for.
+    fn ui_dns_fields(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Ask for:");
+            let hint = if self.ping_dns_type == RecordType::PTR { "203.0.113.5" } else { DEFAULT_DNS_NAME };
+            ui.add(
+                egui::TextEdit::singleline(&mut self.ping_dns_name_input)
+                    .desired_width(180.0)
+                    .hint_text(hint),
+            )
+                .on_hover_text(format!(
+                    "Name to ask the target, a DNS server, for. Empty = {DEFAULT_DNS_NAME}, \
+                     '.' = the root zone. With type PTR also an IP address. Every response \
+                     counts, also NXDOMAIN or REFUSED - only none at all is a failure."
+                ));
+            egui::ComboBox::from_id_salt("ping_dns_type")
+                .selected_text(self.ping_dns_type.to_string())
+                .show_ui(ui, |ui| {
+                    for ty in QUERY_TYPE_CHOICES {
+                        ui.selectable_value(&mut self.ping_dns_type, *ty, ty.to_string());
+                    }
+                });
+            ui.checkbox(&mut self.ping_dns_use_tcp, "TCP").on_hover_text(
+                "Query over TCP instead of UDP. UDP switches to TCP by itself for a truncated \
+                 response.",
+            );
+        });
+    }
+
+    /// One window per DNS pinger whose History button was pressed.
+    fn ui_dns_history_windows(&mut self, ctx: &egui::Context, entries: &[PingEntry]) {
+        self.ping_dns_history_open.retain(|key| entries.iter().any(|e| e.key == *key));
+        for entry in entries {
+            if !self.ping_dns_history_open.contains(&entry.key) {
+                continue;
+            }
+            let (Some(history), Some(query)) = (&entry.dns_history, &entry.key.dns) else {
+                continue;
+            };
+            let mut open = true;
+            egui::Window::new(format!(
+                "{} {} \u{2013} {}",
+                entry.target_text,
+                entry.method.label(),
+                query.text()
+            ))
+                .id(egui::Id::new(("dns_history", &entry.key)))
+                .default_pos([240.0, 250.0])
+                .default_size([560.0, 320.0])
+                .open(&mut open)
+                .show(ctx, |ui| render_dns_history(ui, history, entry.attempts, entry.successes));
+            if !open {
+                self.ping_dns_history_open.remove(&entry.key);
+            }
+        }
+    }
+}
+
 /// The hostname in the target box, `None` while it is empty or holds IP
 /// addresses or ranges. Only looks at the shape of the text, since it runs
 /// every frame; `submit_ping_target` does the real validation.
@@ -875,8 +978,14 @@ fn hostname_in(input: &str) -> Option<String> {
 /// Stop/play toggle (pauses or resumes this pinger's continuous loop), a
 /// delete ("X") button that tears the pinger down entirely, and - for
 /// targets that came from a hostname - that hostname in parentheses. An HTTP
-/// pinger shows its URL instead.
-fn render_controls(ui: &mut egui::Ui, entry: &PingEntry, tx: &mpsc::Sender<WorkerCommand>) {
+/// pinger shows its URL instead; a DNS pinger additionally its query, the
+/// result and a button that toggles its history window.
+fn render_controls(
+    ui: &mut egui::Ui,
+    entry: &PingEntry,
+    tx: &mpsc::Sender<WorkerCommand>,
+    history_open: &mut BTreeSet<PingKey>,
+) {
     ui.horizontal(|ui| {
         let toggle_symbol = if entry.running { "\u{23f9}" } else { "\u{25b6}" };
         let toggle_hover = if entry.running {
@@ -916,6 +1025,24 @@ fn render_controls(ui: &mut egui::Ui, entry: &PingEntry, tx: &mpsc::Sender<Worke
             }
         } else if let Some(name) = &entry.label {
             ui.label(format!("({name})"));
+        }
+
+        if let (Some(query), Some(history)) = (&entry.key.dns, &entry.dns_history) {
+            let is_open = history_open.contains(&entry.key);
+            let text = match history.different_answers() {
+                0 | 1 => "History".to_owned(),
+                n => format!("History ({n} answers)"),
+            };
+            if ui
+                .add(egui::Button::new(text).small().selected(is_open))
+                .on_hover_text("Show every different result and when it changed")
+                .clicked()
+                && !history_open.remove(&entry.key)
+            {
+                history_open.insert(entry.key.clone());
+            }
+            ui.label(format!("{}:", query.text()));
+            render_dns_result(ui, &entry.last_result);
         }
     });
 }

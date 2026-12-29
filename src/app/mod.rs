@@ -9,7 +9,7 @@ use crate::net::l2::L2Readiness;
 use crate::net::l2_ipc::L2DuplicateOutcomeWire;
 use crate::net::l2_manager::{L2Command, L2JobRequest, L2Status, SharedL2Status};
 use crate::net::l2_pinger::{L2PingMethod, L2PingerCommand, L2PingerState};
-use crate::state::{PingMethod, SharedState, WorkerCommand};
+use crate::state::{PingKey, PingMethod, SharedState, WorkerCommand};
 use hickory_resolver::proto::rr::RecordType;
 
 mod about_tab;
@@ -46,6 +46,7 @@ enum PingMethodChoice {
     Tcp,
     Udp,
     Http,
+    Dns,
 }
 
 pub struct StatoriusApp {
@@ -54,7 +55,7 @@ pub struct StatoriusApp {
     /// see `PingMethodChoice`.
     ping_method_choice: PingMethodChoice,
     /// Shared text field for the port, when `ping_method_choice` is TCP,
-    /// UDP or HTTP - one field reused for all, since only one is ever shown
+    /// UDP, HTTP or DNS - one field reused for all, since only one is ever shown
     /// at a time.
     ping_port_input: String,
     /// Request path for an HTTP ping - empty means `/`.
@@ -63,6 +64,13 @@ pub struct StatoriusApp {
     /// address. Not used when the target is a hostname, which is its own
     /// `Host`.
     ping_http_host_input: String,
+    /// Query of a DNS ping: name (empty means `dns_ping::DEFAULT_DNS_NAME`),
+    /// record type and transport.
+    ping_dns_name_input: String,
+    ping_dns_type: RecordType,
+    ping_dns_use_tcp: bool,
+    /// DNS pingers whose history window is open.
+    ping_dns_history_open: std::collections::BTreeSet<PingKey>,
     /// ICMP payload size in bytes, when `ping_method_choice` is ICMP.
     /// Defaults to `state::DEFAULT_ICMP_PAYLOAD_SIZE` as text.
     ping_icmp_size_input: String,
@@ -278,6 +286,10 @@ impl StatoriusApp {
             ping_port_input: String::new(),
             ping_http_path_input: String::new(),
             ping_http_host_input: String::new(),
+            ping_dns_name_input: String::new(),
+            ping_dns_type: RecordType::A,
+            ping_dns_use_tcp: false,
+            ping_dns_history_open: std::collections::BTreeSet::new(),
             ping_icmp_size_input: crate::state::DEFAULT_ICMP_PAYLOAD_SIZE.to_string(),
             ping_count_input: String::new(),
             tx,

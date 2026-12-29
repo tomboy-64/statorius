@@ -13,7 +13,7 @@ use super::StatoriusApp;
 /// Record types offered in the Query panel's dropdown - the common ones a
 /// network engineer would actually reach for, not every one of the ~35
 /// `RecordType` knows about.
-const QUERY_TYPE_CHOICES: &[RecordType] = &[
+pub(super) const QUERY_TYPE_CHOICES: &[RecordType] = &[
     RecordType::A,
     RecordType::AAAA,
     RecordType::CNAME,
@@ -614,10 +614,10 @@ fn render_trace_hop(ui: &mut egui::Ui, hop_number: usize, hop: &TraceHop) {
     });
 }
 
-/// Shared by both a plain query outcome and a trace hop: the status/flags
+/// Shared by a plain query outcome, a trace hop and the Ping tab's DNS pingers: the status/flags
 /// line, then the answer/authority/additional sections, each record
 /// already formatted dig-style by `dns_query::to_dns_answer`.
-fn render_dns_answer(ui: &mut egui::Ui, answer: &DnsAnswer) {
+pub(super) fn render_dns_answer(ui: &mut egui::Ui, answer: &DnsAnswer) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(format!("status: {}", answer.response_code)).strong());
         ui.label(format!("{} bytes", answer.message_size));

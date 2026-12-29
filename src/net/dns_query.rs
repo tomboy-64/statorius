@@ -467,7 +467,7 @@ fn glue_address(record: &Record, ns_names: &[Name]) -> Option<(IpAddr, Option<St
 /// `Name::from_ascii`, except for PTR: typing a literal IP address
 /// implements a reverse lookup (dig's `-x` convenience) rather than making
 /// the user spell out `...in-addr.arpa.`/`...ip6.arpa.` by hand.
-fn parse_query_name(input: &str, record_type: RecordType) -> Result<Name, String> {
+pub(super) fn parse_query_name(input: &str, record_type: RecordType) -> Result<Name, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("Enter a name to query".to_owned());
@@ -538,7 +538,7 @@ async fn send_query_to_server(
 /// `+dnssec` is checked) so a UDP response can exceed the pre-EDNS 512
 /// byte ceiling before this needs to fall back to TCP - see
 /// `EDNS_MAX_PAYLOAD`.
-fn build_query_message(name: &Name, options: QueryOptions) -> Message {
+pub(super) fn build_query_message(name: &Name, options: QueryOptions) -> Message {
     let mut msg = Message::query();
     msg.metadata.recursion_desired = options.recursion_desired;
     msg.metadata.checking_disabled = options.checking_disabled;
@@ -622,7 +622,7 @@ async fn send_tcp(server: IpAddr, wire: &[u8], timeout: Duration) -> Result<Vec<
 /// rdata correctly (an MX's priority and exchange, a TXT's quoted string,
 /// an SOA's five fields, ...), so there's no per-type formatting to
 /// maintain here.
-fn to_dns_answer(response: &Message, message_size: usize, retried_over_tcp: bool) -> DnsAnswer {
+pub(super) fn to_dns_answer(response: &Message, message_size: usize, retried_over_tcp: bool) -> DnsAnswer {
     DnsAnswer {
         response_code: response_code_label(response.metadata.response_code),
         flags: ResponseFlags {
@@ -645,7 +645,7 @@ fn to_dns_answer(response: &Message, message_size: usize, retried_over_tcp: bool
 /// "Non-Existent Domain") - this is what the value is actually called in
 /// every RFC, BIND log line, and `dig` transcript, so it's what a network
 /// engineer will recognize here too.
-fn response_code_label(code: ResponseCode) -> String {
+pub(super) fn response_code_label(code: ResponseCode) -> String {
     match code {
         ResponseCode::NoError => "NOERROR".to_owned(),
         ResponseCode::FormErr => "FORMERR".to_owned(),

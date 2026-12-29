@@ -2,7 +2,11 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use eframe::egui;
 
+use crate::net::dns_history::{DnsHistory, Entry, Outcome, MAX_ENTRIES, MAX_OUTCOMES};
+use crate::net::dns_ping::{AnswerContent, DnsReply};
 use crate::state::PingResult;
+
+use super::dns_tab::render_dns_answer;
 
 const GREEN: egui::Color32 = egui::Color32::from_rgb(60, 170, 60);
 const RED: egui::Color32 = egui::Color32::from_rgb(210, 60, 60);
@@ -25,6 +29,11 @@ pub(super) fn render_last_indicator(ui: &mut egui::Ui, last_result: &Option<Ping
         Some(PingResult::HttpStatus { rtt, code, line }) => {
             ui.colored_label(GREEN, format!("{rtt:.1?} \u{b7} {code}")).on_hover_text(line.as_str());
         }
+        Some(PingResult::Dns(replies)) => {
+            let rtt = replies.first().map(|r| r.rtt).unwrap_or_default();
+            ui.colored_label(GREEN, format!("{rtt:.1?} \u{b7} {}", dns_codes(replies)))
+                .on_hover_ui(|ui| render_dns_replies(ui, replies));
+        }
         Some(PingResult::Timeout) => {
             ui.colored_label(RED, "timeout")
                 .on_hover_text("No reply within the timeout (probe or answer lost, or filtered)");
@@ -46,15 +55,20 @@ pub(super) fn render_last_indicator(ui: &mut egui::Ui, last_result: &Option<Ping
     }
 }
 
-/// Ping-tab variant of the "last" indicator for HTTP pingers: a failure's
-/// reason is followed by `none` in the place of the status code.
-pub(super) fn render_last_http_indicator(ui: &mut egui::Ui, last_result: &Option<PingResult>) {
+/// Ping-tab variant of the "last" indicator for pingers that expect a code
+/// (HTTP, DNS): a failure's reason is followed by `none` in the place of the
+/// code, explained by `none_hover`.
+pub(super) fn render_last_code_indicator(
+    ui: &mut egui::Ui,
+    last_result: &Option<PingResult>,
+    none_hover: &str,
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         render_last_indicator(ui, last_result);
         if last_result.as_ref().is_some_and(|r| r.rtt().is_none()) {
             ui.colored_label(RED, " \u{b7} none")
-                .on_hover_text("No HTTP status code was received");
+                .on_hover_text(none_hover);
         }
     });
 }
@@ -79,7 +93,7 @@ pub(super) fn render_since_indicator(ui: &mut egui::Ui, last_updated: &Option<In
 /// `render_since_indicator`; until then it counts up from `started_at` (when
 /// pinging began) and appends a `*` to flag that nothing has answered yet.
 /// The `*` disappears by itself the moment `last_updated` becomes `Some`.
-/// Backend-agnostic - ICMP, TCP, UDP and HTTP all feed the same
+/// Backend-agnostic - ICMP, TCP, UDP, HTTP and DNS all feed the same
 /// `last_updated`/`started_at` pair. (The L2 list keeps using the plain
 /// version above.)
 pub(super) fn render_since_indicator_pending(
@@ -214,6 +228,10 @@ pub(super) fn render_ping_average_indicator(ui: &mut egui::Ui, samples: &VecDequ
                 PingResult::HttpStatus { rtt, line, .. } => {
                     ui.colored_label(GREEN, format!("{rtt:.1?} \u{b7} {line}"));
                 }
+                PingResult::Dns(replies) => {
+                    let rtt = replies.first().map(|r| r.rtt).unwrap_or_default();
+                    ui.colored_label(GREEN, format!("{rtt:.1?} \u{b7} {}", dns_codes(replies)));
+                }
                 PingResult::Timeout => {
                     ui.colored_label(RED, "timeout");
                 }
@@ -229,4 +247,167 @@ pub(super) fn render_ping_average_indicator(ui: &mut egui::Ui, samples: &VecDequ
             }
         }
     });
+}
+
+/// The response codes of one query's responses, each once: normally one,
+/// `NOERROR/NXDOMAIN` if they contradict each other.
+fn dns_codes(replies: &[DnsReply]) -> String {
+    let mut codes: Vec<String> = Vec::new();
+    for reply in replies {
+        let code = reply.content.code_label();
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    codes.join("/")
+}
+
+/// Every different answer to one query in full, as in the DNS tab's Query panel.
+fn render_dns_replies(ui: &mut egui::Ui, replies: &[DnsReply]) {
+    if replies.len() > 1 {
+        ui.colored_label(AMBER, format!("{} different answers to one query, in order of arrival:", replies.len()));
+    }
+    for (index, reply) in replies.iter().enumerate() {
+        if index > 0 {
+            ui.separator();
+        }
+        ui.horizontal(|ui| {
+            ui.strong(format!("{:.1?}", reply.rtt));
+            if reply.copies > 1 {
+                ui.label(format!("(received {} times)", reply.copies));
+            }
+        });
+        match &reply.details {
+            Some(answer) => render_dns_answer(ui, answer),
+            None => {
+                ui.label(format!("status: {}", reply.content.code_label()));
+                ui.label("The rest of the response could not be decoded");
+            }
+        }
+    }
+}
+
+/// The result of a DNS pinger's last query for the list: its records, or
+/// that there are none. Shows nothing after a failure, which the "Last"
+/// column explains.
+pub(super) fn render_dns_result(ui: &mut egui::Ui, last_result: &Option<PingResult>) {
+    const SHOWN_RECORDS: usize = 2;
+    let Some(PingResult::Dns(replies)) = last_result else {
+        return;
+    };
+    let mut results: Vec<String> = Vec::new();
+    for reply in replies.iter() {
+        let text = reply.content.summary(SHOWN_RECORDS).unwrap_or_else(|| "no records".to_owned());
+        if !results.contains(&text) {
+            results.push(text);
+        }
+    }
+    ui.label(shorten(&results.join(" | ")))
+        .on_hover_ui(|ui| render_dns_replies(ui, replies));
+    if replies.len() > 1 {
+        ui.colored_label(AMBER, format!("{} different answers", replies.len())).on_hover_text(
+            "This one query got several answers that contradict each other. That can mean \
+             that something on the path injects forged ones.",
+        );
+    }
+}
+
+/// Keeps a long record (TXT, DNSKEY, ...) from stretching the list.
+fn shorten(text: &str) -> String {
+    const MAX_CHARS: usize = 70;
+    match text.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}\u{2026}", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// Contents of a DNS pinger's history window: each different outcome with
+/// how often it occurred, then the timeline of changes.
+pub(super) fn render_dns_history(ui: &mut egui::Ui, history: &DnsHistory, attempts: u32, successes: u32) {
+    ui.label(format!(
+        "{attempts} queries, {successes} answered, {} without a DNS response",
+        attempts.saturating_sub(successes)
+    ));
+    if history.timeline.is_empty() {
+        return;
+    }
+    egui::ScrollArea::both().show(ui, |ui| {
+        ui.add_space(4.0);
+        ui.strong("Different results").on_hover_text(format!(
+            "The order of the records and their TTLs are ignored. Keeps the {MAX_OUTCOMES} most \
+             recently seen."
+        ));
+        history_grid(ui, "outcomes", "Last seen", history.outcomes.iter(), |e| {
+            format_elapsed(e.last.elapsed())
+        });
+        ui.add_space(8.0);
+        ui.strong("Timeline, newest first").on_hover_text(format!(
+            "Consecutive equal answers are one line. Keeps the last {MAX_ENTRIES} lines."
+        ));
+        history_grid(ui, "timeline", "From \u{2013} to", history.timeline.iter().rev(), |e| {
+            if e.attempts == 1 {
+                format_elapsed(e.first.elapsed())
+            } else {
+                format!("{} \u{2013} {}", format_elapsed(e.first.elapsed()), format_elapsed(e.last.elapsed()))
+            }
+        });
+    });
+}
+
+fn history_grid<'a>(
+    ui: &mut egui::Ui,
+    id: &str,
+    when_title: &str,
+    entries: impl Iterator<Item = &'a Entry>,
+    when: impl Fn(&Entry) -> String,
+) {
+    egui::Grid::new(id).num_columns(5).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+        for title in [when_title, "Count", "Time", "Code", "Result"] {
+            ui.strong(title);
+        }
+        ui.end_row();
+        for entry in entries {
+            ui.label(when(entry));
+            ui.label(entry.attempts.to_string());
+            ui.label(match entry.rtt {
+                Some((min, max)) if min == max => format!("{min:.1?}"),
+                Some((min, max)) => format!("{min:.1?} \u{2013} {max:.1?}"),
+                None => "-".to_owned(),
+            });
+            match &entry.outcome {
+                Outcome::Answered(contents) => {
+                    ui.vertical(|ui| {
+                        for content in contents {
+                            let code = egui::RichText::new(content.code_label()).color(GREEN);
+                            ui.add(egui::Label::new(code).extend())
+                                .on_hover_text(format!("Response code {}", content.code));
+                            // Keeps each code level with its first record.
+                            for _ in 1..content.records.len() {
+                                ui.label("");
+                            }
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        for content in contents {
+                            render_records(ui, content);
+                        }
+                    });
+                }
+                Outcome::None(reason) => {
+                    ui.colored_label(RED, "none").on_hover_text("No DNS response was received");
+                    ui.colored_label(RED, reason);
+                }
+            }
+            ui.end_row();
+        }
+    });
+}
+
+fn render_records(ui: &mut egui::Ui, content: &AnswerContent) {
+    if content.records.is_empty() {
+        ui.weak("no records");
+    }
+    for record in &content.records {
+        ui.add(egui::Label::new(record).extend());
+    }
 }

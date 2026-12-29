@@ -4,6 +4,8 @@ mod dhcp_sniffer;
 pub(crate) mod dhcpv6;
 pub(crate) mod dhcp_state;
 pub(crate) mod dns;
+pub(crate) mod dns_history;
+pub(crate) mod dns_ping;
 pub(crate) mod dns_query;
 pub(crate) mod http_ping;
 mod l2_engine;
@@ -25,6 +27,7 @@ use surge_ping::{Client, Config, PingIdentifier, ICMP};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use dns_ping::DnsBackend;
 use http_ping::HttpBackend;
 use backend::{IcmpSocketBackend, PingBackend, TcpConnectBackend, UdpProbeBackend};
 use crate::state::{PingKey, PingMethod, PingResult, SharedState, WorkerCommand};
@@ -77,7 +80,7 @@ pub async fn ping_worker(mut rx: mpsc::Receiver<WorkerCommand>, state: SharedSta
             WorkerCommand::Start(request) => {
                 let target = request.target;
                 // One loop per `PingKey`: the same address
-                // can run ICMP, TCP, UDP and HTTP side by side.
+                // can run ICMP, TCP, UDP, HTTP and DNS side by side.
                 let key = request.method.key(target, request.scope);
 
                 // Re-starting an already-running pinger (same key) replaces
@@ -133,6 +136,9 @@ pub async fn ping_worker(mut rx: mpsc::Receiver<WorkerCommand>, state: SharedSta
                     PingMethod::Http { port, request: http } => {
                         Box::new(HttpBackend::new(*port, request.scope, (**http).clone()))
                     }
+                    PingMethod::Dns { port, query } => {
+                        Box::new(DnsBackend::new(*port, request.scope, (**query).clone()))
+                    }
                 };
 
                 let stop_flag = Arc::new(AtomicBool::new(false));
@@ -175,7 +181,7 @@ pub async fn ping_worker(mut rx: mpsc::Receiver<WorkerCommand>, state: SharedSta
 /// (if `count` is `Some`) until that many attempts have completed - ping,
 /// record the result, wait out `PING_INTERVAL` (checking `stop_flag`
 /// periodically), repeat. Entirely backend-agnostic - it doesn't know or care
-/// whether `backend` is an ICMP/TCP/UDP/HTTP socket or a raw-L2 impl.
+/// whether `backend` is an ICMP/TCP/UDP/HTTP/DNS socket or a raw-L2 impl.
 async fn run_continuous_ping(
     key: PingKey,
     mut backend: Box<dyn PingBackend>,

@@ -3,6 +3,8 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::net::dns_history::DnsHistory;
+use crate::net::dns_ping::{DnsPingQuery, DnsReply};
 use crate::net::http_ping::HttpRequest;
 
 /// How many recent samples we keep per target, for both the rolling average
@@ -29,6 +31,8 @@ pub enum PingMethod {
     /// A plain-text HTTP `GET`; any status code is a success - see
     /// `net::http_ping`. TLS is not supported.
     Http { port: u16, request: Arc<HttpRequest> },
+    /// A DNS query; any DNS response is a success - see `net::dns_ping`.
+    Dns { port: u16, query: Arc<DnsPingQuery> },
 }
 
 /// Which protocol a plain ping uses - the part of `PingMethod` that decides
@@ -39,11 +43,12 @@ pub enum PingProto {
     Tcp,
     Udp,
     Http,
+    Dns,
 }
 
 /// Identity of one pinger: target address (+ interface for a link-local IPv6
-/// address) + protocol (+ port, `0` for ICMP; + host name and path for HTTP). The same address
-/// can therefore have an ICMP, a TCP and a UDP pinger side by side, and e.g.
+/// address) + protocol (+ port, `0` for ICMP; + host name and path for HTTP, + query
+/// for DNS). The same address can therefore have an ICMP, a TCP and a UDP pinger side by side, and e.g.
 /// TCP/22 next to TCP/443; (re)starting with an identical key restarts that
 /// pinger instead of adding another.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -57,6 +62,9 @@ pub struct PingKey {
     /// HTTP only: virtual hosts share an address and port, so what is asked
     /// for tells pingers apart as well.
     pub http: Option<Arc<HttpRequest>>,
+    /// DNS only: what is asked, so one server can be pinged with several
+    /// queries.
+    pub dns: Option<Arc<DnsPingQuery>>,
 }
 
 impl PingMethod {
@@ -66,6 +74,7 @@ impl PingMethod {
             PingMethod::Tcp { .. } => PingProto::Tcp,
             PingMethod::Udp { .. } => PingProto::Udp,
             PingMethod::Http { .. } => PingProto::Http,
+            PingMethod::Dns { .. } => PingProto::Dns,
         }
     }
 
@@ -74,37 +83,53 @@ impl PingMethod {
             PingMethod::Icmp { .. } => 0,
             PingMethod::Tcp { port }
             | PingMethod::Udp { port }
-            | PingMethod::Http { port, .. } => *port,
+            | PingMethod::Http { port, .. }
+            | PingMethod::Dns { port, .. } => *port,
         };
         let http = match self {
             PingMethod::Http { request, .. } => Some(request.clone()),
             _ => None,
         };
-        PingKey { target, scope, proto: self.proto(), port, http }
+        let dns = match self {
+            PingMethod::Dns { query, .. } => Some(query.clone()),
+            _ => None,
+        };
+        PingKey { target, scope, proto: self.proto(), port, http, dns }
     }
 
-    /// Short label for the list: `ICMP`, `TCP/443`, `UDP/53`, `HTTP/80`.
+    /// Short label for the list: `ICMP`, `TCP/443`, `UDP/53`, `HTTP/80`,
+    /// `DNS/53`, `DNS/53 TCP`.
     pub fn label(&self) -> String {
         match self {
             PingMethod::Icmp { .. } => "ICMP".to_owned(),
             PingMethod::Tcp { port } => format!("TCP/{port}"),
             PingMethod::Udp { port } => format!("UDP/{port}"),
             PingMethod::Http { port, .. } => format!("HTTP/{port}"),
+            PingMethod::Dns { port, query } if query.use_tcp() => format!("DNS/{port} TCP"),
+            PingMethod::Dns { port, .. } => format!("DNS/{port}"),
         }
     }
 
     /// What one attempt actually puts on the wire - shown as a tooltip.
     pub fn wire_description(&self) -> &'static str {
         match self {
-            PingMethod::Icmp { .. } => "ICMP echo request \u{2192} echo reply",
-            PingMethod::Tcp { .. } => "TCP SYN \u{2192} SYN/ACK (open) or RST (closed)",
+            PingMethod::Icmp { .. } => "ICMP echo request -> echo reply",
+            PingMethod::Tcp { .. } => "TCP SYN -> SYN/ACK (open) or RST (closed)",
             PingMethod::Udp { .. } => {
-                "Empty UDP datagram \u{2192} reply (open) or ICMP port unreachable (closed); \
+                "Empty UDP datagram -> reply (open) or ICMP port unreachable (closed); \
                  silence = open or filtered"
             }
             PingMethod::Http { .. } => {
-                "New TCP connection + HTTP GET \u{2192} status code. The time runs from the \
+                "New TCP connection + HTTP GET -> status code. The time runs from the \
                  connection attempt to the status line; redirects are not followed."
+            }
+            PingMethod::Dns { query, .. } if query.use_tcp() => {
+                "New TCP connection + DNS query -> response code and records. The time \
+                 runs from the connection attempt to the response."
+            }
+            PingMethod::Dns { .. } => {
+                "DNS query over UDP -> response code and records; every different \
+                 answer to the query is shown. A truncated response is completed over TCP."
             }
         }
     }
@@ -132,7 +157,10 @@ pub enum PingResult {
     /// HTTP only: a status code came back. Always a success, whatever the
     /// code is. `line` is the status line as received.
     HttpStatus { rtt: Duration, code: u16, line: String },
-    /// Nothing came back within the timeout (ICMP/TCP: probe or answer
+    /// DNS only: the different answers to one query in order of arrival, at least
+    /// one. Always a success, whatever they say.
+    Dns(Arc<Vec<DnsReply>>),
+    /// Nothing came back within the timeout (ICMP/TCP/DNS: probe or answer
     /// lost, or silently filtered).
     Timeout,
     /// UDP only: no reply at all. Not a failure - an open UDP port that
@@ -152,6 +180,7 @@ impl PingResult {
     pub fn rtt(&self) -> Option<Duration> {
         match self {
             PingResult::Success(rtt) | PingResult::HttpStatus { rtt, .. } => Some(*rtt),
+            PingResult::Dns(replies) => replies.first().map(|r| r.rtt),
             _ => None,
         }
     }
@@ -187,6 +216,9 @@ pub struct PingEntry {
     /// Most recent outcomes, oldest at the front, newest at the back, capped
     /// at `HISTORY_LEN`.
     pub samples: VecDeque<PingResult>,
+    /// DNS only: all answers so far. Behind an `Arc` because the UI clones
+    /// every entry each frame.
+    pub dns_history: Option<Arc<DnsHistory>>,
     /// Whether the continuous ping loop for this target is currently active -
     /// `false` both when the user paused it and when it ran out its `count`
     /// on its own; either way, resuming starts a fresh `count`-sized run.
@@ -214,6 +246,7 @@ impl PingEntry {
         count: Option<u32>,
         label: Option<String>,
     ) -> Self {
+        let dns_history = matches!(method, PingMethod::Dns { .. }).then(Arc::default);
         Self {
             key: method.key(target, scope),
             target,
@@ -225,6 +258,7 @@ impl PingEntry {
             attempts: 0,
             successes: 0,
             samples: VecDeque::with_capacity(HISTORY_LEN),
+            dns_history,
             running: true,
             count,
             label,
@@ -299,6 +333,9 @@ impl SharedState {
             entry.last_updated = Some(Instant::now());
         }
 
+        if let Some(history) = &mut entry.dns_history {
+            Arc::make_mut(history).record(&result);
+        }
         if entry.samples.len() == HISTORY_LEN {
             entry.samples.pop_front();
         }
@@ -388,6 +425,35 @@ mod tests {
         st.record_result(&key, PingResult::HttpStatus { rtt, code: 503, line: String::new() });
         let snap = st.snapshot();
         assert_eq!(snap.iter().filter(|e| e.successes == 1).count(), 1);
+    }
+
+    #[test]
+    fn dns_pingers_are_told_apart_by_query_and_keep_a_history() {
+        use hickory_resolver::proto::rr::RecordType;
+        let st = SharedState::new();
+        let dns = |name: &str, ty, tcp| PingMethod::Dns {
+            port: 53,
+            query: Arc::new(DnsPingQuery::new(name, ty, tcp).unwrap()),
+        };
+        let method = dns("a.example", RecordType::A, false);
+        st.ensure_target(IP, 0, method.clone(), None, None);
+        st.ensure_target(IP, 0, dns("A.example.", RecordType::A, false), None, None);
+        st.ensure_target(IP, 0, dns("a.example", RecordType::MX, false), None, None);
+        st.ensure_target(IP, 0, dns("a.example", RecordType::A, true), None, None);
+        st.ensure_target(IP, 0, PingMethod::Udp { port: 53 }, None, None);
+        assert_eq!(st.snapshot().len(), 4);
+
+        // More attempts than the rolling window holds, and a restart.
+        for _ in 0..HISTORY_LEN {
+            st.record_result(&method.key(IP, 0), PingResult::Timeout);
+        }
+        st.ensure_target(IP, 0, method.clone(), None, None);
+        st.record_result(&method.key(IP, 0), PingResult::Timeout);
+        let snap = st.snapshot();
+        let entry = snap.iter().find(|e| e.key == method.key(IP, 0)).unwrap();
+        let history = entry.dns_history.as_ref().unwrap();
+        assert_eq!(history.timeline[0].attempts as usize, HISTORY_LEN + 1);
+        assert!(snap.iter().any(|e| e.dns_history.is_none()));
     }
 
     #[test]
