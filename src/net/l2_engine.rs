@@ -330,6 +330,23 @@ fn next_hop_v6(
     Ok((hop, asker))
 }
 
+/// Why a MAC address is unknown.
+#[derive(Debug, PartialEq)]
+enum Unresolved {
+    NoAnswer,
+    Error(String),
+}
+
+/// What that means for a ping to `target`, sent to `hop`: a target that doesn't
+/// answer is absent, but behind a silent gateway it may well be there.
+fn unresolved(reason: Unresolved, hop: IpAddr, target: IpAddr) -> L2PingOutcome {
+    match reason {
+        Unresolved::NoAnswer if hop == target => L2PingOutcome::Timeout,
+        Unresolved::NoAnswer => L2PingOutcome::Error(format!("The gateway {hop} does not answer")),
+        Unresolved::Error(e) => L2PingOutcome::Error(e),
+    }
+}
+
 /// Resolve `target`'s MAC with ARP (checking the cache first), asking as
 /// `asker`. Takes the *first* reply - used for actually routing a
 /// ping (a genuine "I'm here, who are you" exchange), as opposed to
@@ -343,7 +360,7 @@ fn resolve_mac_v4(
     target: Ipv4Addr,
     vlan: Option<u16>,
     timeout: Duration,
-) -> Result<MacAddr, String> {
+) -> Result<MacAddr, Unresolved> {
     let key = (vlan, IpAddr::V4(target));
     if let Some(mac) = cache.get(&key) {
         return Ok(*mac);
@@ -352,7 +369,7 @@ fn resolve_mac_v4(
     let arp_payload = build_arp_request(ctx.mac, asker, target);
     let frame = build_ethernet_frame(BROADCAST_MAC, ctx.mac, vlan, 0x0806, &arp_payload);
     cap.sendpacket(frame)
-        .map_err(|e| format!("Failed to send ARP request: {e}"))?;
+        .map_err(|e| Unresolved::Error(format!("Failed to send ARP request: {e}")))?;
 
     let deadline = Instant::now() + timeout;
     let mac = read_until(cap, deadline, |data| {
@@ -363,7 +380,7 @@ fn resolve_mac_v4(
         let (sender_ip, sender_mac) = parse_arp_reply(&data[link.payload_offset..])?;
         (sender_ip == target).then_some(sender_mac)
     })
-        .ok_or_else(|| format!("ARP resolution for {target} timed out"))?;
+        .ok_or(Unresolved::NoAnswer)?;
     cache.insert(key, mac);
     Ok(mac)
 }
@@ -377,7 +394,7 @@ fn resolve_mac_v6(
     target: Ipv6Addr,
     vlan: Option<u16>,
     timeout: Duration,
-) -> Result<MacAddr, String> {
+) -> Result<MacAddr, Unresolved> {
     let key = (vlan, IpAddr::V6(target));
     if let Some(mac) = cache.get(&key) {
         return Ok(*mac);
@@ -396,7 +413,7 @@ fn resolve_mac_v6(
     );
     let frame = build_ethernet_frame(dst_mac, ctx.mac, vlan, 0x86DD, &ip_packet);
     cap.sendpacket(frame)
-        .map_err(|e| format!("Failed to send Neighbor Solicitation: {e}"))?;
+        .map_err(|e| Unresolved::Error(format!("Failed to send Neighbor Solicitation: {e}")))?;
 
     let deadline = Instant::now() + timeout;
     let mac = read_until(cap, deadline, |data| {
@@ -415,7 +432,7 @@ fn resolve_mac_v6(
         }
         mac
     })
-        .ok_or_else(|| format!("Neighbor resolution for {target} timed out"))?;
+        .ok_or(Unresolved::NoAnswer)?;
     cache.insert(key, mac);
     Ok(mac)
 }
@@ -461,7 +478,7 @@ fn do_ping_v4(
     };
     let dst_mac = match resolve_mac_v4(cap, ctx, neighbor_cache, asker, resolve_target, vlan, timeout) {
         Ok(mac) => mac,
-        Err(e) => return L2PingOutcome::Error(e),
+        Err(e) => return unresolved(e, resolve_target.into(), target.into()),
     };
 
     let icmp_payload = build_icmp_echo_request(identifier, 0);
@@ -556,7 +573,7 @@ fn do_ping_v6(
     };
     let dst_mac = match resolve_mac_v6(cap, ctx, neighbor_cache, asker, resolve_target, vlan, timeout) {
         Ok(mac) => mac,
-        Err(e) => return L2PingOutcome::Error(e),
+        Err(e) => return unresolved(e, resolve_target.into(), target.into()),
     };
 
     let icmp_payload = build_icmpv6_echo_request(source_ip, target, identifier, 0);
@@ -677,7 +694,7 @@ fn do_timestamp_ping(
     };
     let dst_mac = match resolve_mac_v4(cap, ctx, neighbor_cache, asker, resolve_target, vlan, timeout) {
         Ok(mac) => mac,
-        Err(e) => return L2PingOutcome::Error(e),
+        Err(e) => return unresolved(e, resolve_target.into(), target.into()),
     };
 
     let icmp_payload = build_icmp_timestamp_request(identifier, 0);
@@ -1190,10 +1207,8 @@ pub(super) mod veth_tests {
         assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, free, host, PREFIX, None, 3, TIMEOUT)));
 
         assert!(matches!(do_arp_ping(&mut cap, &ctx, us, free, None, TIMEOUT), L2PingOutcome::Timeout));
-        assert!(matches!(
-            do_ping(&mut cap, &ctx, &mut cache, us, free, PREFIX, None, 4, TIMEOUT),
-            L2PingOutcome::Error(e) if e.contains("timed out")
-        ));
+        let absent = do_ping(&mut cap, &ctx, &mut cache, us, free, PREFIX, None, 4, TIMEOUT);
+        assert!(matches!(absent, L2PingOutcome::Timeout), "{absent:?}");
         // The host isn't on this VLAN, although its MAC address is known.
         assert!(!succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, Some(77), 5, TIMEOUT)));
 
@@ -1232,12 +1247,16 @@ pub(super) mod veth_tests {
         let (v4, v6): (IpAddr, IpAddr) = (us.parse().unwrap(), "2001:db8::1".parse().unwrap());
         let far_away: IpAddr = "192.0.2.1".parse().unwrap();
         let mut ping = |from, to| do_ping(&mut cap, &ctx, &mut cache, from, to, PREFIX, None, 1, TIMEOUT);
-        assert!(matches!(ping(v4, far_away), L2PingOutcome::Error(e) if e.contains("gateway")));
+        assert!(matches!(ping(v4, far_away), L2PingOutcome::Error(e) if e.contains("no default IPv4 gateway")));
         assert!(matches!(ping(v4, v6), L2PingOutcome::Error(e) if e.contains("same address family")));
         assert!(matches!(
             do_timestamp_ping(&mut cap, &ctx, &mut cache, v6, v6, PREFIX, None, 1, TIMEOUT),
             L2PingOutcome::Error(e) if e.contains("IPv6")
         ));
+        let gateway = format!("{}.77", network(1)).parse().unwrap(); // nobody there
+        let ctx = InterfaceContext { gateway: Some(gateway), ..ctx };
+        let outcome = do_ping(&mut cap, &ctx, &mut cache, v4, far_away, PREFIX, None, 1, TIMEOUT);
+        assert!(matches!(outcome, L2PingOutcome::Error(e) if e.contains("does not answer")));
     }
 
     #[test]
