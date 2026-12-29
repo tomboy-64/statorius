@@ -30,6 +30,10 @@ const MAX_SWEEP_HOSTS: u64 = 512;
 /// right, so it's left as a required field instead.
 const DEFAULT_UDP_PORT: u16 = 53;
 
+/// The largest payload that fits into an IPv4 packet, after the IP and ICMP
+/// headers.
+const MAX_ICMP_PAYLOAD_SIZE: usize = 65_535 - 20 - 8;
+
 /// Line ending used when *writing* a `.ips` file - matches the platform's
 /// own convention (Notepad and friends still care on Windows). Reading
 /// never needs the counterpart of this: `str::lines()` already treats a
@@ -82,8 +86,9 @@ impl StatoriusApp {
                 let payload_size: usize = if text.is_empty() {
                     DEFAULT_ICMP_PAYLOAD_SIZE
                 } else {
-                    text.parse()
-                        .map_err(|_| format!("'{text}' isn't a valid ICMP payload size"))?
+                    text.parse().ok().filter(|size| *size <= MAX_ICMP_PAYLOAD_SIZE).ok_or_else(|| {
+                        format!("'{text}' isn't a valid ICMP payload size (0 to {MAX_ICMP_PAYLOAD_SIZE})")
+                    })?
                 };
                 Ok(PingMethod::Icmp { payload_size })
             }
@@ -1266,8 +1271,12 @@ mod tests {
             }
         }
         t.app.ping_method_choice = Icmp;
-        t.app.ping_icmp_size_input = "big".to_owned();
-        assert!(t.app.current_ping_method(None).is_err());
+        for bad in ["big", "-1", "65508", "18446744073709551615"] {
+            t.app.ping_icmp_size_input = bad.to_owned();
+            assert!(t.app.current_ping_method(None).is_err(), "{bad}");
+        }
+        t.app.ping_icmp_size_input = "65507".to_owned();
+        assert_eq!(t.app.current_ping_method(None), Ok(PingMethod::Icmp { payload_size: 65_507 }));
         t.app.ping_icmp_size_input = String::new();
         assert_eq!(
             t.app.current_ping_method(None),
