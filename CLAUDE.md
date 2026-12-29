@@ -35,7 +35,7 @@ Async pattern used everywhere: the UI sends commands over an `mpsc` channel to a
 - `net/dhcp*.rs` - passive DHCP sniffer (runs in the helper, captures DHCPv4 and DHCPv6), decoders (`dhcp.rs` for v4 and the shared `DhcpMessageWire`, `dhcpv6.rs` for v6 incl. relay unwrapping), state grouped by `(version, xid)`; option names/formats come from `dhcp_options.json` and `dhcpv6_options.json` (embedded).
 - `net/scope.rs` - IPv6 zones for link-local ping targets (`fe80::1%eth0`): parsing/printing; the interface index travels in `PingKey::scope`, `PingRequest::scope` and into the socket address (`socket_addr` in `net/backend.rs`, `Pinger::scope_id` for ICMP).
 - `net/dns.rs` (system DNS discovery, resolution), `net/dns_query.rs` (dig-like queries, hickory-resolver).
-- `pcap.rs` - own minimal libpcap/Npcap binding, loaded at runtime with `libloading` (no `pcap` crate, no SDK, no link-time dependency). The Npcap driver itself must be installed for L2 and DHCP.
+- `pcap.rs` - own minimal libpcap/Npcap binding, loaded at runtime with `libloading` (no `pcap` crate, no SDK, no link-time dependency). The Npcap driver itself must be installed for L2 and DHCP. On Linux `next_packet` waits with `poll` on a non-blocking handle, because libpcap's own read timeout never ends a read while no packet arrives.
 - `graphics.rs` - backend choice (Auto/Vulkan/OpenGL/DX12) persisted in `<config dir>/graphics-backend`, adapter selector, About-tab panel (greys out unavailable backends, names the missing library), automatic relaunch on the next backend (`STATORIUS_FALLBACK` env marker), library probes. `startup_failure.rs` - log + dialog + stderr when the window can't be created.
 
 ## Runtime-loaded libraries
@@ -53,7 +53,8 @@ wgpu/winit/pcap open their libraries at runtime, so package dependency detection
 
 ## Testing notes
 
-- Unit tests cover the ping backends (loopback sockets), pinger identity, the pcap binding (loopback capture/injection, skipped without privileges), graphics selection/fallback logic and the startup report.
+- Unit tests cover the ping backends (loopback sockets), the ping worker, pinger identity, the pcap binding (loopback capture/injection, skipped without privileges), L2 packets and the DHCP decoders, the GUI side of the helper connection (against a fake helper), DNS queries and traces (local servers), the logic behind the tabs (`app::test_support::test_app` builds the app without a window), graphics selection/fallback logic and the startup report. Drawing isn't tested.
+- `net::l2_engine::veth_tests` run the L2 jobs end to end over a veth pair: IPv4 against a kernel in a network namespace, IPv6 against a strict host simulated by the test. They need Linux, root, libpcap and `ip`. Tests that lack their requirements skip themselves and still count as passed.
 - GUI behavior was checked headless: Xvfb plus Mesa software rendering, with single libraries hidden to see which are mandatory.
 - Not verified on real hardware: the Windows paths (Npcap loading, `MessageBoxW`, DX12), a Wayland session, and the fallback relaunch after a late graphics failure. The development sandbox kernel has no IPv6, so IPv6 behavior (scoped link-local ping, DHCPv6 on a live link) is covered by unit tests and a loopback test that skips itself without `::1`, not by runs.
 - L2 mode and DHCP capture pick the interface by its IPv4 address (`net/l2_engine.rs` `open_capture`), so an IPv6-only interface can't use them.

@@ -41,7 +41,7 @@ cargo build --release
 
 Npcap (`wpcap.dll`) and libpcap are loaded at runtime (see `src/pcap.rs`), so neither a Npcap SDK nor libpcap development files are needed to build, and the executable starts without them. Without the library only the L2 features (L2 Ping, DHCP) are unavailable.
 
-Tests: `cargo test` (CI runs them on Linux and Windows for every `v*` tag; tests needing raw-socket privileges skip themselves without them).
+Tests: `cargo test` (CI runs them on Linux and Windows for every `v*` tag; tests needing raw-socket privileges or a virtual network skip themselves without root).
 
 Debian/Ubuntu package (version, description and recommended packages come from `[package.metadata.deb]` in `Cargo.toml`):
 

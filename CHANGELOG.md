@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0-pre5
+
+- Large sweeps and target lists start all their hosts. Before, a sweep of more than about 100 addresses lost the rest with "Failed to queue".
+- If the system refuses the ICMP socket, only ICMP pings fail, with the reason in the list. Before, TCP, UDP, HTTP and DNS pings stopped working as well.
+- L2 mode, IPv6: neighbor solicitations carry a valid checksum, and the duplicate check no longer sends an option that isn't allowed there. Before, receivers had to discard them, so IPv6 pings timed out and a duplicate address looked free.
+- L2 mode, Linux: pings and duplicate checks end on time on a network without any traffic, and the elevated helper process ends when L2 mode is switched off. Before, both waited for another packet to arrive.
+- Restarting an L2 pinger with another method, VLAN, timeout or prefix length shows the new settings in the list.
+- L2 mode remembers MAC addresses separately for each VLAN.
+- New tests for the ping worker, L2 packets, L2 mode end to end over a virtual network, the connection to the L2 helper, DHCPv4 decoding, DNS queries and traces, input fields and list files.
+
 ## 0.9.0-pre4
 
 - The release workflow runs only for `v*` tags, no longer for branch pushes. Pre-release tags (`v0.9.0-pre4`, `v0.9.0-rc1`) are tested and built, with the packages available from the workflow run, but only final versions create a GitHub release.
