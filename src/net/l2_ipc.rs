@@ -154,25 +154,41 @@ fn endpoint_path(name: &str) -> String {
     format!(r"\\.\pipe\{name}")
 }
 
-/// GUI side: create the endpoint and wait for the helper to connect. Must be
-/// called *before* the helper process is spawned, so it can never race ahead
-/// of us and fail to find anything to connect to.
+/// GUI side: the endpoint, existing from `new` on. Create it *before* the
+/// helper process is spawned, so the helper can never race ahead of us and
+/// fail to find anything to connect to.
 #[cfg(unix)]
-pub async fn listen_and_accept(name: &str) -> io::Result<ServerStream> {
-    let path = endpoint_path(name);
-    let _ = std::fs::remove_file(&path); // clear a stale socket from a previous crash
-    let listener = tokio::net::UnixListener::bind(&path)?;
-    let (stream, _addr) = listener.accept().await?;
-    Ok(stream)
+pub struct Endpoint(tokio::net::UnixListener);
+
+#[cfg(unix)]
+impl Endpoint {
+    pub fn new(name: &str) -> io::Result<Self> {
+        let path = endpoint_path(name);
+        let _ = std::fs::remove_file(&path); // clear a stale socket from a previous crash
+        tokio::net::UnixListener::bind(&path).map(Self)
+    }
+
+    /// Waits for the helper to connect.
+    pub async fn accept(self) -> io::Result<ServerStream> {
+        Ok(self.0.accept().await?.0)
+    }
 }
 
 #[cfg(windows)]
-pub async fn listen_and_accept(name: &str) -> io::Result<ServerStream> {
-    use tokio::net::windows::named_pipe::ServerOptions;
-    let path = endpoint_path(name);
-    let server = ServerOptions::new().first_pipe_instance(true).create(path)?;
-    server.connect().await?;
-    Ok(server)
+pub struct Endpoint(ServerStream);
+
+#[cfg(windows)]
+impl Endpoint {
+    pub fn new(name: &str) -> io::Result<Self> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        ServerOptions::new().first_pipe_instance(true).create(endpoint_path(name)).map(Self)
+    }
+
+    /// Waits for the helper to connect.
+    pub async fn accept(self) -> io::Result<ServerStream> {
+        self.0.connect().await?;
+        Ok(self.0)
+    }
 }
 
 /// Helper side: connect to the endpoint the GUI already created.

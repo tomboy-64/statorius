@@ -403,7 +403,9 @@ async fn start_session(
 
     // Create the IPC endpoint *before* spawning the helper, so the helper
     // can never race ahead of us and find nothing to connect to.
-    let accept_fut = l2_ipc::listen_and_accept(&endpoint);
+    let accept_fut = l2_ipc::Endpoint::new(&endpoint)
+        .map_err(|e| format!("Couldn't create the connection for the L2 helper: {e}"))?
+        .accept();
     tokio::pin!(accept_fut);
 
     let maybe_child = launch(readiness, &endpoint)?;
@@ -737,6 +739,21 @@ mod tests {
         manager.commands.send(L2Command::Activate).await.unwrap();
         let status = manager.status_when(|s| matches!(s, L2Status::Failed { .. })).await;
         assert!(matches!(status, L2Status::Failed { reason } if reason.contains("exited before connecting")));
+    }
+
+    #[tokio::test]
+    async fn a_fast_helper_finds_the_endpoint() {
+        let _endpoint = ENDPOINT.lock().await;
+        let manager = start_manager(|_, endpoint| {
+            #[cfg(unix)]
+            let found = std::os::unix::net::UnixStream::connect(env::temp_dir().join(format!("{endpoint}.sock"))).is_ok();
+            #[cfg(windows)]
+            let found = std::fs::File::open(format!(r"\\.\pipe\{endpoint}")).is_ok();
+            Err(format!("found: {found}"))
+        });
+        manager.commands.send(L2Command::Activate).await.unwrap();
+        let status = manager.status_when(|s| matches!(s, L2Status::Failed { .. })).await;
+        assert!(matches!(&status, L2Status::Failed { reason } if reason == "found: true"), "{status:?}");
     }
 
     /// Set to the endpoint for the process that plays the elevated helper.
