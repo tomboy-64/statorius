@@ -357,12 +357,20 @@ impl StatoriusApp {
     /// Writes every currently-known target (running or paused - everything
     /// `snapshot()` returns), one literal IP per line, to `filename`
     /// (appending `.ips` if it doesn't already end in that) in the
-    /// user's config directory (see `list_files`). Always literal IPs, never
+    /// user's config directory (see `list_files`). Unless `overwrite` is set, a
+    /// list of that name is kept and the user asked first. Always literal IPs, never
     /// hostnames - resolving is strictly a *load*-time concern, so a saved
     /// file is exactly what a fresh load of it would reproduce with zero
     /// DNS activity.
-    fn save_ping_targets(&mut self, filename: &str) {
-        let filename = normalize_ping_list_filename(filename.trim());
+    fn save_ping_targets(&mut self, filename: &str, overwrite: bool) {
+        self.ping_list_overwrite = None;
+        let filename = match list_files::filename(filename, ".ips") {
+            Ok(filename) => filename,
+            Err(e) => {
+                self.ping_list_io_message = Some((true, e));
+                return;
+            }
+        };
         // One line per address (with its `%interface` if scoped), even if
         // it runs several pingers.
         let targets: Vec<String> = self
@@ -373,6 +381,15 @@ impl StatoriusApp {
             .collect::<std::collections::BTreeMap<_, _>>()
             .into_values()
             .collect();
+        if targets.is_empty() {
+            self.ping_list_io_message = Some((true, "There are no targets to save".to_owned()));
+            return;
+        }
+        if !overwrite && list_files::exists(&filename) {
+            self.ping_list_io_message = None;
+            self.ping_list_overwrite = Some(filename);
+            return;
+        }
         let contents = targets.join(NATIVE_NEWLINE);
 
         match list_files::save(&filename, &contents) {
@@ -396,8 +413,8 @@ impl StatoriusApp {
     /// so a file of several hostnames doesn't start pinging some of them
     /// noticeably before others.
     fn load_ping_targets(&mut self, filename: &str) {
-        let filename = normalize_ping_list_filename(filename.trim());
-        let (path, contents) = match list_files::load(&filename) {
+        let list = list_files::filename(filename, ".ips").and_then(|filename| list_files::load(&filename));
+        let (path, contents) = match list {
             Ok(list) => list,
             Err(e) => {
                 self.ping_list_io_message = Some((true, e));
@@ -707,7 +724,15 @@ impl StatoriusApp {
             self.ping_list_save_input = None;
         }
         if let Some(name) = save_now {
-            self.save_ping_targets(&name);
+            self.save_ping_targets(&name, false);
+        }
+        // The question only applies to the name it was asked for.
+        let typed = self.ping_list_save_input.as_ref().and_then(|name| list_files::filename(name, ".ips").ok());
+        self.ping_list_overwrite.take_if(|existing| typed.as_ref() != Some(existing));
+        if let Some(existing) = self.ping_list_overwrite.clone() {
+            if list_files::ask_to_overwrite(ui, &existing) {
+                self.save_ping_targets(&existing, true);
+            }
         }
 
         let mut load_now: Option<String> = None;
@@ -1063,15 +1088,6 @@ fn history_button(ui: &mut egui::Ui, key: &PingKey, changes: &str, history_open:
     }
 }
 
-/// Appends `.ips` unless `name` already ends in it.
-fn normalize_ping_list_filename(name: &str) -> String {
-    if name.ends_with(".ips") {
-        name.to_owned()
-    } else {
-        format!("{name}.ips")
-    }
-}
-
 /// One comma-separated part of the target box, expanded into its literal
 /// address(es) - a single IP, or every host address in a CIDR range.
 /// Returns `None` (not `Err`) for anything that isn't IP/CIDR shaped at
@@ -1337,7 +1353,7 @@ mod tests {
             t.app.state.ensure_target(ip(target), 0, method, None, Some("name".to_owned()));
         }
         // The extension is added.
-        t.app.save_ping_targets(file.name.trim_end_matches(".ips"));
+        t.app.save_ping_targets(file.name.trim_end_matches(".ips"), false);
         assert!(!t.app.ping_list_io_message.as_ref().unwrap().0, "{:?}", t.app.ping_list_io_message);
 
         let mut t = test_app();
@@ -1440,6 +1456,15 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_target_list_is_not_saved() {
+        let file = ListFile::new("empty.ips");
+        let mut t = test_app();
+        t.app.save_ping_targets(&file.name, true);
+        assert!(t.app.ping_list_io_message.unwrap().1.contains("no targets"));
+        assert!(!file.path.exists());
+    }
+
+    #[test]
     fn a_missing_list_is_an_error() {
         let mut t = test_app();
         t.app.load_ping_targets("test-there-is-no-such-list");
@@ -1530,6 +1555,26 @@ mod tests {
         screen.write(3, &file.name);
         screen.click("Save");
         assert_eq!(std::fs::read_to_string(&file.path).unwrap().trim(), "192.0.2.1");
+
+        // An existing list is only replaced on request.
+        std::fs::write(&file.path, "192.0.2.7\nfe80::1\n").unwrap();
+        for overwrite in [false, true] {
+            screen.click("\u{1F4BE}");
+            screen.write(3, "");
+            screen.click("Save");
+            assert!(screen.shows("Enter a filename"));
+            screen.write(3, &file.name);
+            screen.click("Save");
+            assert!(screen.shows("already exists."));
+            assert!(std::fs::read_to_string(&file.path).unwrap().starts_with("192.0.2.7"));
+            if overwrite {
+                screen.click("Overwrite");
+                assert_eq!(std::fs::read_to_string(&file.path).unwrap().trim(), "192.0.2.1");
+            } else {
+                screen.write(3, "another.ips");
+            }
+            assert!(!screen.shows("already exists."));
+        }
 
         std::fs::write(&file.path, "192.0.2.7\nfe80::1\n").unwrap();
         screen.click("\u{1F4C1}");

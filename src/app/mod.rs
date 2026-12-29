@@ -198,6 +198,9 @@ pub struct StatoriusApp {
     /// `None` otherwise. Only one of this and `dns_load_input` is open at a
     /// time.
     dns_save_input: Option<String>,
+    /// The existing file that saving would replace, until the user has said
+    /// whether to do that.
+    dns_overwrite: Option<String>,
     /// `Some(filename-in-progress)` while the "open" field is open; `None`
     /// otherwise.
     dns_load_input: Option<String>,
@@ -241,6 +244,8 @@ pub struct StatoriusApp {
     /// `ping_list_load_input` is open at a time - same pattern as the DNS
     /// tab's save/load pair.
     ping_list_save_input: Option<String>,
+    /// Same as `dns_overwrite`, for the target list.
+    ping_list_overwrite: Option<String>,
     /// `Some(filename-in-progress)` while the Ping tab's "open" field is
     /// open for the target list; `None` otherwise.
     ping_list_load_input: Option<String>,
@@ -335,6 +340,7 @@ impl StatoriusApp {
             dns_add_input: String::new(),
             dns_add_error: None,
             dns_save_input: None,
+            dns_overwrite: None,
             dns_load_input: None,
             dns_io_message: None,
             dns_query_input: String::new(),
@@ -350,6 +356,7 @@ impl StatoriusApp {
             dns_trace_result: None,
             dns_query_error: None,
             ping_list_save_input: None,
+            ping_list_overwrite: None,
             ping_list_load_input: None,
             ping_list_io_message: None,
             ping_list_loads: std::collections::VecDeque::new(),

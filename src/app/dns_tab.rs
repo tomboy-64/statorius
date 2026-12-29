@@ -129,7 +129,15 @@ impl StatoriusApp {
             self.dns_save_input = None;
         }
         if let Some(name) = save_now {
-            self.save_dns_servers(&name);
+            self.save_dns_servers(&name, false);
+        }
+        // The question only applies to the name it was asked for.
+        let typed = self.dns_save_input.as_ref().and_then(|name| list_files::filename(name, ".dns").ok());
+        self.dns_overwrite.take_if(|existing| typed.as_ref() != Some(existing));
+        if let Some(existing) = self.dns_overwrite.clone() {
+            if list_files::ask_to_overwrite(ui, &existing) {
+                self.save_dns_servers(&existing, true);
+            }
         }
 
         let mut load_now: Option<String> = None;
@@ -254,10 +262,27 @@ impl StatoriusApp {
 
     /// Writes every currently-checked server, one per line, to `filename`
     /// (appending `.dns` if it doesn't already end in that) in the
-    /// user's config directory (see `list_files`).
-    fn save_dns_servers(&mut self, filename: &str) {
-        let filename = normalize_dns_filename(filename.trim());
+    /// user's config directory (see `list_files`). Unless `overwrite` is set, a
+    /// list of that name is kept and the user asked first.
+    fn save_dns_servers(&mut self, filename: &str, overwrite: bool) {
+        self.dns_overwrite = None;
+        let filename = match list_files::filename(filename, ".dns") {
+            Ok(filename) => filename,
+            Err(e) => {
+                self.dns_io_message = Some((true, e));
+                return;
+            }
+        };
         let selected: Vec<DnsServer> = self.checked_dns_servers();
+        if selected.is_empty() {
+            self.dns_io_message = Some((true, "No DNS servers are checked, so there is nothing to save".to_owned()));
+            return;
+        }
+        if !overwrite && list_files::exists(&filename) {
+            self.dns_io_message = None;
+            self.dns_overwrite = Some(filename);
+            return;
+        }
         let contents = selected.iter().map(DnsServer::to_string).collect::<Vec<_>>().join("\n");
 
         match list_files::save(&filename, &contents) {
@@ -279,8 +304,8 @@ impl StatoriusApp {
     /// reproduces the exact selection it was saved from, not a merge with
     /// whatever happened to already be checked.
     fn load_dns_servers(&mut self, filename: &str) {
-        let filename = normalize_dns_filename(filename.trim());
-        let (path, contents) = match list_files::load(&filename) {
+        let list = list_files::filename(filename, ".dns").and_then(|filename| list_files::load(&filename));
+        let (path, contents) = match list {
             Ok(list) => list,
             Err(e) => {
                 self.dns_io_message = Some((true, e));
@@ -645,15 +670,6 @@ fn format_flags(flags: &ResponseFlags) -> String {
     }
 }
 
-/// Appends `.dns` unless `name` already ends in it.
-fn normalize_dns_filename(name: &str) -> String {
-    if name.ends_with(".dns") {
-        name.to_owned()
-    } else {
-        format!("{name}.dns")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -699,7 +715,11 @@ mod tests {
         assert!(!is_error && message.contains("3 server(s)") && message.contains("1 line(s) ignored"));
         assert_eq!(selected(&t.app), ["192.0.2.53", "2001:db8::53", "fe80::1%7"]);
 
-        t.app.save_dns_servers(&file.name);
+        t.app.save_dns_servers(&file.name, false);
+        assert_eq!(t.app.dns_overwrite.as_ref(), Some(&file.name));
+        assert!(std::fs::read_to_string(&file.path).unwrap().contains("nonsense"));
+        t.app.save_dns_servers(&file.name, true);
+        assert_eq!(t.app.dns_overwrite, None);
         let saved = std::fs::read_to_string(&file.path).unwrap();
         assert_eq!(saved.lines().collect::<Vec<_>>(), selected(&t.app));
     }

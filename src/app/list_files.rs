@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use eframe::egui;
+
 /// The directories to look in, the one to save to first.
 fn directories() -> Vec<PathBuf> {
     let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
@@ -20,6 +22,29 @@ pub fn save(filename: &str, contents: &str) -> Result<PathBuf, String> {
 /// Returns the list's path and contents.
 pub fn load(filename: &str) -> Result<(PathBuf, String), String> {
     load_from(&directories(), filename)
+}
+
+/// Whether there is such a list, so that saving would replace it.
+pub fn exists(filename: &str) -> bool {
+    directories().iter().any(|d| d.join(filename).exists())
+}
+
+/// The name of the file for what the user typed: with the extension (such as
+/// `.ips`), unless it is already there.
+pub fn filename(typed: &str, extension: &str) -> Result<String, String> {
+    let name = typed.trim();
+    let name = name.strip_suffix(extension).unwrap_or(name);
+    if name.is_empty() { Err("Enter a filename".to_owned()) } else { Ok(format!("{name}{extension}")) }
+}
+
+/// Asks whether to replace the list named `existing`; true if the user wants
+/// that.
+pub fn ask_to_overwrite(ui: &mut egui::Ui, existing: &str) -> bool {
+    let row = ui.horizontal(|ui| {
+        ui.colored_label(egui::Color32::from_rgb(210, 150, 60), format!("'{existing}' already exists."));
+        ui.button("Overwrite").clicked()
+    });
+    row.inner
 }
 
 const NO_DIRECTORY: &str = "Could not determine the config directory";
@@ -47,6 +72,14 @@ fn load_from(directories: &[PathBuf], filename: &str) -> Result<(PathBuf, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filename_needs_more_than_the_extension() {
+        for typed in ["office", " office ", "office.ips"] {
+            assert_eq!(filename(typed, ".ips"), Ok("office.ips".to_owned()));
+        }
+        assert!(filename(" ", ".ips").is_err() && filename(".ips", ".ips").is_err());
+    }
 
     #[test]
     fn lists_are_saved_for_the_user_and_old_ones_still_found() {
