@@ -21,6 +21,7 @@ pub(crate) mod tls;
 mod windows_elevate;
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,25 +53,39 @@ struct TargetHandle {
 /// maintains one continuous-ping task per target, writing every result
 /// straight into `state` - there is no results channel back to the UI;
 /// `SharedState` is the single source of truth.
-pub async fn ping_worker(mut rx: mpsc::Receiver<WorkerCommand>, state: SharedState) {
-    // One long-lived client per address family, used to build `IcmpSocketBackend`s.
-    let client_v4 = match Client::new(&Config::builder().kind(ICMP::V4).build()) {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            eprintln!(
-                "Failed to open ICMPv4 socket (try running with elevated privileges): {e}"
-            );
-            return;
-        }
-    };
-    let client_v6 = match Client::new(&Config::builder().kind(ICMP::V6).build()) {
-        Ok(c) => Some(Arc::new(c)),
-        Err(e) => {
-            eprintln!("Failed to open ICMPv6 socket - IPv6 targets will report errors: {e}");
-            None
-        }
-    };
+pub async fn ping_worker(rx: mpsc::Receiver<WorkerCommand>, state: SharedState) {
+    run_worker(rx, state, IcmpClients::open()).await;
+}
 
+/// One long-lived ICMP client per address family, used to build
+/// `IcmpSocketBackend`s. A socket the system refuses keeps its reason, which
+/// ICMP pingers of that family then show; every other kind of pinger works
+/// without it.
+struct IcmpClients {
+    v4: Result<Client, String>,
+    v6: Result<Client, String>,
+}
+
+impl IcmpClients {
+    fn open() -> Self {
+        let open = |kind, name| {
+            Client::new(&Config::builder().kind(kind).build())
+                .map_err(|e| format!("The system refused an {name} socket: {e}"))
+        };
+        Self { v4: open(ICMP::V4, "ICMP"), v6: open(ICMP::V6, "ICMPv6") }
+    }
+
+    fn for_target(&self, target: IpAddr) -> Result<&Client, String> {
+        let client = if target.is_ipv6() { &self.v6 } else { &self.v4 };
+        client.as_ref().map_err(Clone::clone)
+    }
+}
+
+async fn run_worker(
+    mut rx: mpsc::Receiver<WorkerCommand>,
+    state: SharedState,
+    icmp: IcmpClients,
+) {
     let mut handles: HashMap<PingKey, TargetHandle> = HashMap::new();
 
     // Each continuous-ping loop needs a locally-unique ICMP identifier for its
@@ -120,8 +135,7 @@ pub async fn ping_worker(mut rx: mpsc::Receiver<WorkerCommand>, state: SharedSta
                             request.scope,
                             PingIdentifier(ident),
                             *payload_size,
-                            &client_v4,
-                            client_v6.as_deref(),
+                            icmp.for_target(target),
                         )
                             .await
                         {
@@ -233,5 +247,59 @@ async fn interruptible_sleep(duration: Duration, stop_flag: &AtomicBool) {
         let step = remaining.min(STOP_POLL_INTERVAL);
         tokio::time::sleep(step).await;
         remaining = remaining.saturating_sub(step);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{PingEntry, PingRequest};
+
+    fn start(target: IpAddr, method: PingMethod) -> WorkerCommand {
+        WorkerCommand::Start(PingRequest { target, scope: 0, method, count: Some(1), label: None })
+    }
+
+    fn no_icmp() -> IcmpClients {
+        IcmpClients { v4: Err("no ICMP here".to_owned()), v6: Err("no ICMPv6 here".to_owned()) }
+    }
+
+    /// Waits until `done` holds for the rows, for at most five seconds.
+    async fn rows_when(state: &SharedState, done: impl Fn(&[PingEntry]) -> bool) -> Vec<PingEntry> {
+        for _ in 0..100 {
+            let rows = state.snapshot();
+            if done(&rows) {
+                return rows;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        state.snapshot()
+    }
+
+    #[tokio::test]
+    async fn without_icmp_sockets_the_other_pings_still_work() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = SharedState::new();
+        let (tx, rx) = mpsc::channel(10);
+        tokio::spawn(run_worker(rx, state.clone(), no_icmp()));
+
+        let icmp = PingMethod::Icmp { payload_size: 56 };
+        tx.send(start("127.0.0.1".parse().unwrap(), icmp.clone())).await.unwrap();
+        tx.send(start("::1".parse().unwrap(), icmp)).await.unwrap();
+        tx.send(start("127.0.0.1".parse().unwrap(), PingMethod::Tcp { port })).await.unwrap();
+
+        let rows = rows_when(&state, |r| r.len() == 3 && r.iter().all(|e| e.attempts == 1)).await;
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            match (&row.method, &row.last_result) {
+                (PingMethod::Tcp { .. }, Some(PingResult::Success(_))) => {}
+                (PingMethod::Icmp { .. }, Some(PingResult::Error(e))) => {
+                    let reason = if row.target.is_ipv6() { "no ICMPv6 here" } else { "no ICMP here" };
+                    assert_eq!(e, reason);
+                    assert!(!row.running);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 }

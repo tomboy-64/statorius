@@ -60,15 +60,9 @@ impl IcmpSocketBackend {
         scope: u32,
         ident: PingIdentifier,
         payload_size: usize,
-        client_v4: &Client,
-        client_v6: Option<&Client>,
+        client: Result<&Client, String>,
     ) -> Result<Self, String> {
-        let client = if target.is_ipv6() {
-            client_v6.ok_or_else(|| "IPv6 ICMP socket unavailable".to_owned())?
-        } else {
-            client_v4
-        };
-        let mut pinger = client.pinger(target, ident).await;
+        let mut pinger = client?.pinger(target, ident).await;
         pinger.timeout(ICMP_TIMEOUT);
         // The interface of a link-local IPv6 target; ignored for IPv4.
         pinger.scope_id(scope);
