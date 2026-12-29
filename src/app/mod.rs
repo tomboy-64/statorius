@@ -362,6 +362,10 @@ impl eframe::App for StatoriusApp {
     // `Context`; panel builders (`CentralPanel`, `Grid`, `ScrollArea`, ...)
     // all take `&mut Ui` uniformly.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Lookups go on while another tab is open.
+        self.poll_dns_resolution();
+        self.poll_ping_list_load();
+
         egui::CentralPanel::default().show(ui, |ui| {
             render_tab_bar(
                 ui,

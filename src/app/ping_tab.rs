@@ -281,7 +281,7 @@ impl StatoriusApp {
     /// `target_input` is left untouched); on failure, `dns_failed_for` is
     /// set so the input renders in red until the user edits it. Called once per frame from `ui_ping_tab`, the same way the
     /// L2 tab polls its own duplicate-check oneshot.
-    fn poll_dns_resolution(&mut self) {
+    pub(super) fn poll_dns_resolution(&mut self) {
         let Some(rx) = &mut self.dns_resolve_rx else {
             return;
         };
@@ -451,7 +451,7 @@ impl StatoriusApp {
     /// the queue resolved) is started as a ping target, and if anything
     /// failed to parse or resolve, `ping_list_errors` is set so the error
     /// window renders with the specific reason for each.
-    fn poll_ping_list_load(&mut self) {
+    pub(super) fn poll_ping_list_load(&mut self) {
         // Step 1: check the current in-flight lookup, if any, for a reply.
         if let Some(load) = &mut self.ping_list_load_state {
             if let Some((name, rx)) = &mut load.in_flight {
@@ -544,9 +544,6 @@ impl StatoriusApp {
     }
 
     pub(super) fn ui_ping_tab(&mut self, ui: &mut egui::Ui) {
-        self.poll_dns_resolution();
-        self.poll_ping_list_load();
-
         // The failed-lookup highlight only applies to the exact text that
         // failed - the moment the user types anything else, this clears on
         // its own without needing an explicit "dismiss" action.
@@ -1392,6 +1389,23 @@ mod tests {
             let Ok(DnsCommand::Resolve { name, servers, .. }) = t.lookups.try_recv() else { panic!("no lookup") };
             assert_eq!((name.as_str(), servers), (expected, vec![system, added]));
         }
+    }
+
+    #[test]
+    fn lookups_start_their_pings_on_any_tab() {
+        let mut screen = Screen::new(test_app());
+        screen.write(0, "example.com");
+        screen.press_enter();
+        let file = ListFile::new("tabs.ips");
+        std::fs::write(&file.path, "example.org\n").unwrap();
+        screen.app.load_ping_targets(&file.name);
+        screen.click("About");
+        for address in ["192.0.2.1", "192.0.2.2"] {
+            let Ok(DnsCommand::Resolve { respond_to, .. }) = screen.lookups.try_recv() else { panic!("no lookup") };
+            respond_to.send(Ok(vec![ip(address)])).unwrap();
+        }
+        screen.draw();
+        assert_eq!(started(&mut screen), ["192.0.2.1 ICMP", "192.0.2.2 ICMP"]);
     }
 
     #[test]
