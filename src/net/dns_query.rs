@@ -317,10 +317,12 @@ async fn trace_from(
     };
 
     let mut hops: Vec<TraceHop> = Vec::new();
-    let mut candidates: Vec<(IpAddr, Option<String>)> = roots
+    let mut candidates: Vec<Candidate> = roots
         .iter()
         .map(|&(label, ip)| (ip, Some(label.to_owned())))
         .collect();
+    // Servers of the delegation that came without an address.
+    let mut unresolved: Vec<Name> = Vec::new();
 
     loop {
         if hops.len() >= MAX_TRACE_HOPS {
@@ -330,16 +332,11 @@ async fn trace_from(
             };
         }
 
-        let (server, label, raw, elapsed) =
-            match query_first_responsive(&candidates, port, &target_name, options).await {
-                Ok(hit) => hit,
-                Err(e) => {
-                    return TraceOutcome {
-                        hops,
-                        note: Some(format!("No server for this delegation responded ({e})")),
-                    };
-                }
-            };
+        let hop = Hop { port, name: &target_name, options };
+        let (server, label, raw, elapsed) = match hop.ask(&candidates, &unresolved, fallback_servers).await {
+            Ok(hit) => hit,
+            Err(note) => return TraceOutcome { hops, note: Some(note) },
+        };
 
         hops.push(TraceHop {
             server,
@@ -376,95 +373,92 @@ async fn trace_from(
             return TraceOutcome { hops, note: Some(note) };
         }
 
-        let mut next_candidates: Vec<(IpAddr, Option<String>)> = raw
-            .message
-            .additionals
-            .iter()
-            .filter_map(|r| glue_address(r, &ns_names))
-            .collect();
-
-        if next_candidates.is_empty() {
-            // No glue in the referral itself - fall back to resolving one
-            // of the NS names the ordinary (recursive) way, same as dig
-            // does when a delegation doesn't hand back glue for it.
-            next_candidates = resolve_ns_glue(&ns_names, fallback_servers, port).await;
-        }
-
-        if next_candidates.is_empty() {
-            return TraceOutcome {
-                hops,
-                note: Some(
-                    "Could not resolve an address for the next delegation's servers".to_owned(),
-                ),
-            };
-        }
-
-        candidates = next_candidates;
+        candidates = raw.message.additionals.iter().filter_map(|r| glue_address(r, &ns_names)).collect();
+        unresolved = ns_names;
+        unresolved.retain(|ns| !raw.message.additionals.iter().any(|r| r.name == *ns));
     }
 }
 
-/// Tries each of `candidates` in turn - not in parallel, since only the
-/// first one to answer matters for a trace hop - until one responds,
-/// returning that server's own outcome plus how long it took. `Err` (with
-/// the last candidate's own failure reason) only if every candidate timed
-/// out or otherwise failed.
-async fn query_first_responsive(
-    candidates: &[(IpAddr, Option<String>)],
+type Candidate = (IpAddr, Option<String>);
+
+/// The question of a trace, the same at every hop.
+struct Hop<'a> {
     port: u16,
-    name: &Name,
+    name: &'a Name,
     options: QueryOptions,
-) -> Result<(IpAddr, Option<String>, RawResponse, Duration), String> {
-    let mut last_error = "No servers to try for this delegation".to_owned();
-    for (server, label) in candidates {
-        let start = Instant::now();
-        match send_query_to_server(*server, port, name, options, TRACE_HOP_TIMEOUT).await {
-            Ok(raw) => return Ok((*server, label.clone(), raw, start.elapsed())),
-            Err(e) => last_error = e,
-        }
-    }
-    Err(last_error)
 }
 
-/// Resolves one address for the first of `ns_names` that a server in
-/// `fallback_servers` can answer for - used only when a referral's
-/// additional section didn't include glue for any of its NS records. Only
-/// the first NS name is worth resolving: one working address is enough to
-/// continue the trace, and dig does the same rather than resolving every
-/// sibling NS just to have spares.
-async fn resolve_ns_glue(
-    ns_names: &[Name],
-    fallback_servers: &[IpAddr],
-    port: u16,
-) -> Vec<(IpAddr, Option<String>)> {
-    let Some(ns_name) = ns_names.first() else {
-        return Vec::new();
-    };
-    if fallback_servers.is_empty() {
-        return Vec::new();
+impl Hop<'_> {
+    /// Asks the servers of a delegation until one of them helps: those with a
+    /// known address first, then the `unresolved` ones, whose addresses are
+    /// looked up on `fallback_servers`. They are asked in turn - not in
+    /// parallel, since only the first one to answer matters.
+    ///
+    /// If none helps, the result is a response that says so (`REFUSED`,
+    /// `SERVFAIL`, ...), or without any the reason as a note for the user.
+    async fn ask(
+        &self,
+        candidates: &[Candidate],
+        unresolved: &[Name],
+        fallback_servers: &[IpAddr],
+    ) -> Result<(IpAddr, Option<String>, RawResponse, Duration), String> {
+        let mut useless = None;
+        let mut last_error = None;
+        for group in 0..=unresolved.len() {
+            let resolved;
+            let group = match group.checked_sub(1) {
+                None => candidates,
+                Some(n) => {
+                    resolved = resolve_ns(&unresolved[n], fallback_servers, self.port).await;
+                    &resolved
+                }
+            };
+            for (server, label) in group {
+                let start = Instant::now();
+                match send_query_to_server(*server, self.port, self.name, self.options, TRACE_HOP_TIMEOUT).await {
+                    Ok(raw) => {
+                        let helps = matches!(
+                            raw.message.metadata.response_code,
+                            ResponseCode::NoError | ResponseCode::NXDomain
+                        );
+                        let hit = (*server, label.clone(), raw, start.elapsed());
+                        if helps {
+                            return Ok(hit);
+                        }
+                        useless = Some(hit);
+                    }
+                    Err(e) => last_error = Some(e),
+                }
+            }
+        }
+        useless.ok_or_else(|| match last_error {
+            Some(e) => format!("No server for this delegation responded ({e})"),
+            None => "Could not resolve an address for the next delegation's servers".to_owned(),
+        })
     }
+}
 
-    let options = QueryOptions {
-        record_type: RecordType::A,
-        use_tcp: false,
-        recursion_desired: true,
-        dnssec_ok: false,
-        checking_disabled: false,
-    };
-
-    for &server in fallback_servers {
-        if let Ok(raw) = send_query_to_server(server, port, ns_name, options, TRACE_HOP_TIMEOUT).await {
-            let ips: Vec<(IpAddr, Option<String>)> = raw
-                .message
-                .answers
-                .iter()
-                .filter_map(|r| match r.data {
-                    RData::A(a) => Some(IpAddr::V4(a.0)),
-                    _ => None,
-                })
-                .map(|ip| (ip, Some(ns_name.to_string())))
-                .collect();
-            if !ips.is_empty() {
-                return ips;
+/// The addresses of a delegation's server for which the referral had none, from
+/// the first of `fallback_servers` that knows any - looked up the ordinary
+/// (recursive) way, same as dig does. IPv6 addresses only if there are no IPv4
+/// ones: one that works is enough.
+async fn resolve_ns(ns_name: &Name, fallback_servers: &[IpAddr], port: u16) -> Vec<Candidate> {
+    for record_type in [RecordType::A, RecordType::AAAA] {
+        let options = QueryOptions {
+            record_type,
+            use_tcp: false,
+            recursion_desired: true,
+            dnssec_ok: false,
+            checking_disabled: false,
+        };
+        for &server in fallback_servers {
+            let Ok(raw) = send_query_to_server(server, port, ns_name, options, TRACE_HOP_TIMEOUT).await else {
+                continue;
+            };
+            let addresses = raw.message.answers.iter().filter_map(record_address);
+            let found: Vec<_> = addresses.map(|ip| (ip, Some(ns_name.to_string()))).collect();
+            if !found.is_empty() {
+                return found;
             }
         }
     }
@@ -485,16 +479,19 @@ fn ns_target(record: &Record) -> Option<Name> {
 /// referral just named. `None` for anything else in the additional
 /// section (e.g. an OPT pseudo-record, or glue for an NS name that isn't
 /// part of this delegation).
-fn glue_address(record: &Record, ns_names: &[Name]) -> Option<(IpAddr, Option<String>)> {
+fn glue_address(record: &Record, ns_names: &[Name]) -> Option<Candidate> {
     if !ns_names.iter().any(|n| *n == record.name) {
         return None;
     }
-    let ip = match record.data {
-        RData::A(a) => IpAddr::V4(a.0),
-        RData::AAAA(aaaa) => IpAddr::V6(aaaa.0),
-        _ => return None,
-    };
-    Some((ip, Some(record.name.to_string())))
+    Some((record_address(record)?, Some(record.name.to_string())))
+}
+
+fn record_address(record: &Record) -> Option<IpAddr> {
+    match record.data {
+        RData::A(a) => Some(IpAddr::V4(a.0)),
+        RData::AAAA(aaaa) => Some(IpAddr::V6(aaaa.0)),
+        _ => None,
+    }
 }
 
 /// Parses `input` as a DNS name for the query, encoding umlauts and the like
@@ -908,6 +905,40 @@ pub(super) mod tests {
         let trace = trace_from(&[("root", LO)], port, "example.com.", RecordType::A, false, &[]).await;
         assert_eq!(trace.hops.len(), 2);
         assert!(trace.note.unwrap().contains("Could not resolve"));
+    }
+
+    #[tokio::test]
+    async fn a_trace_tries_every_server_of_a_delegation() {
+        // The first server's name leads nowhere, the second one refuses, the
+        // third one has no address in the referral either.
+        let port = serve([127, 0, 0, 1], 0, |q, _| {
+            let mut m = referral(q, ns("com.", "gone.example."), vec![a("lame.example.", [127, 0, 0, 2])]);
+            m.authorities.extend([ns("com.", "lame.example."), ns("com.", "good.example.")]);
+            m
+        })
+        .await;
+        let refuse = |q, _| {
+            let mut m = reply(q, Vec::new());
+            m.metadata.response_code = ResponseCode::Refused;
+            m
+        };
+        serve([127, 0, 0, 2], port, refuse).await;
+        serve([127, 0, 0, 3], port, |q, _| {
+            let good = q.queries[0].name() == &name("good.example.") && q.queries[0].query_type() == RecordType::A;
+            reply(q, if good { vec![a("good.example.", [127, 0, 0, 4])] } else { Vec::new() })
+        })
+        .await;
+        serve([127, 0, 0, 4], port, |q, _| reply(q, vec![a("example.com.", [192, 0, 2, 1])])).await;
+
+        let resolver = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
+        let run = async |fallback: &[IpAddr]| {
+            let trace = trace_from(&[("root", LO)], port, "example.com.", RecordType::A, false, fallback).await;
+            let last = trace.hops.last().unwrap();
+            (trace.hops.len(), last.server.to_string(), last.result.as_ref().unwrap().response_code.clone())
+        };
+        assert_eq!(run(&[resolver]).await, (2, "127.0.0.4".to_owned(), "NOERROR".to_owned()));
+        // If all of them refuse, that is the result.
+        assert_eq!(run(&[]).await, (2, "127.0.0.2".to_owned(), "REFUSED".to_owned()));
     }
 
     #[tokio::test]
