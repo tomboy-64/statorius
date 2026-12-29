@@ -75,12 +75,7 @@ impl DnsPingQuery {
             "" => DEFAULT_DNS_NAME,
             name => name,
         };
-        let mut name = if name.is_ascii() {
-            parse_query_name(name, record_type)?
-        } else {
-            Name::from_utf8(name).map_err(|e| format!("'{name}' is not a valid name: {e}"))?
-        }
-        .to_lowercase();
+        let mut name = parse_query_name(name, record_type)?.to_lowercase();
         name.set_fqdn(true);
         Ok(Self { name, record_type, use_tcp })
     }

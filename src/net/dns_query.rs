@@ -492,8 +492,8 @@ fn glue_address(record: &Record, ns_names: &[Name]) -> Option<(IpAddr, Option<St
     Some((ip, Some(record.name.to_string())))
 }
 
-/// Parses `input` as a DNS name for the query - almost always just
-/// `Name::from_ascii`, except for PTR: typing a literal IP address
+/// Parses `input` as a DNS name for the query, encoding umlauts and the like
+/// as IDNA demands (`xn--...`). With type PTR, typing a literal IP address
 /// implements a reverse lookup (dig's `-x` convenience) rather than making
 /// the user spell out `...in-addr.arpa.`/`...ip6.arpa.` by hand.
 pub(super) fn parse_query_name(input: &str, record_type: RecordType) -> Result<Name, String> {
@@ -506,7 +506,9 @@ pub(super) fn parse_query_name(input: &str, record_type: RecordType) -> Result<N
             return Ok(Name::from(ip));
         }
     }
-    Name::from_ascii(trimmed).map_err(|e| format!("'{trimmed}' is not a valid name: {e}"))
+    // Only for those: IDNA refuses some ASCII names that DNS allows.
+    let name = if trimmed.is_ascii() { Name::from_ascii(trimmed) } else { Name::from_utf8(trimmed) };
+    name.map_err(|e| format!("'{trimmed}' is not a valid name: {e}"))
 }
 
 /// What `send_query_to_server` hands back on success - the parsed message
@@ -774,6 +776,14 @@ pub(super) mod tests {
         checking_disabled: false,
     };
     const LO: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    #[test]
+    fn names_with_umlauts_are_encoded() {
+        let parse = |s| parse_query_name(s, RecordType::A).map(|n| n.to_ascii());
+        assert_eq!(parse(" m\u{fc}ller.example "), Ok("xn--mller-kva.example".to_owned()));
+        assert_eq!(parse("_sip._udp.example"), Ok("_sip._udp.example".to_owned()));
+        assert!(parse("a..b").is_err());
+    }
 
     #[tokio::test]
     async fn every_server_gets_its_own_result() {
