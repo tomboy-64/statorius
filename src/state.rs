@@ -3,6 +3,8 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::net::http_ping::HttpRequest;
+
 /// How many recent samples we keep per target, for both the rolling average
 /// and the hover tooltip.
 pub const HISTORY_LEN: usize = 15;
@@ -24,6 +26,9 @@ pub enum PingMethod {
     /// socket error, or silence) - see `backend::UdpProbeBackend` for why
     /// silence is reported as `Timeout` rather than a positive result.
     Udp { port: u16 },
+    /// A plain-text HTTP `GET`; any status code is a success - see
+    /// `net::http_ping`. TLS is not supported.
+    Http { port: u16, request: Arc<HttpRequest> },
 }
 
 /// Which protocol a plain ping uses - the part of `PingMethod` that decides
@@ -33,14 +38,15 @@ pub enum PingProto {
     Icmp,
     Tcp,
     Udp,
+    Http,
 }
 
 /// Identity of one pinger: target address (+ interface for a link-local IPv6
-/// address) + protocol (+ port for TCP/UDP, `0` for ICMP). The same address
+/// address) + protocol (+ port, `0` for ICMP; + host name and path for HTTP). The same address
 /// can therefore have an ICMP, a TCP and a UDP pinger side by side, and e.g.
 /// TCP/22 next to TCP/443; (re)starting with an identical key restarts that
 /// pinger instead of adding another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PingKey {
     pub target: IpAddr,
     /// Interface index for a link-local IPv6 target (`fe80::1%eth0`),
@@ -48,6 +54,9 @@ pub struct PingKey {
     pub scope: u32,
     pub proto: PingProto,
     pub port: u16,
+    /// HTTP only: virtual hosts share an address and port, so what is asked
+    /// for tells pingers apart as well.
+    pub http: Option<Arc<HttpRequest>>,
 }
 
 impl PingMethod {
@@ -56,23 +65,31 @@ impl PingMethod {
             PingMethod::Icmp { .. } => PingProto::Icmp,
             PingMethod::Tcp { .. } => PingProto::Tcp,
             PingMethod::Udp { .. } => PingProto::Udp,
+            PingMethod::Http { .. } => PingProto::Http,
         }
     }
 
     pub fn key(&self, target: IpAddr, scope: u32) -> PingKey {
         let port = match self {
             PingMethod::Icmp { .. } => 0,
-            PingMethod::Tcp { port } | PingMethod::Udp { port } => *port,
+            PingMethod::Tcp { port }
+            | PingMethod::Udp { port }
+            | PingMethod::Http { port, .. } => *port,
         };
-        PingKey { target, scope, proto: self.proto(), port }
+        let http = match self {
+            PingMethod::Http { request, .. } => Some(request.clone()),
+            _ => None,
+        };
+        PingKey { target, scope, proto: self.proto(), port, http }
     }
 
-    /// Short label for the list: `ICMP`, `TCP/443`, `UDP/53`.
+    /// Short label for the list: `ICMP`, `TCP/443`, `UDP/53`, `HTTP/80`.
     pub fn label(&self) -> String {
         match self {
             PingMethod::Icmp { .. } => "ICMP".to_owned(),
             PingMethod::Tcp { port } => format!("TCP/{port}"),
             PingMethod::Udp { port } => format!("UDP/{port}"),
+            PingMethod::Http { port, .. } => format!("HTTP/{port}"),
         }
     }
 
@@ -84,6 +101,10 @@ impl PingMethod {
             PingMethod::Udp { .. } => {
                 "Empty UDP datagram \u{2192} reply (open) or ICMP port unreachable (closed); \
                  silence = open or filtered"
+            }
+            PingMethod::Http { .. } => {
+                "New TCP connection + HTTP GET \u{2192} status code. The time runs from the \
+                 connection attempt to the status line; redirects are not followed."
             }
         }
     }
@@ -108,6 +129,9 @@ pub struct PingRequest {
 #[derive(Debug, Clone)]
 pub enum PingResult {
     Success(Duration),
+    /// HTTP only: a status code came back. Always a success, whatever the
+    /// code is. `line` is the status line as received.
+    HttpStatus { rtt: Duration, code: u16, line: String },
     /// Nothing came back within the timeout (ICMP/TCP: probe or answer
     /// lost, or silently filtered).
     Timeout,
@@ -121,6 +145,16 @@ pub enum PingResult {
     Rejected { short: String, detail: String },
     /// Local problem (socket creation, send failure, ...).
     Error(String),
+}
+
+impl PingResult {
+    /// The round-trip time of a successful attempt, `None` for any other.
+    pub fn rtt(&self) -> Option<Duration> {
+        match self {
+            PingResult::Success(rtt) | PingResult::HttpStatus { rtt, .. } => Some(*rtt),
+            _ => None,
+        }
+    }
 }
 
 /// Commands the UI sends to the worker. Continuous pinging means there's no
@@ -250,17 +284,17 @@ impl SharedState {
 
     /// Record the outcome of one ping attempt against `target`, pushing it into
     /// the rolling history (dropping the oldest sample once it's full).
-    pub fn record_result(&self, key: PingKey, result: PingResult) {
+    pub fn record_result(&self, key: &PingKey, result: PingResult) {
         let mut map = self.inner.lock().unwrap();
         // Only ever reached for a key `ensure_target` has registered (or
         // that was deleted meanwhile - then the result is simply dropped,
         // rather than resurrecting a row the user just removed).
-        let Some(entry) = map.get_mut(&key) else {
+        let Some(entry) = map.get_mut(key) else {
             return;
         };
 
         entry.attempts += 1;
-        if let PingResult::Success(_) = &result {
+        if result.rtt().is_some() {
             entry.successes += 1;
             entry.last_updated = Some(Instant::now());
         }
@@ -274,17 +308,17 @@ impl SharedState {
 
     /// Mark whether a target's continuous loop is currently active, so the UI
     /// can show a stop-sign vs. a play-sign.
-    pub fn set_running(&self, key: PingKey, running: bool) {
+    pub fn set_running(&self, key: &PingKey, running: bool) {
         let mut map = self.inner.lock().unwrap();
-        if let Some(entry) = map.get_mut(&key) {
+        if let Some(entry) = map.get_mut(key) {
             entry.running = running;
         }
     }
 
     /// Forget a target entirely (used by the delete/"X" control).
-    pub fn remove(&self, key: PingKey) {
+    pub fn remove(&self, key: &PingKey) {
         let mut map = self.inner.lock().unwrap();
-        map.remove(&key);
+        map.remove(key);
     }
 
     /// Snapshot every known target for rendering. Cloned out so the UI never holds
@@ -292,7 +326,7 @@ impl SharedState {
     pub fn snapshot(&self) -> Vec<PingEntry> {
         let map = self.inner.lock().unwrap();
         let mut entries: Vec<PingEntry> = map.values().cloned().collect();
-        entries.sort_by_key(|e| e.key);
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
         entries
     }
 }
@@ -336,14 +370,35 @@ mod tests {
     }
 
     #[test]
+    fn http_pingers_are_told_apart_by_host_and_path() {
+        let st = SharedState::new();
+        let http = |host: &str, path: &str| PingMethod::Http {
+            port: 80,
+            request: Arc::new(HttpRequest::new(host, path).unwrap()),
+        };
+        st.ensure_target(IP, 0, http("a.example", "/"), None, None);
+        st.ensure_target(IP, 0, http("b.example", "/"), None, None);
+        st.ensure_target(IP, 0, http("b.example", "/health"), None, None);
+        st.ensure_target(IP, 0, http("B.example", ""), None, None);
+        st.ensure_target(IP, 0, PingMethod::Tcp { port: 80 }, None, None);
+        assert_eq!(st.snapshot().len(), 4);
+
+        let key = http("a.example", "/").key(IP, 0);
+        let rtt = Duration::from_millis(3);
+        st.record_result(&key, PingResult::HttpStatus { rtt, code: 503, line: String::new() });
+        let snap = st.snapshot();
+        assert_eq!(snap.iter().filter(|e| e.successes == 1).count(), 1);
+    }
+
+    #[test]
     fn results_land_on_their_own_pinger_and_delete_is_scoped() {
         let st = SharedState::new();
         let tcp = PingMethod::Tcp { port: 443 };
         let udp = PingMethod::Udp { port: 443 };
         st.ensure_target(IP, 0, tcp.clone(), None, None);
         st.ensure_target(IP, 0, udp.clone(), None, None);
-        st.record_result(tcp.key(IP, 0), PingResult::Success(Duration::from_millis(3)));
-        st.record_result(udp.key(IP, 0), PingResult::Silent);
+        st.record_result(&tcp.key(IP, 0), PingResult::Success(Duration::from_millis(3)));
+        st.record_result(&udp.key(IP, 0), PingResult::Silent);
         let snap = st.snapshot();
         let t = snap.iter().find(|e| e.key.proto == PingProto::Tcp).unwrap();
         let u = snap.iter().find(|e| e.key.proto == PingProto::Udp).unwrap();
@@ -352,10 +407,10 @@ mod tests {
         assert_eq!(t.successes, 1);
         assert_eq!(u.successes, 0);
 
-        st.remove(tcp.key(IP, 0));
+        st.remove(&tcp.key(IP, 0));
         assert_eq!(st.snapshot().len(), 1);
         // A late result for a deleted pinger must not resurrect it.
-        st.record_result(tcp.key(IP, 0), PingResult::Timeout);
+        st.record_result(&tcp.key(IP, 0), PingResult::Timeout);
         assert_eq!(st.snapshot().len(), 1);
     }
 }

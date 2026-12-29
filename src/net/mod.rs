@@ -5,6 +5,7 @@ pub(crate) mod dhcpv6;
 pub(crate) mod dhcp_state;
 pub(crate) mod dns;
 pub(crate) mod dns_query;
+pub(crate) mod http_ping;
 mod l2_engine;
 mod l2_frame;
 pub(crate) mod l2_helper;
@@ -24,6 +25,7 @@ use surge_ping::{Client, Config, PingIdentifier, ICMP};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use http_ping::HttpBackend;
 use backend::{IcmpSocketBackend, PingBackend, TcpConnectBackend, UdpProbeBackend};
 use crate::state::{PingKey, PingMethod, PingResult, SharedState, WorkerCommand};
 
@@ -74,8 +76,8 @@ pub async fn ping_worker(mut rx: mpsc::Receiver<WorkerCommand>, state: SharedSta
         match command {
             WorkerCommand::Start(request) => {
                 let target = request.target;
-                // One loop per (address, protocol, port): the same address
-                // can run ICMP, TCP and UDP side by side.
+                // One loop per `PingKey`: the same address
+                // can run ICMP, TCP, UDP and HTTP side by side.
                 let key = request.method.key(target, request.scope);
 
                 // Re-starting an already-running pinger (same key) replaces
@@ -97,7 +99,7 @@ pub async fn ping_worker(mut rx: mpsc::Receiver<WorkerCommand>, state: SharedSta
                     request.count,
                     request.label.clone(),
                 );
-                state.set_running(key, true);
+                state.set_running(&key, true);
 
                 let ident = next_ident;
                 next_ident = next_ident.wrapping_add(1);
@@ -120,14 +122,17 @@ pub async fn ping_worker(mut rx: mpsc::Receiver<WorkerCommand>, state: SharedSta
                         {
                             Ok(b) => Box::new(b),
                             Err(msg) => {
-                                state.record_result(key, PingResult::Error(msg));
-                                state.set_running(key, false);
+                                state.record_result(&key, PingResult::Error(msg));
+                                state.set_running(&key, false);
                                 continue;
                             }
                         }
                     }
                     PingMethod::Tcp { port } => Box::new(TcpConnectBackend::new(*port, request.scope)),
                     PingMethod::Udp { port } => Box::new(UdpProbeBackend::new(*port, request.scope)),
+                    PingMethod::Http { port, request: http } => {
+                        Box::new(HttpBackend::new(*port, request.scope, (**http).clone()))
+                    }
                 };
 
                 let stop_flag = Arc::new(AtomicBool::new(false));
@@ -135,8 +140,9 @@ pub async fn ping_worker(mut rx: mpsc::Receiver<WorkerCommand>, state: SharedSta
                 let task_state = state.clone();
                 let count = request.count;
 
+                let task_key = key.clone();
                 let task = tokio::spawn(async move {
-                    run_continuous_ping(key, backend, task_state, task_stop_flag, count).await;
+                    run_continuous_ping(task_key, backend, task_state, task_stop_flag, count).await;
                 });
 
                 handles.insert(key, TargetHandle { stop_flag, task });
@@ -150,7 +156,7 @@ pub async fn ping_worker(mut rx: mpsc::Receiver<WorkerCommand>, state: SharedSta
                 if let Some(handle) = handles.remove(&key) {
                     handle.stop_flag.store(true, Ordering::Relaxed);
                 }
-                state.set_running(key, false);
+                state.set_running(&key, false);
             }
 
             WorkerCommand::Delete(key) => {
@@ -159,7 +165,7 @@ pub async fn ping_worker(mut rx: mpsc::Receiver<WorkerCommand>, state: SharedSta
                     handle.task.abort();
                     let _ = handle.task.await;
                 }
-                state.remove(key);
+                state.remove(&key);
             }
         }
     }
@@ -169,7 +175,7 @@ pub async fn ping_worker(mut rx: mpsc::Receiver<WorkerCommand>, state: SharedSta
 /// (if `count` is `Some`) until that many attempts have completed - ping,
 /// record the result, wait out `PING_INTERVAL` (checking `stop_flag`
 /// periodically), repeat. Entirely backend-agnostic - it doesn't know or care
-/// whether `backend` is an ICMP/TCP/UDP socket or a raw-L2 impl.
+/// whether `backend` is an ICMP/TCP/UDP/HTTP socket or a raw-L2 impl.
 async fn run_continuous_ping(
     key: PingKey,
     mut backend: Box<dyn PingBackend>,
@@ -190,14 +196,14 @@ async fn run_continuous_ping(
         if stop_flag.load(Ordering::Relaxed) {
             break;
         }
-        state.record_result(key, result);
+        state.record_result(&key, result);
         completed += 1;
 
         if count.is_some_and(|limit| completed >= limit) {
             // Ran out its count on its own, same end state as a manual
             // Stop - the ▶ button resumes it for another `count`-sized run
             // rather than defaulting back to unlimited (see `PingEntry`).
-            state.set_running(key, false);
+            state.set_running(&key, false);
             break;
         }
 

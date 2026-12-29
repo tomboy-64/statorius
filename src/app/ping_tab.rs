@@ -1,15 +1,17 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use eframe::egui;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::net::dns::DnsCommand;
+use crate::net::http_ping::{self, HttpRequest, DEFAULT_HTTP_PORT};
 use crate::net::scope;
 use crate::state::{PingEntry, PingMethod, PingRequest, WorkerCommand, DEFAULT_ICMP_PAYLOAD_SIZE};
 
 use super::widgets::{
-    render_last_indicator, render_ping_average_indicator, render_since_indicator_pending,
+    render_last_http_indicator, render_last_indicator, render_ping_average_indicator, render_since_indicator_pending,
 };
 use super::{PingMethodChoice, StatoriusApp};
 
@@ -66,10 +68,11 @@ pub(super) struct PingListLoadState {
 impl StatoriusApp {
     /// Builds a `PingMethod` from the Method selector and its associated
     /// port/size field, exactly as currently typed. An empty port defaults
-    /// to `DEFAULT_UDP_PORT` for UDP; TCP has no such default and errors
-    /// instead, same as an empty/non-numeric payload size or TCP port
-    /// always has.
-    fn current_ping_method(&self) -> Result<PingMethod, String> {
+    /// to `DEFAULT_UDP_PORT` for UDP and `DEFAULT_HTTP_PORT` for HTTP; TCP
+    /// has no such default and errors instead, same as a non-numeric payload
+    /// size or port. `hostname` is the target if it is a name rather than an
+    /// address; HTTP then asks for that name instead of the Host field's.
+    fn current_ping_method(&self, hostname: Option<&str>) -> Result<PingMethod, String> {
         match self.ping_method_choice {
             PingMethodChoice::Icmp => {
                 let text = self.ping_icmp_size_input.trim();
@@ -96,6 +99,17 @@ impl StatoriusApp {
                     text.parse().map_err(|_| format!("'{text}' isn't a valid port number"))?
                 };
                 Ok(PingMethod::Udp { port })
+            }
+            PingMethodChoice::Http => {
+                let text = self.ping_port_input.trim();
+                let port: u16 = if text.is_empty() {
+                    DEFAULT_HTTP_PORT
+                } else {
+                    text.parse().map_err(|_| format!("'{text}' isn't a valid port number"))?
+                };
+                let host = hostname.unwrap_or(&self.ping_http_host_input);
+                let request = HttpRequest::new(host, &self.ping_http_path_input)?;
+                Ok(PingMethod::Http { port, request: Arc::new(request) })
             }
         }
     }
@@ -128,7 +142,25 @@ impl StatoriusApp {
     /// (Mixing a hostname with literal IPs/CIDRs in the same submission
     /// isn't supported - the whole input either is entirely IP/CIDR-shaped,
     /// or is tried as one hostname.)
+    ///
+    /// With HTTP selected, a pasted `http://` URL is first spread over the
+    /// target, port and path fields.
     fn submit_ping_target(&mut self) {
+        if self.ping_method_choice == PingMethodChoice::Http {
+            match http_ping::parse_url(&self.target_input) {
+                Some(Ok(url)) => {
+                    self.target_input = url.host;
+                    self.ping_port_input = url.port.map(|p| p.to_string()).unwrap_or_default();
+                    self.ping_http_path_input = url.path;
+                }
+                Some(Err(e)) => {
+                    self.last_error = Some(e);
+                    return;
+                }
+                None => {}
+            }
+        }
+
         let trimmed = self.target_input.trim().to_owned();
 
         let parts: Vec<&str> = trimmed
@@ -153,7 +185,7 @@ impl StatoriusApp {
                 }
             }
 
-            let method = match self.current_ping_method() {
+            let method = match self.current_ping_method(None) {
                 Ok(m) => m,
                 Err(e) => {
                     self.last_error = Some(e);
@@ -196,7 +228,7 @@ impl StatoriusApp {
         // bad field is reported immediately instead of after a DNS round
         // trip - and so the lookup's result is pinged with what was
         // selected at submit time.
-        let method = match self.current_ping_method() {
+        let method = match self.current_ping_method(Some(&trimmed)) {
             Ok(m) => m,
             Err(e) => {
                 self.last_error = Some(e);
@@ -232,7 +264,7 @@ impl StatoriusApp {
 
     /// Checks whether the in-flight hostname lookup (if any) has finished,
     /// and applies its result: on success, every resolved A/AAAA address (ICMP)
-    /// or just one of them (TCP/UDP) is started as a ping target immediately (labelled with the hostname,
+    /// or just one of them (TCP/UDP/HTTP) is started as a ping target immediately (labelled with the hostname,
     /// `target_input` is left untouched); on failure, `dns_failed_for` is
     /// set so the input renders in red until the user edits it. Called once per frame from `ui_ping_tab`, the same way the
     /// L2 tab polls its own duplicate-check oneshot.
@@ -252,7 +284,7 @@ impl StatoriusApp {
                     return;
                 };
 
-                // A TCP/UDP ping against a hostname probes one endpoint, not
+                // A TCP/UDP/HTTP ping against a hostname probes one endpoint, not
                 // every A/AAAA record behind it (a name with several
                 // records would otherwise start several pingers for the one
                 // port the user typed): the first IPv4 address, or the first
@@ -319,7 +351,7 @@ impl StatoriusApp {
         };
 
         // One line per address (with its `%interface` if scoped), even if
-        // it runs ICMP + TCP + UDP pingers.
+        // it runs several pingers.
         let targets: Vec<String> = self
             .state
             .snapshot()
@@ -565,11 +597,13 @@ impl StatoriusApp {
                     PingMethodChoice::Icmp => "ICMP",
                     PingMethodChoice::Tcp => "TCP",
                     PingMethodChoice::Udp => "UDP",
+                    PingMethodChoice::Http => "HTTP",
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Icmp, "ICMP");
                     ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Tcp, "TCP");
                     ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Udp, "UDP");
+                    ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Http, "HTTP");
                 });
 
             match self.ping_method_choice {
@@ -604,6 +638,15 @@ impl StatoriusApp {
                     )
                         .on_hover_text(format!("Defaults to {DEFAULT_UDP_PORT} (DNS) if left empty."));
                 }
+                PingMethodChoice::Http => {
+                    ui.label("Port:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ping_port_input)
+                            .desired_width(50.0)
+                            .hint_text(DEFAULT_HTTP_PORT.to_string()),
+                    )
+                        .on_hover_text(format!("Defaults to {DEFAULT_HTTP_PORT} if left empty."));
+                }
             }
 
             ui.label("Count:");
@@ -616,6 +659,10 @@ impl StatoriusApp {
 
             ui.label("Target box also takes a subnet, e.g. 192.168.1.0/24");
         });
+
+        if self.ping_method_choice == PingMethodChoice::Http {
+            self.ui_http_fields(ui);
+        }
 
         if let Some(err) = &self.last_error {
             ui.colored_label(egui::Color32::RED, err);
@@ -713,7 +760,11 @@ impl StatoriusApp {
                         ui.label(&entry.target_text);
                         ui.label(entry.method.label())
                             .on_hover_text(entry.method.wire_description());
-                        render_last_indicator(ui, &entry.last_result);
+                        if entry.key.http.is_some() {
+                            render_last_http_indicator(ui, &entry.last_result);
+                        } else {
+                            render_last_indicator(ui, &entry.last_result);
+                        }
                         render_since_indicator_pending(ui, &entry.last_updated, entry.started_at);
                         render_ping_average_indicator(ui, &entry.samples);
                         render_controls(ui, &entry, &self.tx);
@@ -760,9 +811,71 @@ impl StatoriusApp {
     }
 }
 
+impl StatoriusApp {
+    /// Path and Host for an HTTP ping. A hostname target already says which
+    /// host to ask for, so the Host field then only displays it; for an IP
+    /// address (or range) it is free to edit.
+    fn ui_http_fields(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Path:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.ping_http_path_input)
+                    .desired_width(180.0)
+                    .hint_text("/"),
+            )
+                .on_hover_text("Path to request, with an optional ?query. Empty = /");
+
+            ui.label("Host:");
+            match hostname_in(&self.target_input) {
+                Some(mut name) => {
+                    ui.add_enabled(
+                        false,
+                        egui::TextEdit::singleline(&mut name).desired_width(180.0),
+                    )
+                        .on_disabled_hover_text(
+                            "The target is a hostname, so the server is asked for that name. To \
+                             ask for another one, enter the server's IP address as target.",
+                        );
+                }
+                None => {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ping_http_host_input)
+                            .desired_width(180.0)
+                            .hint_text("the IP address"),
+                    )
+                        .on_hover_text(
+                            "Name to ask the server at this IP address for (Host header), e.g. \
+                             www.example.com. Needed if it serves several sites. Empty = the IP \
+                             address itself.",
+                        );
+                }
+            }
+        });
+    }
+}
+
+/// The hostname in the target box, `None` while it is empty or holds IP
+/// addresses or ranges. Only looks at the shape of the text, since it runs
+/// every frame; `submit_ping_target` does the real validation.
+fn hostname_in(input: &str) -> Option<String> {
+    let host = match http_ping::parse_url(input) {
+        Some(Ok(url)) => url.host,
+        Some(Err(_)) => return None,
+        None => input.trim().to_owned(),
+    };
+    let is_address = |part: &str| {
+        let base = part.split(['%', '/']).next().unwrap_or(part);
+        base.trim().parse::<IpAddr>().is_ok()
+    };
+    let mut parts = host.split(',').map(str::trim).filter(|p| !p.is_empty()).peekable();
+    parts.peek()?;
+    if parts.all(is_address) { None } else { Some(host) }
+}
+
 /// Stop/play toggle (pauses or resumes this pinger's continuous loop), a
 /// delete ("X") button that tears the pinger down entirely, and - for
-/// targets that came from a hostname - that hostname in parentheses.
+/// targets that came from a hostname - that hostname in parentheses. An HTTP
+/// pinger shows its URL instead.
 fn render_controls(ui: &mut egui::Ui, entry: &PingEntry, tx: &mpsc::Sender<WorkerCommand>) {
     ui.horizontal(|ui| {
         let toggle_symbol = if entry.running { "\u{23f9}" } else { "\u{25b6}" };
@@ -773,7 +886,7 @@ fn render_controls(ui: &mut egui::Ui, entry: &PingEntry, tx: &mpsc::Sender<Worke
         };
         if ui.small_button(toggle_symbol).on_hover_text(toggle_hover).clicked() {
             if entry.running {
-                let _ = tx.try_send(WorkerCommand::Stop(entry.key));
+                let _ = tx.try_send(WorkerCommand::Stop(entry.key.clone()));
             } else {
                 let request = PingRequest {
                     target: entry.target,
@@ -791,12 +904,17 @@ fn render_controls(ui: &mut egui::Ui, entry: &PingEntry, tx: &mpsc::Sender<Worke
             .on_hover_text("Delete this pinger")
             .clicked()
         {
-            let _ = tx.try_send(WorkerCommand::Delete(entry.key));
+            let _ = tx.try_send(WorkerCommand::Delete(entry.key.clone()));
         }
 
-        // The hostname this address was resolved from, if any - display
-        // only; the row is still keyed and sorted by IP.
-        if let Some(name) = &entry.label {
+        // What an HTTP pinger asks for, unless that is just the address; for
+        // the others the hostname this address was resolved from, if any.
+        // Display only; the row is still sorted by IP.
+        if let PingMethod::Http { port, request } = &entry.method {
+            if !request.is_plain() {
+                ui.label(request.url(entry.target, *port));
+            }
+        } else if let Some(name) = &entry.label {
             ui.label(format!("({name})"));
         }
     });
@@ -908,6 +1026,15 @@ mod tests {
         let err = expand_target_part("fe80::1").unwrap().unwrap_err();
         assert!(err.contains("needs an interface"), "{err}");
         assert!(expand_target_part("2001:db8::1%3").unwrap().is_err());
+    }
+
+    #[test]
+    fn the_host_field_follows_the_target() {
+        for address in ["", " ", "10.0.0.1", "10.0.0.1, ::1", "10.0.0.0/24", "fe80::1%eth0", "http://10.0.0.1:81/x"] {
+            assert_eq!(hostname_in(address), None, "{address:?}");
+        }
+        assert_eq!(hostname_in(" example.com ").as_deref(), Some("example.com"));
+        assert_eq!(hostname_in("http://example.com/x").as_deref(), Some("example.com"));
     }
 
     #[test]

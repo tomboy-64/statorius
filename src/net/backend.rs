@@ -88,7 +88,7 @@ impl PingBackend for IcmpSocketBackend {
 
 /// The socket address for a probe target; `scope` is the interface index of
 /// a link-local IPv6 target (`0` = none, and always ignored for IPv4).
-fn socket_addr(target: IpAddr, port: u16, scope: u32) -> std::net::SocketAddr {
+pub(super) fn socket_addr(target: IpAddr, port: u16, scope: u32) -> std::net::SocketAddr {
     match target {
         IpAddr::V4(v4) => std::net::SocketAddr::V4(std::net::SocketAddrV4::new(v4, port)),
         IpAddr::V6(v6) => std::net::SocketAddr::V6(std::net::SocketAddrV6::new(v6, port, 0, scope)),
@@ -169,6 +169,24 @@ fn classify_unreachable(e: &std::io::Error) -> Option<(String, String)> {
     Some((short.to_owned(), format!("{short} (ICMP from the path, as reported by the OS: {e})")))
 }
 
+/// What a failed TCP connection attempt to `port` says about the target.
+pub(super) fn connect_failure(e: std::io::Error, port: u16) -> PingResult {
+    match e.kind() {
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset => {
+            PingResult::Rejected {
+                short: "refused (RST)".to_owned(),
+                detail: format!(
+                    "TCP RST in reply to the SYN: host is up, port {port} is closed ({e})"
+                ),
+            }
+        }
+        _ => match classify_unreachable(&e) {
+            Some((short, detail)) => PingResult::Rejected { short, detail },
+            None => PingResult::Error(e.to_string()),
+        },
+    }
+}
+
 /// TCP "SYN ping": one connection attempt per round, read purely from how
 /// the handshake's first leg is answered -
 /// - SYN/ACK: port open, RTT = time until it arrived;
@@ -218,21 +236,7 @@ impl PingBackend for TcpConnectBackend {
         match timeout(TCP_TIMEOUT, socket.connect(addr)).await {
             // The stream is dropped right here -> RST (zero linger).
             Ok(Ok(_stream)) => PingResult::Success(start.elapsed()),
-            Ok(Err(e)) => match e.kind() {
-                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset => {
-                    PingResult::Rejected {
-                        short: "refused (RST)".to_owned(),
-                        detail: format!(
-                            "TCP RST in reply to the SYN: host is up, port {} is closed ({e})",
-                            self.port
-                        ),
-                    }
-                }
-                _ => match classify_unreachable(&e) {
-                    Some((short, detail)) => PingResult::Rejected { short, detail },
-                    None => PingResult::Error(e.to_string()),
-                },
-            },
+            Ok(Err(e)) => connect_failure(e, self.port),
             Err(_) => PingResult::Timeout,
         }
     }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0-pre1
+
+- HTTP pings in the Ping tab: each attempt opens a new connection, sends a plain-text `GET` and shows the status code next to the time (`12.3ms · 200`). Any status code counts as an answer; only getting none is a failure, shown as `none` with the reason (timeout, refused, connection closed, not HTTP, ...). Redirects are shown, not followed. HTTPS is not supported yet.
+- Port (default 80) and path (default `/`) are configurable. For a hostname target the `Host` header is that name; for an IP address or range a Host field sets it, and defaults to the address.
+- A pasted `http://` URL is split into the target, port and path fields.
+- Different host names or paths on the same address and port are separate pingers, and the list shows the URL of each.
+- Pre-release versions work in the packaging: the release workflow gives the MSI a numeric version (`0.9.0.1`), marks the GitHub release as a pre-release, and `arch/PKGBUILD` uses `0.9.0pre1`. Installing the final version replaces the pre-release.
+
 ## 0.8.3
 
 - Link-local IPv6 targets (`fe80::/10`, and the `ff01::`/`ff02::` multicast scopes) work in the Ping tab for ICMP, TCP and UDP: the interface is part of the target, `fe80::1%eth0` by name or `fe80::1%3` by index (the usual spelling on Windows). A link-local address without an interface is rejected with an explanation instead of failing in the socket layer, and a zone on any other address is rejected as well. The same address on two interfaces is two pingers; saved `.ips` lists keep the `%interface`.

@@ -22,6 +22,9 @@ pub(super) fn render_last_indicator(ui: &mut egui::Ui, last_result: &Option<Ping
         Some(PingResult::Success(rtt)) => {
             ui.colored_label(GREEN, format!("{rtt:.1?}"));
         }
+        Some(PingResult::HttpStatus { rtt, code, line }) => {
+            ui.colored_label(GREEN, format!("{rtt:.1?} \u{b7} {code}")).on_hover_text(line.as_str());
+        }
         Some(PingResult::Timeout) => {
             ui.colored_label(RED, "timeout")
                 .on_hover_text("No reply within the timeout (probe or answer lost, or filtered)");
@@ -41,6 +44,19 @@ pub(super) fn render_last_indicator(ui: &mut egui::Ui, last_result: &Option<Ping
             ui.colored_label(RED, "error").on_hover_text(e.as_str());
         }
     }
+}
+
+/// Ping-tab variant of the "last" indicator for HTTP pingers: a failure's
+/// reason is followed by `none` in the place of the status code.
+pub(super) fn render_last_http_indicator(ui: &mut egui::Ui, last_result: &Option<PingResult>) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        render_last_indicator(ui, last_result);
+        if last_result.as_ref().is_some_and(|r| r.rtt().is_none()) {
+            ui.colored_label(RED, " \u{b7} none")
+                .on_hover_text("No HTTP status code was received");
+        }
+    });
 }
 
 /// Timer showing how long ago the last result was recorded, with second
@@ -63,7 +79,7 @@ pub(super) fn render_since_indicator(ui: &mut egui::Ui, last_updated: &Option<In
 /// `render_since_indicator`; until then it counts up from `started_at` (when
 /// pinging began) and appends a `*` to flag that nothing has answered yet.
 /// The `*` disappears by itself the moment `last_updated` becomes `Some`.
-/// Backend-agnostic - ICMP, TCP and UDP all feed the same
+/// Backend-agnostic - ICMP, TCP, UDP and HTTP all feed the same
 /// `last_updated`/`started_at` pair. (The L2 list keeps using the plain
 /// version above.)
 pub(super) fn render_since_indicator_pending(
@@ -158,7 +174,7 @@ fn rolling_average(history: &VecDeque<Option<Duration>>) -> Option<Duration> {
 pub(super) fn render_ping_average_indicator(ui: &mut egui::Ui, samples: &VecDeque<PingResult>) {
     let durations: VecDeque<Option<Duration>> = samples
         .iter()
-        .map(|s| if let PingResult::Success(d) = s { Some(*d) } else { None })
+        .map(PingResult::rtt)
         .collect();
     let average = rolling_average(&durations);
     let all_silent =
@@ -194,6 +210,9 @@ pub(super) fn render_ping_average_indicator(ui: &mut egui::Ui, samples: &VecDequ
             match sample {
                 PingResult::Success(d) => {
                     ui.colored_label(GREEN, format!("{d:.1?}"));
+                }
+                PingResult::HttpStatus { rtt, line, .. } => {
+                    ui.colored_label(GREEN, format!("{rtt:.1?} \u{b7} {line}"));
                 }
                 PingResult::Timeout => {
                     ui.colored_label(RED, "timeout");

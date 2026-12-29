@@ -25,8 +25,9 @@ Async pattern used everywhere: the UI sends commands over an `mpsc` channel to a
 
 - `main.rs` - wires channels/tasks, window options, graphics setup, `run_native`; on failure hands over to `startup_failure`.
 - `app/` - UI. `mod.rs` (app struct, tab bar) and one file per tab: `ping_tab`, `l2_tab`, `dhcp_tab`, `dns_tab`, `interfaces_tab`, `about_tab`; `widgets.rs` shared indicators.
-- `state.rs` - ping state: a pinger is identified by `PingKey` (address, interface scope for link-local IPv6, protocol, port; ICMP port 0), so ICMP/TCP/UDP pingers per address coexist. `PingResult`: `Success`, `Timeout`, `Silent` (UDP no reply = open or filtered, not a failure), `Rejected{short,detail}` (RST, ICMP unreachable, ...), `Error`.
+- `state.rs` - ping state: a pinger is identified by `PingKey` (address, interface scope for link-local IPv6, protocol, port; ICMP port 0; for HTTP also `Host` name and path), so ICMP/TCP/UDP/HTTP pingers per address coexist. `PingResult`: `Success`, `HttpStatus` (any status code, also a success), `Timeout`, `Silent` (UDP no reply = open or filtered, not a failure), `Rejected{short,detail}` (RST, ICMP unreachable, ...), `Error`.
 - `net/backend.rs` - `PingBackend` trait with ICMP (surge-ping; ICMP error replies are classified, not counted as success), TCP (kernel `connect()`, zero linger, so RST on close) and UDP null-probe backends. `net/mod.rs` - the ping worker and per-pinger loops.
+- `net/http_ping.rs` - HTTP ping backend (plain `GET` over `TcpStream`, no HTTP crate, no TLS), `HttpRequest` (validated `Host` name + path) and URL splitting for the target box.
 - `net/l2*.rs` - L2 mode: `l2.rs` readiness probe, `l2_manager.rs` (GUI side), `l2_helper.rs`, `l2_engine.rs` (job engine: ARP/NDP ping, ICMP echo, ICMP timestamp (IPv4 only), duplicate check), `l2_frame.rs` (Ethernet/VLAN/IP/ICMP/UDP build+parse), `l2_pinger.rs` (L2 target list), `windows_elevate.rs`.
 - `net/dhcp*.rs` - passive DHCP sniffer (runs in the helper, captures DHCPv4 and DHCPv6), decoders (`dhcp.rs` for v4 and the shared `DhcpMessageWire`, `dhcpv6.rs` for v6 incl. relay unwrapping), state grouped by `(version, xid)`; option names/formats come from `dhcp_options.json` and `dhcpv6_options.json` (embedded).
 - `net/scope.rs` - IPv6 zones for link-local ping targets (`fe80::1%eth0`): parsing/printing; the interface index travels in `PingKey::scope`, `PingRequest::scope` and into the socket address (`socket_addr` in `net/backend.rs`, `Pinger::scope_id` for ICMP).
@@ -41,7 +42,7 @@ wgpu/winit/pcap open their libraries at runtime, so package dependency detection
 ## Conventions
 
 - Comments and docs describe the current behavior, never what changed or used to be. Changes are recorded only in `CHANGELOG.md` (one section per version).
-- `Cargo.toml` `version` is authoritative; `.githooks/pre-commit` syncs `arch/PKGBUILD` (enable with `git config core.hooksPath .githooks`). The deb takes its version from `Cargo.toml`.
+- `Cargo.toml` `version` is authoritative; `.githooks/pre-commit` syncs `arch/PKGBUILD` (without the hyphen of a pre-release: `0.9.0-pre1` -> `0.9.0pre1`; enable with `git config core.hooksPath .githooks`). The deb takes its version from `Cargo.toml`.
 - Prefer std and existing dependencies over new crates.
 - Windows-only code is `cfg(windows)`-gated and cannot be compiled on Linux without the Windows std; check such code by reading it against the `windows-sys` API.
 - Release builds on Windows have no console (`windows_subsystem`); anything that must reach the user goes through the UI or `startup_failure`.

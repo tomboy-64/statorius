@@ -20,7 +20,11 @@
             InstallScope='perMachine'
             SummaryCodepage='1252'/>
 
+        <!-- Windows Installer ignores the fourth version field, so a pre-release
+             and its final version count as the same version; without
+             AllowSameVersionUpgrades they would be installed side by side. -->
         <MajorUpgrade
+            AllowSameVersionUpgrades='yes'
             Schedule='afterInstallInitialize'
             DowngradeErrorMessage='A newer version of [ProductName] is already installed. Setup will now exit.'/>
 

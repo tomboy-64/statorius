@@ -45,6 +45,7 @@ enum PingMethodChoice {
     Icmp,
     Tcp,
     Udp,
+    Http,
 }
 
 pub struct StatoriusApp {
@@ -52,10 +53,16 @@ pub struct StatoriusApp {
     /// Method selector for the *next* submission from `target_input` -
     /// see `PingMethodChoice`.
     ping_method_choice: PingMethodChoice,
-    /// Shared text field for the port, when `ping_method_choice` is TCP or
-    /// UDP - one field reused for both rather than two, since only one is
-    /// ever shown at a time.
+    /// Shared text field for the port, when `ping_method_choice` is TCP,
+    /// UDP or HTTP - one field reused for all, since only one is ever shown
+    /// at a time.
     ping_port_input: String,
+    /// Request path for an HTTP ping - empty means `/`.
+    ping_http_path_input: String,
+    /// `Host` name for an HTTP ping to an IP address - empty sends the
+    /// address. Not used when the target is a hostname, which is its own
+    /// `Host`.
+    ping_http_host_input: String,
     /// ICMP payload size in bytes, when `ping_method_choice` is ICMP.
     /// Defaults to `state::DEFAULT_ICMP_PAYLOAD_SIZE` as text.
     ping_icmp_size_input: String,
@@ -269,6 +276,8 @@ impl StatoriusApp {
             target_input: String::new(),
             ping_method_choice: PingMethodChoice::Icmp,
             ping_port_input: String::new(),
+            ping_http_path_input: String::new(),
+            ping_http_host_input: String::new(),
             ping_icmp_size_input: crate::state::DEFAULT_ICMP_PAYLOAD_SIZE.to_string(),
             ping_count_input: String::new(),
             tx,
