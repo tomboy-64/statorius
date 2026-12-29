@@ -702,7 +702,7 @@ pub(super) fn response_code_label(code: ResponseCode) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use hickory_resolver::proto::op::MessageType;
     use hickory_resolver::proto::rr::rdata::{A, NS};
@@ -711,7 +711,7 @@ mod tests {
     /// Answers every query to `ip` on `port` (0 for any) with what `answer`
     /// makes of it, over UDP and TCP; `true` is passed for TCP. Returns the
     /// port.
-    async fn serve(ip: [u8; 4], port: u16, answer: fn(Message, bool) -> Message) -> u16 {
+    pub async fn serve(ip: [u8; 4], port: u16, answer: fn(Message, bool) -> Message) -> u16 {
         // The TCP port of the same number may be taken by another program.
         let (udp, tcp) = loop {
             let udp = UdpSocket::bind((Ipv4Addr::from(ip), port)).await.unwrap();
@@ -744,7 +744,7 @@ mod tests {
         Name::from_ascii(s).unwrap()
     }
 
-    fn a(owner: &str, ip: [u8; 4]) -> Record {
+    pub fn a(owner: &str, ip: [u8; 4]) -> Record {
         Record::from_rdata(name(owner), 60, RData::A(A(Ipv4Addr::from(ip))))
     }
 
@@ -753,7 +753,7 @@ mod tests {
     }
 
     /// The query turned into a response with these answers.
-    fn reply(mut query: Message, answers: Vec<Record>) -> Message {
+    pub fn reply(mut query: Message, answers: Vec<Record>) -> Message {
         query.metadata.message_type = MessageType::Response;
         query.answers = answers;
         query

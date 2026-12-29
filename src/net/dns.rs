@@ -47,6 +47,8 @@ use super::dns_query::{self, QueryOptions, QueryOutcome, TraceOutcome};
 /// How often the background task re-lists the OS's configured DNS servers.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
+const DNS_PORT: u16 = 53;
+
 /// One request the UI can send to `dns_worker`.
 pub enum DnsCommand {
     /// Resolve `name` against exactly `servers` (whichever the user
@@ -184,12 +186,19 @@ pub async fn dns_worker(mut rx: mpsc::Receiver<DnsCommand>, shared: SharedDnsSer
 /// if both record types fail, or if the name resolves to no addresses at
 /// all.
 async fn resolve(name: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>, String> {
+    resolve_on(DNS_PORT, name, servers).await
+}
+
+async fn resolve_on(port: u16, name: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>, String> {
     if servers.is_empty() {
         return Err("No DNS servers selected".to_owned());
     }
 
-    let name_servers: Vec<NameServerConfig> =
+    let mut name_servers: Vec<NameServerConfig> =
         servers.iter().map(|ip| NameServerConfig::udp_and_tcp(*ip)).collect();
+    for connection in name_servers.iter_mut().flat_map(|server| &mut server.connections) {
+        connection.port = port;
+    }
     let config = ResolverConfig::from_parts(None, Vec::new(), name_servers);
 
     let mut builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
@@ -209,5 +218,67 @@ async fn resolve(name: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>, String> 
         Err(format!("'{name}' resolved to no A/AAAA records"))
     } else {
         Ok(addrs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::dns_query::tests::{a, reply, serve};
+    use super::*;
+    use hickory_resolver::proto::op::ResponseCode;
+    use std::net::Ipv4Addr;
+
+    const LO: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    #[tokio::test]
+    async fn a_name_resolves_to_its_different_addresses() {
+        let port = serve([127, 0, 0, 1], 0, |q, _| {
+            let known = q.queries[0].name().to_ascii() == "www.example.com.";
+            let ipv4 = q.queries[0].query_type() == RecordType::A;
+            let mut m = reply(q, Vec::new());
+            if !known {
+                m.metadata.response_code = ResponseCode::NXDomain;
+            } else if ipv4 {
+                m.answers = [1, 2, 1].map(|n| a("www.example.com.", [192, 0, 2, n])).into();
+            }
+            m
+        })
+        .await;
+        let mut addresses = resolve_on(port, "www.example.com.", &[LO]).await.unwrap();
+        addresses.sort();
+        assert_eq!(addresses, ["192.0.2.1", "192.0.2.2"].map(|ip| ip.parse::<IpAddr>().unwrap()));
+        let error = resolve_on(port, "no.example.com.", &[LO]).await.unwrap_err();
+        assert!(error.contains("Could not resolve 'no.example.com.'"), "{error}");
+        assert_eq!(resolve_on(port, "www.example.com.", &[]).await, Err("No DNS servers selected".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn the_worker_answers_other_requests_while_a_query_runs() {
+        let (tx, rx) = mpsc::channel(4);
+        let worker = tokio::spawn(dns_worker(rx, SharedDnsServers::new()));
+        let options = QueryOptions {
+            record_type: RecordType::A,
+            use_tcp: false,
+            recursion_desired: true,
+            dnssec_ok: false,
+            checking_disabled: false,
+        };
+        // Nobody answers there (TEST-NET-1), so it is still waiting.
+        let silent: IpAddr = "192.0.2.1".parse().unwrap();
+        let (respond_to, mut query) = oneshot::channel();
+        let command =
+            DnsCommand::Query { name: "example.com".to_owned(), servers: vec![silent], options, respond_to };
+        assert!(tx.send(command).await.is_ok());
+        let (respond_to, resolved) = oneshot::channel();
+        let command = DnsCommand::Resolve { name: "example.com".to_owned(), servers: Vec::new(), respond_to };
+        assert!(tx.send(command).await.is_ok());
+        assert!(resolved.await.unwrap().is_err());
+        // Either still running, or refused by the network at once.
+        if let Ok(outcomes) = query.try_recv() {
+            assert!(outcomes.len() == 1 && outcomes[0].result.is_err());
+        }
+        // The worker ends with the app.
+        drop(tx);
+        assert!(tokio::time::timeout(Duration::from_secs(5), worker).await.is_ok());
     }
 }
