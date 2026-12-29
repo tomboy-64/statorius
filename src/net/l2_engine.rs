@@ -329,7 +329,7 @@ fn resolve_mac_v6(
     vlan: Option<u16>,
     timeout: Duration,
 ) -> Result<MacAddr, String> {
-    let Some(our_ipv6) = ctx.ipv6 else {
+    let Some(our_ipv6) = ctx.ipv6_towards(target) else {
         return Err("This interface has no IPv6 address configured".to_owned());
     };
 
@@ -509,9 +509,8 @@ fn do_ping_v6(
 ) -> L2PingOutcome {
     // Same reasoning as v4: on-link-ness is about `ctx`'s real attachment,
     // not the (possibly-candidate) `source_ip`. If this interface has no
-    // IPv6 configured at all, `is_on_link_v6` just returns false for
-    // everything, falling through to the gateway-or-error path below -
-    // no separate "no IPv6 configured" check needed up front here.
+    // IPv6 configured at all, the gateway-or-error path below or
+    // `resolve_mac_v6` says so - no separate check needed up front here.
     let resolve_target = if ctx.is_on_link_v6(target) {
         target
     } else {
@@ -994,8 +993,7 @@ mod tests {
             ipv4: Ipv4Addr::LOCALHOST,
             prefix_len: 8,
             gateway: None,
-            ipv6: None,
-            ipv6_prefix_len: None,
+            ipv6: Vec::new(),
             ipv6_gateway: None,
         };
         let Ok(cap) = open_capture(&ctx) else {
@@ -1095,8 +1093,7 @@ pub(super) mod veth_tests {
                 ipv4: ipv4.parse().unwrap(),
                 prefix_len: 24,
                 gateway: None,
-                ipv6: Some("2001:db8::1".parse().unwrap()),
-                ipv6_prefix_len: Some(64),
+                ipv6: vec![("2001:db8::1".parse().unwrap(), 64), ("fe80::1".parse().unwrap(), 64)],
                 ipv6_gateway: None,
             }
         }
@@ -1188,12 +1185,18 @@ pub(super) mod veth_tests {
         ));
     }
 
+    const HOST_IPV6: [&str; 2] = ["2001:db8::2", "fe80::2"];
+    const BEHIND_ROUTER: &str = "2001:db8:9::9";
+
     /// An IPv6 host at the far end that is as strict about neighbor
     /// solicitations as RFC 4861 §7.1.1 demands. It works without IPv6 in the
     /// kernel. Before answering an echo request it asks who has the sender's
-    /// address, like a host that never heard of it.
-    fn run_ipv6_host(mut cap: Capture<Active>, mac: MacAddr, address: Ipv6Addr, stop: Arc<AtomicBool>) {
-        let mut waiting: Option<(Ipv6Addr, Vec<u8>)> = None;
+    /// address, like a host that never heard of it. It is also the router to
+    /// `BEHIND_ROUTER`.
+    fn run_ipv6_host(mut cap: Capture<Active>, mac: MacAddr, stop: Arc<AtomicBool>) {
+        let addresses = HOST_IPV6.map(|a| a.parse::<Ipv6Addr>().unwrap());
+        let behind: Ipv6Addr = BEHIND_ROUTER.parse().unwrap();
+        let mut waiting: Option<(Ipv6Addr, Ipv6Addr, Vec<u8>)> = None;
         while !stop.load(Ordering::Relaxed) {
             let Ok(frame) = cap.next_packet().map(|p| p.data.to_vec()) else { continue };
             let Some(link) = parse_link(&frame) else { continue };
@@ -1210,41 +1213,41 @@ pub(super) mod veth_tests {
                 continue;
             }
             let hop_limit = frame[link.payload_offset + 7];
-            let mut send = |to_mac: MacAddr, to: Ipv6Addr, hop_limit: u8, message: &[u8]| {
-                let packet = build_ipv6_packet(address, to, l2_frame::icmpv6_protocol(), hop_limit, message);
+            let mut send = |to_mac: MacAddr, from: Ipv6Addr, to: Ipv6Addr, hop_limit: u8, message: &[u8]| {
+                let packet = build_ipv6_packet(from, to, l2_frame::icmpv6_protocol(), hop_limit, message);
                 cap.sendpacket(build_ethernet_frame(to_mac, mac, link.vlan, 0x86DD, &packet)).unwrap();
             };
             if let Some((target, asker)) = parse_neighbor_solicitation(message) {
-                if target != address || hop_limit != 255 {
+                if !addresses.contains(&target) || hop_limit != 255 {
                     continue;
                 }
                 match asker {
                     // Duplicate Address Detection: the answer goes to all nodes.
                     None if ip.source.is_unspecified() => {
                         let all_nodes: Ipv6Addr = "ff02::1".parse().unwrap();
-                        let answer = build_neighbor_advertisement(mac, address, all_nodes);
-                        send(multicast_mac_for_ipv6(all_nodes), all_nodes, 255, &answer);
+                        let answer = build_neighbor_advertisement(mac, target, all_nodes);
+                        send(multicast_mac_for_ipv6(all_nodes), target, all_nodes, 255, &answer);
                     }
                     Some(asker) if !ip.source.is_unspecified() => {
-                        let answer = build_neighbor_advertisement(mac, address, ip.source);
-                        send(asker, ip.source, 255, &answer);
+                        let answer = build_neighbor_advertisement(mac, target, ip.source);
+                        send(asker, target, ip.source, 255, &answer);
                     }
                     _ => {} // invalid
                 }
             } else if let Some((advertised, Some(their_mac))) = parse_neighbor_advertisement(message) {
-                if let Some((to, reply)) = waiting.take_if(|(to, _)| *to == advertised) {
-                    send(their_mac, to, 64, &reply);
+                if let Some((from, to, reply)) = waiting.take_if(|(_, to, _)| *to == advertised) {
+                    send(their_mac, from, to, 64, &reply);
                 }
-            } else if message[0] == 128 && ip.destination == address {
+            } else if message[0] == 128 && (addresses.contains(&ip.destination) || ip.destination == behind) {
                 // The checksum covers the type, so the reply needs a new one.
                 let ident = u16::from_be_bytes([message[4], message[5]]);
                 let seq = u16::from_be_bytes([message[6], message[7]]);
-                let mut reply = build_icmpv6_echo_request(address, ip.source, ident, seq);
+                let mut reply = build_icmpv6_echo_request(ip.destination, ip.source, ident, seq);
                 reply[0] = 129;
-                waiting = Some((ip.source, reply));
+                waiting = Some((ip.destination, ip.source, reply));
                 let group = solicited_node_multicast(ip.source);
-                let question = build_neighbor_solicitation(mac, address, ip.source);
-                send(multicast_mac_for_ipv6(group), group, 255, &question);
+                let question = build_neighbor_solicitation(mac, addresses[0], ip.source);
+                send(multicast_mac_for_ipv6(group), addresses[0], group, 255, &question);
             }
         }
     }
@@ -1257,8 +1260,7 @@ pub(super) mod veth_tests {
     fn ipv6_jobs_against_a_strict_host() {
         let near_ipv4 = format!("{}.1", network(2));
         let Some(cable) = Cable::new("c", &format!("{near_ipv4}/24"), None) else { return };
-        let ctx = cable.context(&near_ipv4);
-        let host: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let mut ctx = cable.context(&near_ipv4);
         let far = Device::list().unwrap().into_iter().find(|d| d.name == cable.far).unwrap();
         let far_cap = Capture::from_device(far)
             .unwrap()
@@ -1270,12 +1272,12 @@ pub(super) mod veth_tests {
         let stop = Arc::new(AtomicBool::new(false));
         let far_mac = mac_of(&cable.far);
         let far_stop = stop.clone();
-        let far_host = std::thread::spawn(move || run_ipv6_host(far_cap, far_mac, host, far_stop));
+        let far_host = std::thread::spawn(move || run_ipv6_host(far_cap, far_mac, far_stop));
 
         let mut cap = open_capture(&ctx).unwrap();
         let mut cache = NeighborCache::new();
-        let host = IpAddr::V6(host);
         let addr = |s: &str| s.parse::<IpAddr>().unwrap();
+        let [host, link_local_host] = HOST_IPV6.map(addr);
         let (us, free) = (addr("2001:db8::1"), addr("2001:db8::99"));
         for vlan in [None, Some(10)] {
             assert!(succeeded(do_arp_ping(&mut cap, &ctx, us, host, vlan, TIMEOUT)));
@@ -1295,6 +1297,13 @@ pub(super) mod veth_tests {
                 L2DuplicateOutcome::Clear
             ));
         }
+        let (link_local_us, far_away) = (addr("fe80::1"), addr(BEHIND_ROUTER));
+        let ping = do_ping(&mut cap, &ctx, &mut cache, link_local_us, link_local_host, None, 5, TIMEOUT);
+        assert!(succeeded(ping));
+        let ping = do_ping(&mut cap, &ctx, &mut cache, us, far_away, None, 6, TIMEOUT);
+        assert!(matches!(ping, L2PingOutcome::Error(e) if e.contains("gateway")));
+        ctx.ipv6_gateway = Some(HOST_IPV6[1].parse().unwrap());
+        assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, far_away, None, 7, TIMEOUT)));
         stop.store(true, Ordering::Relaxed);
         far_host.join().unwrap();
     }

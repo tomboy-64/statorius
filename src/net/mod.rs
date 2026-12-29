@@ -9,6 +9,7 @@ pub(crate) mod dns_ping;
 pub(crate) mod dns_query;
 pub(crate) mod history;
 pub(crate) mod http_ping;
+mod ipv6_gateway;
 mod l2_engine;
 mod l2_frame;
 pub(crate) mod l2_helper;

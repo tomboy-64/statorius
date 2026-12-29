@@ -103,12 +103,16 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
-# Windows-only: ShellExecuteW's "runas" verb, to UAC-elevate the L2 helper
+# Windows-only: ShellExecuteW's "runas" verb, to UAC-elevate the L2 helper,
+# and the IPv6 routing table - see src/net/ipv6_gateway.rs
 [target.'cfg(windows)'.dependencies]
 windows-sys = {
     version = "0.61.2",
     features = [
         "Win32_Foundation",
+        "Win32_NetworkManagement_IpHelper",
+        "Win32_NetworkManagement_Ndis",
+        "Win32_Networking_WinSock",
         "Win32_UI_Shell",
         "Win32_UI_WindowsAndMessaging",
     ]

@@ -73,8 +73,8 @@ pub struct InterfaceContext {
     pub ipv4: Ipv4Addr,
     pub prefix_len: u8,
     pub gateway: Option<Ipv4Addr>,
-    pub ipv6: Option<Ipv6Addr>,
-    pub ipv6_prefix_len: Option<u8>,
+    /// Every IPv6 address of the interface, with its prefix length.
+    pub ipv6: Vec<(Ipv6Addr, u8)>,
     pub ipv6_gateway: Option<Ipv6Addr>,
 }
 
@@ -90,23 +90,28 @@ impl InterfaceContext {
         (u32::from(self.ipv4) & mask) == (u32::from(target) & mask)
     }
 
-    /// Same idea as `is_on_link`, for IPv6 - `u128`-based since a v6 address
-    /// doesn't fit in `u32`. Only meaningful if we actually have an IPv6
-    /// address/prefix on this interface; callers check `self.ipv6` first.
+    /// Same idea as `is_on_link`, for IPv6. An interface usually has several
+    /// addresses there, and link-local neighbors are always on the link.
     pub fn is_on_link_v6(&self, target: Ipv6Addr) -> bool {
-        let Some(our_prefix_len) = self.ipv6_prefix_len else {
-            return false;
-        };
-        let Some(our_addr) = self.ipv6 else {
-            return false;
-        };
-        let mask: u128 = if our_prefix_len >= 128 {
-            u128::MAX
-        } else {
-            !0u128 << (128 - our_prefix_len)
-        };
-        (u128::from(our_addr) & mask) == (u128::from(target) & mask)
+        target.is_unicast_link_local() || self.ipv6.iter().any(|net| same_network_v6(*net, target))
     }
+
+    /// Our address to ask for `target`'s MAC address with: one of the same
+    /// network if there is one, as a host may ignore others.
+    pub fn ipv6_towards(&self, target: Ipv6Addr) -> Option<Ipv6Addr> {
+        let link_local = |net: &&(Ipv6Addr, u8)| net.0.is_unicast_link_local();
+        let nets = self.ipv6.iter();
+        nets.clone()
+            .find(|net| same_network_v6(**net, target))
+            .or_else(|| nets.clone().find(link_local))
+            .or_else(|| nets.clone().next())
+            .map(|net| net.0)
+    }
+}
+
+fn same_network_v6((ours, prefix_len): (Ipv6Addr, u8), other: Ipv6Addr) -> bool {
+    let mask = u128::MAX.checked_shl(128 - u32::from(prefix_len.min(128))).unwrap_or(0);
+    (u128::from(ours) & mask) == (u128::from(other) & mask)
 }
 
 /// Resolve the machine's default network interface (name, MAC, IPv4/IPv6
@@ -143,11 +148,9 @@ pub fn resolve_default_interface() -> Result<InterfaceContext, String> {
 
     // IPv6 is best-effort: absence just means V6 pings will fail cleanly
     // later, not that the whole interface resolution fails.
-    let ipv6_net = iface.ipv6.first();
-    let ipv6_gateway = iface.gateway.as_ref().and_then(|g| match g.ip_addr {
-        std::net::IpAddr::V6(ipv6) => Some(ipv6),
-        _ => None,
-    });
+    let ipv6 = iface.ipv6.iter().map(|net| (net.addr, net.prefix_len)).collect();
+    // `default-net` only knows IPv4 gateways.
+    let ipv6_gateway = super::ipv6_gateway::find(&iface.name, iface.index);
 
     Ok(InterfaceContext {
         name: iface.name,
@@ -155,8 +158,7 @@ pub fn resolve_default_interface() -> Result<InterfaceContext, String> {
         ipv4: ipv4_net.addr,
         prefix_len: ipv4_net.prefix_len,
         gateway,
-        ipv6: ipv6_net.map(|n| n.addr),
-        ipv6_prefix_len: ipv6_net.map(|n| n.prefix_len),
+        ipv6,
         ipv6_gateway,
     })
 }
@@ -1085,15 +1087,27 @@ pub(super) mod tests {
             ipv4: Ipv4Addr::new(192, 168, 4, 10),
             prefix_len: 22,
             gateway: None,
-            ipv6: Some("2001:db8:0:1::1".parse().unwrap()),
-            ipv6_prefix_len: Some(64),
+            ipv6: vec![
+                ("2001:db8:0:1::1".parse().unwrap(), 64),
+                ("fd00::1".parse().unwrap(), 64),
+                ("fe80::1".parse().unwrap(), 64),
+            ],
             ipv6_gateway: None,
         };
         assert!(ctx.is_on_link(Ipv4Addr::new(192, 168, 7, 255)));
         assert!(!ctx.is_on_link(Ipv4Addr::new(192, 168, 8, 0)));
         assert!(ctx.is_on_link_v6("2001:db8:0:1:ffff::".parse().unwrap()));
         assert!(!ctx.is_on_link_v6("2001:db8:0:2::1".parse().unwrap()));
-        let host_only = InterfaceContext { prefix_len: 32, ipv6: None, ..ctx };
+        for (target, from) in [
+            ("2001:db8:0:1::5", "2001:db8:0:1::1"),
+            ("fd00::5", "fd00::1"),
+            ("fe80::5", "fe80::1"),
+        ] {
+            let target = target.parse().unwrap();
+            assert!(ctx.is_on_link_v6(target), "{target}");
+            assert_eq!(ctx.ipv6_towards(target), Some(from.parse().unwrap()));
+        }
+        let host_only = InterfaceContext { prefix_len: 32, ipv6: Vec::new(), ..ctx };
         assert!(!host_only.is_on_link(Ipv4Addr::new(192, 168, 4, 11)));
         assert!(!host_only.is_on_link_v6("2001:db8:0:1::1".parse().unwrap()));
     }

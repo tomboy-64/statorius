@@ -180,8 +180,7 @@ pub(super) mod tests {
             ipv4: std::net::Ipv4Addr::LOCALHOST,
             prefix_len: 8,
             gateway: None,
-            ipv6: None,
-            ipv6_prefix_len: None,
+            ipv6: Vec::new(),
             ipv6_gateway: None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
