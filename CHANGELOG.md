@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.0-pre11
+
+- Hostnames are looked up within two seconds of the first address if a DNS server never answers IPv6 (AAAA) queries. Before, this took 15 seconds.
+- DNS tab: a stray packet no longer ends a query, a truncated answer is shown if the full one can't be fetched over TCP, and one that is cut inside a record is fetched over TCP. DNS pings do the latter, too.
+- Ping tab: a failed hostname lookup says why, for example that no DNS server is selected.
+- The limit of 512 hosts applies to all ranges entered together. Before, it applied to each of them.
+- Opening a `.dns` file without any server address is an error and leaves the selection alone. Before, it unchecked all servers.
+- ICMP pings over raw sockets (Windows, and Linux without unprivileged ICMP sockets) wait for the reply after a redirect. Before, they counted as failed.
+- ICMP pings with a payload of more than about 2000 bytes should get their replies on Windows.
+- L2 mode notices within seconds when the interface gets other addresses, for example in another network, and then uses the gateway there. Before, it kept the old ones until it was switched off and on.
+- L2 mode on Linux finds the answer to a ping or duplicate check also if there was other traffic just before. Before, the answer of a virtual machine or container on the same computer could get lost.
+- An L2 ping to a host that isn't there is a timeout, not an error, and a gateway that doesn't answer is named.
+- "Since" in the L2 list counts from the last answer, as on the Ping tab. Before, a failed ping restarted it.
+- Interfaces tab: the IPv4 gateway is shown, and a speed that Windows doesn't know is left out instead of shown as 18446.74Pbps.
+- DHCP option 145 is shown as the list of algorithms it is.
+
 ## 0.9.0-pre10
 
 - ICMP pings on Linux show "host unreachable", "TTL exceeded" and the like, with the router that said so. Before, they were shown as a timeout for users without raw socket rights, the usual case. Stopping and quickly restarting a pinger no longer fails with "Multiple identical request".
