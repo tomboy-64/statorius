@@ -24,11 +24,10 @@ makedepends=('rust' 'cargo' 'git' 'git-lfs')
 provides=("${_pkgname}")
 conflicts=("${_pkgname}")
 
-source=("${_pkgname}::git+https://github.com/tomboy-64/${_pkgname}.git"
-        "${_pkgname}.desktop")
+# The release workflow adds the tag of the release (`#tag=v1.0.0`).
+source=("${_pkgname}::git+https://github.com/tomboy-64/${_pkgname}.git")
 
-sha256sums=('SKIP'
-            'SKIP')
+sha256sums=('SKIP')
 
 export RUSTUP_TOOLCHAIN=stable
 
@@ -78,7 +77,7 @@ package() {
     install -Dm755 "target/release/$_pkgname" "$pkgdir/usr/bin/$_pkgname"
 
     # 2. Install desktop launcher
-    install -Dm644 "$srcdir/$_pkgname.desktop" "$pkgdir/usr/share/applications/$_pkgname.desktop"
+    install -Dm644 "$_pkgname.desktop" "$pkgdir/usr/share/applications/$_pkgname.desktop"
 
     # 3. Install the hicolor-theme icon set (statorius.desktop's Icon=statorius
     #    resolves against these) at every size shipped under ico/hicolor/.

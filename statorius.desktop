@@ -9,4 +9,5 @@ Exec=/usr/bin/statorius %U
 # under /usr/share/icons/hicolor/, which is where this name gets looked up.
 Icon=statorius
 Terminal=false
-Categories=Utility;Development; # Adjust these to dictate which menu folder it goes into
+# Decides which menu folder it goes into
+Categories=Utility;Development;

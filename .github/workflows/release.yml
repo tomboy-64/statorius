@@ -200,23 +200,17 @@ jobs:
         with:
           path: artifacts
 
-      # Applies the already-validated version into arch/PKGBUILD's text -
-      # pkgver, plus the source tarball's checksum, which can only be
-      # computed here: it has to hash the tag's own archive on GitHub,
-      # which doesn't exist until after the tag is pushed.
-      - name: Update arch/PKGBUILD version and source checksum
+      # Applies the already-validated version into arch/PKGBUILD's text, and has
+      # it build this release rather than the newest commit. Git verifies what
+      # it fetches, so the checksum stays 'SKIP'.
+      - name: Pin arch/PKGBUILD to this release
         run: |
           set -euo pipefail
           CARGO_VERSION="${{ needs.determine_version.outputs.version }}"
 
           sed -i "s/^pkgver=.*/pkgver=${CARGO_VERSION}/" arch/PKGBUILD
-
-          curl -sL -o /tmp/source.tar.gz \
-            "https://github.com/${{ github.repository }}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
-          SUM=$(sha256sum /tmp/source.tar.gz | awk '{print $1}')
-          # Only the first SKIP (the fetched source tarball) gets pinned -
-          # the second is the locally-provided .desktop file, left as-is.
-          sed -i "0,/'SKIP'/s//'${SUM}'/" arch/PKGBUILD
+          sed -i "/^source=/s|\.git\"|.git#tag=${GITHUB_REF_NAME}\"|" arch/PKGBUILD
+          grep -q "#tag=${GITHUB_REF_NAME}\"" arch/PKGBUILD
 
           cat arch/PKGBUILD
 

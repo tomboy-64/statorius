@@ -32,7 +32,7 @@ depends = "$auto, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, lib
 recommends = "ca-certificates, libpcap0.8t64 | libpcap0.8, pkexec | policykit-1, libwayland-client0, libwayland-cursor0, libwayland-egl1, mesa-vulkan-drivers, libgl1-mesa-dri"
 assets = [
     ["target/release/statorius", "usr/bin/", "755"],
-    ["arch/statorius.desktop", "usr/share/applications/", "644"],
+    ["statorius.desktop", "usr/share/applications/", "644"],
     # One entry per size under ico/hicolor/ (a glob would flatten the
     # directories); a new size needs a new line here.
     ["ico/hicolor/16x16/apps/statorius.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
