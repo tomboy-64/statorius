@@ -485,3 +485,69 @@ fn render_tab_bar(
         });
     });
 }
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+    use crate::graphics::{BackendChoice, GraphicsPanel};
+
+    /// The app without a window, and the other ends of the channels the tests
+    /// look at.
+    pub struct TestApp {
+        pub app: StatoriusApp,
+        pub pings: mpsc::UnboundedReceiver<WorkerCommand>,
+        pub lookups: mpsc::Receiver<DnsCommand>,
+        pub l2_pings: mpsc::Receiver<L2PingerCommand>,
+    }
+
+    pub fn test_app() -> TestApp {
+        let (tx, pings) = mpsc::unbounded_channel();
+        let (l2_tx, _) = mpsc::channel(1);
+        let (l2_pinger_tx, l2_pings) = mpsc::channel(8);
+        let (l2_job_tx, _) = mpsc::channel(1);
+        let (dns_tx, lookups) = mpsc::channel(8);
+        let icon = egui::Context::default().load_texture(
+            "icon",
+            egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let app = StatoriusApp::new(
+            tx,
+            SharedState::new(),
+            L2Readiness::Unavailable { detail: String::new() },
+            l2_tx,
+            SharedL2Status::new(),
+            l2_pinger_tx,
+            L2PingerState::new(),
+            l2_job_tx,
+            DhcpState::new(),
+            SharedDnsServers::new(),
+            dns_tx,
+            icon,
+            GraphicsPanel::new(BackendChoice::Auto, None),
+        );
+        TestApp { app, pings, lookups, l2_pings }
+    }
+
+    /// A list file next to the test program, where the app looks for them;
+    /// removed when dropped.
+    pub struct ListFile {
+        pub name: String,
+        pub path: std::path::PathBuf,
+    }
+
+    impl ListFile {
+        /// `name` with its extension, unique among the tests.
+        pub fn new(name: &str) -> Self {
+            let name = format!("test-{}-{name}", std::process::id());
+            let path = std::env::current_exe().unwrap().with_file_name(&name);
+            Self { name, path }
+        }
+    }
+
+    impl Drop for ListFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}

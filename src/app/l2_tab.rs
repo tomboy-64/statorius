@@ -495,3 +495,52 @@ fn render_l2_pinger_controls(
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::test_app;
+
+    #[test]
+    fn addresses_with_prefix_are_parsed_and_checked() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(parse_cidr(" 192.168.1.5 / 24 "), Some((ip("192.168.1.5"), 24)));
+        assert_eq!(parse_cidr("2001:db8::1/128"), Some((ip("2001:db8::1"), 128)));
+        for bad in ["192.168.1.5", "192.168.1.5/33", "2001:db8::1/129", "192.168.1/24", "/24", "a/b", ""] {
+            assert_eq!(parse_cidr(bad), None, "{bad:?}");
+        }
+        assert_eq!((parse_vlan(""), parse_vlan(" 12 ")), (None, Some(12)));
+    }
+
+    #[test]
+    fn the_form_starts_a_pinger_or_says_what_is_wrong() {
+        let mut t = test_app();
+        for (source, target, method, error) in [
+            ("", "10.0.0.2/24", L2PingMethod::Icmp, "source IP"),
+            ("10.0.0.1", "10.0.0.2", L2PingMethod::Icmp, "subnet mask"),
+            ("10.0.0.1", "2001:db8::2/64", L2PingMethod::Icmp, "same address family"),
+            ("2001:db8::1", "2001:db8::2/64", L2PingMethod::Timestamp, "IPv4-only"),
+        ] {
+            t.app.l2_pinger_source_input = source.to_owned();
+            t.app.l2_pinger_target_input = target.to_owned();
+            t.app.l2_pinger_method = method;
+            t.app.submit_l2_pinger();
+            assert!(t.app.l2_pinger_error.as_ref().unwrap().contains(error), "{:?}", t.app.l2_pinger_error);
+            assert!(t.l2_pings.try_recv().is_err());
+        }
+
+        t.app.l2_pinger_method = L2PingMethod::ArpNdp;
+        t.app.l2_pinger_vlan_input = "12".to_owned();
+        t.app.l2_pinger_timeout_input = "250".to_owned();
+        t.app.submit_l2_pinger();
+        assert_eq!(t.app.l2_pinger_error, None);
+        let Ok(L2PingerCommand::Start { prefix_len, vlan, timeout, method, .. }) = t.l2_pings.try_recv() else {
+            panic!("not started")
+        };
+        assert_eq!(
+            (prefix_len, vlan, timeout, method),
+            (64, Some(12), Duration::from_millis(250), L2PingMethod::ArpNdp)
+        );
+        assert_eq!(t.app.known_vlans, [12]);
+    }
+}

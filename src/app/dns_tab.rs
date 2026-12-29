@@ -689,3 +689,78 @@ fn dns_file_path(filename: &str) -> Option<PathBuf> {
     let dir = exe.parent()?;
     Some(dir.join(filename))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::{ListFile, test_app};
+
+    #[test]
+    fn servers_are_added_by_address_only_and_once() {
+        let mut t = test_app();
+        for text in ["192.0.2.53", " 192.0.2.53 ", "2001:db8::53"] {
+            t.app.dns_add_input = text.to_owned();
+            t.app.try_add_manual_dns_server();
+            assert_eq!((t.app.dns_add_error.as_ref(), t.app.dns_add_input.as_str()), (None, ""));
+        }
+        assert_eq!(t.app.dns_manual_servers.len(), 2);
+        t.app.dns_add_input = "dns.example".to_owned();
+        t.app.try_add_manual_dns_server();
+        assert!(t.app.dns_add_error.is_some());
+        assert_eq!(t.app.dns_manual_servers.len(), 2);
+    }
+
+    fn selected(app: &StatoriusApp) -> Vec<String> {
+        app.combined_dns_servers()
+            .into_iter()
+            .filter(|ip| *app.dns_selected.get(ip).unwrap_or(&true))
+            .map(|ip| ip.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_saved_server_list_restores_the_selection() {
+        let file = ListFile::new("servers.dns");
+        std::fs::write(&file.path, "192.0.2.53\r\n\nnonsense\n2001:db8::53\n").unwrap();
+        let mut t = test_app();
+        t.app.dns_manual_servers.push("192.0.2.99".parse().unwrap()); // selected, but not in the file
+        // The checkboxes, once the tab was shown.
+        for ip in t.app.combined_dns_servers() {
+            t.app.dns_selected.insert(ip, true);
+        }
+        t.app.load_dns_servers(&file.name);
+        let (is_error, message) = t.app.dns_io_message.clone().unwrap();
+        assert!(!is_error && message.contains("2 server(s)") && message.contains("1 line(s) ignored"));
+        assert_eq!(selected(&t.app), ["192.0.2.53", "2001:db8::53"]);
+
+        t.app.save_dns_servers(&file.name);
+        let saved = std::fs::read_to_string(&file.path).unwrap();
+        assert_eq!(saved.lines().collect::<Vec<_>>(), selected(&t.app));
+    }
+
+    #[test]
+    fn a_query_needs_a_name_and_a_server() {
+        let mut t = test_app();
+        t.app.submit_dns_query();
+        assert!(t.app.dns_query_error.as_ref().unwrap().contains("name"));
+
+        t.app.dns_query_input = " example.com ".to_owned();
+        for ip in t.app.combined_dns_servers() {
+            t.app.dns_selected.insert(ip, false);
+        }
+        t.app.submit_dns_query();
+        assert!(t.app.dns_query_error.as_ref().unwrap().contains("No DNS servers"));
+        assert!(t.lookups.try_recv().is_err());
+
+        t.app.dns_add_input = "192.0.2.53".to_owned();
+        t.app.try_add_manual_dns_server();
+        t.app.dns_query_type = RecordType::MX;
+        t.app.submit_dns_query();
+        assert_eq!(t.app.dns_query_error, None);
+        let Ok(DnsCommand::Query { name, servers, options, .. }) = t.lookups.try_recv() else {
+            panic!("no query")
+        };
+        assert_eq!((name.as_str(), options.record_type), ("example.com", RecordType::MX));
+        assert_eq!(servers, ["192.0.2.53".parse::<IpAddr>().unwrap()]);
+    }
+}

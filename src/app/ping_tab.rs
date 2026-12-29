@@ -1171,6 +1171,7 @@ fn expand_cidr_v4(base: Ipv4Addr, prefix_len: u8) -> Result<Vec<IpAddr>, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::test_support::{ListFile, TestApp, test_app};
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -1206,5 +1207,183 @@ mod tests {
     #[test]
     fn ipv6_ranges_are_refused() {
         assert!(expand_target_part("2001:db8::/64").unwrap().is_err());
+    }
+
+    /// Starts requested so far, as `address method`.
+    fn started(t: &mut TestApp) -> Vec<String> {
+        let mut starts = Vec::new();
+        while let Ok(command) = t.pings.try_recv() {
+            let WorkerCommand::Start(r) = command else { panic!("{command:?}") };
+            starts.push(format!("{} {}", scope::format_target(r.target, r.scope), r.method.label()));
+        }
+        starts
+    }
+
+    #[test]
+    fn ranges_are_expanded_to_their_hosts() {
+        let hosts = |s: &str| expand_target_part(s).unwrap().map(|a| a.len());
+        assert_eq!(hosts("10.0.0.77/24"), Ok(254));
+        assert_eq!(hosts("10.0.0.0/23"), Ok(510));
+        assert_eq!(hosts("10.0.0.0/31"), Ok(2));
+        assert_eq!(hosts("10.0.0.5/32"), Ok(1));
+        assert_eq!(hosts("255.255.255.255/32"), Ok(1));
+        for refused in ["10.0.0.0/22", "0.0.0.0/0", "10.0.0.0/33", "10.0.0.0/x", "10.0.0.0/"] {
+            assert!(hosts(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_large_sweep_is_queued_completely() {
+        let mut t = test_app();
+        t.app.target_input = "10.0.0.0/23, 192.0.2.1".to_owned();
+        t.app.submit_ping_target();
+        assert_eq!(t.app.last_error, None);
+        assert_eq!(started(&mut t).len(), 511);
+    }
+
+    #[test]
+    fn the_fields_decide_the_method() {
+        use PingMethodChoice::*;
+        let mut t = test_app();
+        t.app.target_input = "192.0.2.1".to_owned();
+        for (choice, port, expected) in [
+            (Icmp, "ignored", Ok("ICMP")),
+            (Tcp, "", Err("port")),
+            (Tcp, " 443 ", Ok("TCP/443")),
+            (Tcp, "65536", Err("port")),
+            (Udp, "5000", Ok("UDP/5000")),
+            (Udp, "-1", Err("port")),
+            (Http, "", Ok("HTTP/80")),
+            (Http, "8080", Ok("HTTP/8080")),
+            (Dns, "", Ok("DNS/53")),
+            (Dns, "x", Err("port")),
+        ] {
+            t.app.ping_method_choice = choice;
+            t.app.ping_port_input = port.to_owned();
+            t.app.submit_ping_target();
+            match expected {
+                Ok(label) => {
+                    assert_eq!(t.app.last_error, None);
+                    assert_eq!(started(&mut t), [format!("192.0.2.1 {label}")]);
+                }
+                Err(text) => {
+                    assert!(t.app.last_error.as_ref().unwrap().contains(text), "{:?}", t.app.last_error);
+                    assert!(started(&mut t).is_empty());
+                }
+            }
+        }
+        t.app.ping_method_choice = Icmp;
+        t.app.ping_icmp_size_input = "big".to_owned();
+        assert!(t.app.current_ping_method(None).is_err());
+        t.app.ping_icmp_size_input = String::new();
+        assert_eq!(
+            t.app.current_ping_method(None),
+            Ok(PingMethod::Icmp { payload_size: DEFAULT_ICMP_PAYLOAD_SIZE })
+        );
+    }
+
+    #[test]
+    fn a_pasted_https_url_fills_the_fields() {
+        let mut t = test_app();
+        t.app.ping_method_choice = PingMethodChoice::Http;
+        t.app.target_input = "https://192.0.2.1:8443/status".to_owned();
+        t.app.submit_ping_target();
+        assert_eq!(t.app.target_input, "192.0.2.1");
+        assert_eq!((t.app.ping_port_input.as_str(), t.app.ping_http_tls), ("8443", true));
+        assert_eq!(t.app.ping_http_path_input, "/status");
+        assert_eq!(started(&mut t), ["192.0.2.1 HTTPS/8443"]);
+    }
+
+    #[test]
+    fn the_count_is_empty_or_positive() {
+        let mut t = test_app();
+        for (text, count) in [("", Some(None)), (" 3 ", Some(Some(3))), ("0", None), ("-1", None), ("x", None)] {
+            t.app.ping_count_input = text.to_owned();
+            assert_eq!(t.app.current_ping_count().ok(), count, "{text:?}");
+        }
+    }
+
+    /// Submits a hostname and answers its lookup.
+    fn resolve(t: &mut TestApp, answer: Result<Vec<IpAddr>, String>) {
+        t.app.target_input = "example.com".to_owned();
+        t.app.submit_ping_target();
+        let Ok(DnsCommand::Resolve { name, respond_to, .. }) = t.lookups.try_recv() else {
+            panic!("no lookup")
+        };
+        assert_eq!(name, "example.com");
+        respond_to.send(answer).unwrap();
+        t.app.poll_dns_resolution();
+    }
+
+    #[test]
+    fn a_hostname_is_pinged_once_resolved() {
+        let addresses = vec![ip("2001:db8::1"), ip("192.0.2.1"), ip("192.0.2.2")];
+        let mut t = test_app();
+        resolve(&mut t, Ok(addresses.clone()));
+        assert_eq!(started(&mut t), ["2001:db8::1 ICMP", "192.0.2.1 ICMP", "192.0.2.2 ICMP"]);
+
+        t.app.ping_method_choice = PingMethodChoice::Tcp;
+        t.app.ping_port_input = "22".to_owned();
+        resolve(&mut t, Ok(addresses));
+        assert_eq!(started(&mut t), ["192.0.2.1 TCP/22"]);
+
+        resolve(&mut t, Err("NXDOMAIN".to_owned()));
+        assert!(started(&mut t).is_empty());
+        assert_eq!(t.app.dns_failed_for.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn a_saved_target_list_loads_the_same_addresses() {
+        let file = ListFile::new("targets.ips");
+        let mut t = test_app();
+        let icmp = PingMethod::Icmp { payload_size: 56 };
+        for (target, method) in [
+            ("192.0.2.1", icmp.clone()),
+            ("192.0.2.1", PingMethod::Tcp { port: 22 }), // one line per address
+            ("2001:db8::1", icmp),
+        ] {
+            t.app.state.ensure_target(ip(target), 0, method, None, Some("name".to_owned()));
+        }
+        // The extension is added.
+        t.app.save_ping_targets(file.name.trim_end_matches(".ips"));
+        assert!(!t.app.ping_list_io_message.as_ref().unwrap().0, "{:?}", t.app.ping_list_io_message);
+
+        let mut t = test_app();
+        t.app.load_ping_targets(&file.name);
+        t.app.poll_ping_list_load();
+        assert_eq!(started(&mut t), ["192.0.2.1 ICMP", "2001:db8::1 ICMP"]);
+        assert_eq!(t.app.ping_list_errors, None);
+    }
+
+    #[test]
+    fn a_loaded_list_resolves_names_and_reports_bad_lines() {
+        let file = ListFile::new("mixed.ips");
+        std::fs::write(&file.path, "good.example\r\n\r\n  192.0.2.1  \nfe80::1\nbad.example\n").unwrap();
+        let mut t = test_app();
+        t.app.load_ping_targets(&file.name);
+        for (expected, answer) in
+            [("good.example", Ok(vec![ip("192.0.2.9")])), ("bad.example", Err("NXDOMAIN".to_owned()))]
+        {
+            t.app.poll_ping_list_load();
+            let Ok(DnsCommand::Resolve { name, respond_to, .. }) = t.lookups.try_recv() else {
+                panic!("no lookup")
+            };
+            assert_eq!(name, expected);
+            assert!(started(&mut t).is_empty(), "started before the list was complete");
+            respond_to.send(answer).unwrap();
+        }
+        t.app.poll_ping_list_load();
+        assert_eq!(started(&mut t), ["192.0.2.1 ICMP", "192.0.2.9 ICMP"]);
+        let errors = t.app.ping_list_errors.unwrap();
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].starts_with("fe80::1: ") && errors[1] == "bad.example: NXDOMAIN", "{errors:?}");
+    }
+
+    #[test]
+    fn a_missing_list_is_an_error() {
+        let mut t = test_app();
+        t.app.load_ping_targets("test-there-is-no-such-list");
+        assert!(t.app.ping_list_io_message.unwrap().0);
+        assert!(t.app.ping_list_load_state.is_none());
     }
 }
