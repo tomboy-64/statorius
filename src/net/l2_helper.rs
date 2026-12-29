@@ -12,9 +12,10 @@
 
 use std::sync::Arc;
 
-use tokio::io::{AsyncWrite, BufReader};
-use tokio::sync::{oneshot, Mutex};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
+use super::dhcp::DhcpMessageWire;
 use super::dhcp_sniffer;
 use super::l2_engine::{self, L2DuplicateOutcome, L2Job, L2PingOutcome};
 use super::l2_frame;
@@ -34,7 +35,7 @@ pub async fn run_l2_helper(endpoint: String) {
     // each other (the engine still only ever runs one at a time; this split
     // just means the IPC connection itself isn't blocked while it does).
     let (read_half, write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
+    let reader = BufReader::new(read_half);
     let writer = Arc::new(Mutex::new(write_half));
 
     let ctx = match l2_frame::resolve_default_interface() {
@@ -69,7 +70,7 @@ pub async fn run_l2_helper(endpoint: String) {
 
     // Only now - with the engine's handle already open - does the DHCP
     // sniffer open its own, independent handle on the same interface.
-    let (mut dhcp_rx, dhcp_ready) = dhcp_sniffer::spawn_dhcp_sniffer(ctx.clone());
+    let (dhcp_rx, dhcp_ready) = dhcp_sniffer::spawn_dhcp_sniffer(ctx.clone());
     let dhcp_outcome = match dhcp_ready.await {
         Ok(result) => result,
         Err(_) => Err("sniffer thread ended before starting up".to_owned()),
@@ -84,16 +85,34 @@ pub async fn run_l2_helper(endpoint: String) {
         eprintln!("l2-helper: failed to report status to the GUI");
         return;
     }
+    serve(reader, writer, job_tx, dhcp_rx).await;
+}
 
+/// Works for the GUI until it says to stop or goes away.
+async fn serve<R, W>(
+    mut reader: BufReader<R>,
+    writer: Arc<Mutex<W>>,
+    job_tx: mpsc::Sender<L2Job>,
+    mut dhcp_rx: mpsc::UnboundedReceiver<DhcpMessageWire>,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut sniffing = true;
     loop {
         tokio::select! {
             // Purely passive - decoded messages get relayed to the GUI as
             // soon as they arrive, with no id and no matching request; see
             // `L2Message::DhcpEvent`. `None` here means the sniffer thread
-            // itself has exited (e.g. the interface disappeared) - nothing
-            // to shut down over that; the rest of the helper keeps working.
-            dhcp_msg = dhcp_rx.recv() => {
-                let Some(dhcp_msg) = dhcp_msg else { continue };
+            // itself has exited (e.g. the interface disappeared) or never
+            // started - nothing to shut down over that; the rest of the
+            // helper keeps working. The closed channel must not be asked
+            // again: it answers at once, every time.
+            dhcp_msg = dhcp_rx.recv(), if sniffing => {
+                let Some(dhcp_msg) = dhcp_msg else {
+                    sniffing = false;
+                    continue;
+                };
                 let _ = send(&writer, &L2Message::DhcpEvent(dhcp_msg)).await;
             }
 
@@ -273,9 +292,38 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Processor time this thread has used.
+    #[cfg(target_os = "linux")]
+    pub fn cpu_time() -> Duration {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) }, 0);
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_helper_idles_without_a_dhcp_sniffer() {
+        let (gui, helper) = tokio::io::duplex(4096);
+        let (read_half, write_half) = tokio::io::split(helper);
+        let (job_tx, _jobs) = mpsc::channel(1);
+        let (_, dhcp_rx) = mpsc::unbounded_channel(); // closed, as if it never started
+        let serving = tokio::spawn(serve(
+            BufReader::new(read_half),
+            Arc::new(Mutex::new(write_half)),
+            job_tx,
+            dhcp_rx,
+        ));
+        let before = cpu_time();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let used = cpu_time() - before;
+        assert!(used < Duration::from_millis(200), "{used:?}");
+        drop(gui);
+        tokio::time::timeout(Duration::from_secs(5), serving).await.unwrap().unwrap();
+    }
 
     #[test]
     fn round_trip_times_below_a_millisecond_reach_the_gui() {
