@@ -32,10 +32,13 @@
 
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig};
+use hickory_resolver::net::{DnsError, NetError};
+use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{Name, RecordType};
 use hickory_resolver::system_conf::read_system_conf;
 use hickory_resolver::Resolver;
@@ -43,6 +46,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::dns_server::{DnsServer, ScopedProvider};
 use super::dns_query::{self, QueryOptions, QueryOutcome, TraceOutcome};
+
+/// How long the addresses of one family wait for those of the other. Some
+/// servers never answer queries for AAAA records.
+const OTHER_FAMILY_WAIT: Duration = Duration::from_secs(2);
 
 /// How often the background task re-lists the OS's configured DNS servers.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
@@ -193,7 +200,8 @@ pub async fn dns_worker(mut rx: mpsc::Receiver<DnsCommand>, shared: SharedDnsSer
 /// literally that - no other server is ever asked; `hickory_resolver` looks
 /// into the hosts file first, though). A name that isn't found as it is, or
 /// without a dot, is also tried with the system's search domains. Queries A and AAAA in
-/// parallel, and returns the union of whichever succeed. CNAME chains are
+/// parallel, and returns the union of whichever succeed, without waiting
+/// long for the second (`OTHER_FAMILY_WAIT`). CNAME chains are
 /// followed automatically by `hickory_resolver` itself as part of that
 /// lookup - not something this function needs to do by hand. Only errors
 /// if both record types fail, or if the name resolves to no addresses at
@@ -233,27 +241,69 @@ async fn resolve_on(
     }
     let config = ResolverConfig::from_parts(search.domain, search.search, name_servers);
 
-    let mut builder = Resolver::builder_with_config(config, ScopedProvider::new(servers));
-    builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
-    if let Some(ndots) = search.ndots {
-        builder.options_mut().ndots = ndots;
-    }
-    let resolver = builder
-        .build()
-        .map_err(|e| format!("Failed to set up the resolver: {e}"))?;
+    // One lookup for each family, as a single one for both only ends once both
+    // are answered.
+    let lookup = |strategy| {
+        let mut builder = Resolver::builder_with_config(config.clone(), ScopedProvider::new(servers));
+        builder.options_mut().ip_strategy = strategy;
+        if let Some(ndots) = search.ndots {
+            builder.options_mut().ndots = ndots;
+        }
+        async move {
+            let resolver = builder.build().map_err(|e| format!("Failed to set up the resolver: {e}"))?;
+            let found = resolver.lookup_ip(name).await.map_err(|e| describe_failure(name, &e))?;
+            Ok(found.iter().collect::<Vec<IpAddr>>())
+        }
+    };
+    let mut ipv4 = pin!(lookup(LookupIpStrategy::Ipv4Only));
+    let mut ipv6 = pin!(lookup(LookupIpStrategy::Ipv6Only));
+    let (first, second) = tokio::select! {
+        first = &mut ipv4 => {
+            let second = other_family(first.is_ok(), ipv6).await;
+            (first, second)
+        }
+        first = &mut ipv6 => {
+            let second = other_family(first.is_ok(), ipv4).await;
+            (first, second)
+        }
+    };
 
-    let lookup = resolver
-        .lookup_ip(name)
-        .await
-        .map_err(|e| format!("Could not resolve '{name}': {e}"))?;
-
-    let mut seen = HashSet::new();
-    let addrs: Vec<IpAddr> = lookup.iter().filter(|ip| seen.insert(*ip)).collect();
+    let addrs = match (first, second) {
+        (Err(e), None | Some(Err(_))) => return Err(e),
+        (first, second) => {
+            let mut seen = HashSet::new();
+            let all = first.into_iter().chain(second.and_then(Result::ok)).flatten();
+            all.filter(|ip| seen.insert(*ip)).collect::<Vec<_>>()
+        }
+    };
     if addrs.is_empty() {
         Err(format!("'{name}' resolved to no A/AAAA records"))
     } else {
         Ok(addrs)
     }
+}
+
+/// The result of the second lookup; `None` if it takes too long although there
+/// are addresses already.
+async fn other_family<T>(have_addresses: bool, lookup: impl Future<Output = T>) -> Option<T> {
+    if have_addresses {
+        tokio::time::timeout(OTHER_FAMILY_WAIT, lookup).await.ok()
+    } else {
+        Some(lookup.await)
+    }
+}
+
+fn describe_failure(name: &str, error: &NetError) -> String {
+    let reason = match error {
+        NetError::Dns(DnsError::NoRecordsFound(none)) if none.response_code == ResponseCode::NXDomain => {
+            "the name does not exist".to_owned()
+        }
+        NetError::Dns(DnsError::NoRecordsFound(none)) if none.response_code == ResponseCode::NoError => {
+            "the name has no address".to_owned()
+        }
+        other => other.to_string(),
+    };
+    format!("Could not resolve '{name}': {reason}")
 }
 
 #[cfg(test)]
@@ -365,5 +415,45 @@ pub(super) mod tests {
         let other = resolve(Vec::new()).await;
         assert!(tokio::time::timeout(Duration::from_secs(1), other).await.unwrap().unwrap().is_err());
         assert!(slow.try_recv().is_err());
+    }
+
+    /// Some routers and load balancers never answer AAAA queries.
+    #[tokio::test]
+    async fn a_server_silent_about_ipv6_does_not_hold_up_the_ipv4_address() {
+        let port = super::super::dns_query::tests::serve_udp(|q| {
+            if q.queries[0].query_type() != RecordType::A {
+                return Vec::new();
+            }
+            vec![reply(q, vec![a("www.example.com.", [192, 0, 2, 1])]).to_vec().unwrap()]
+        })
+        .await;
+        let started = std::time::Instant::now();
+        let addresses = resolve_on(port, "www.example.com.", &[LO], SearchList::default()).await;
+        assert_eq!(addresses, Ok(vec!["192.0.2.1".parse().unwrap()]));
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_says_why() {
+        let port = serve([127, 0, 0, 1], 0, |q, _| {
+            let code = match q.queries[0].name().to_ascii().as_str() {
+                "gone.example.com." => ResponseCode::NXDomain,
+                "refused.example.com." => ResponseCode::Refused,
+                _ => ResponseCode::NoError,
+            };
+            let mut m = reply(q, Vec::new());
+            m.metadata.response_code = code;
+            m
+        })
+        .await;
+        for (name, reason) in [
+            ("gone.example.com.", "does not exist"),
+            ("empty.example.com.", "has no address"),
+            ("refused.example.com.", "refused"),
+        ] {
+            let error = resolve_on(port, name, &[LO], SearchList::default()).await.unwrap_err();
+            assert!(error.to_lowercase().contains(reason), "{error}");
+            eprintln!("{error}");
+        }
     }
 }
