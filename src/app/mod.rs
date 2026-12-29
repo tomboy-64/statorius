@@ -178,11 +178,11 @@ pub struct StatoriusApp {
     /// submitted, so the pings that start when it resolves use what was
     /// selected *then*, not whatever the fields were changed to meanwhile.
     dns_resolve_pending: Option<(PingMethod, Option<u32>)>,
-    /// `Some(text)` when `text` (as typed into `target_input` at the time)
-    /// failed DNS resolution - the Ping tab renders `target_input` in red
-    /// for exactly as long as it still equals this, and clears back to
+    /// `Some((text, reason))` when `text` (as typed into `target_input` at the
+    /// time) failed DNS resolution - the Ping tab renders `target_input` in red
+    /// for exactly as long as it still equals `text`, and clears back to
     /// normal the moment the user types anything else.
-    dns_failed_for: Option<String>,
+    dns_failed_for: Option<(String, String)>,
     /// Servers added by hand on the DNS tab (the "+" field), on top of
     /// whatever `dns_shared` reports the OS has configured. Never touched
     /// by the 10s background refresh - only removed by the user's own "x"

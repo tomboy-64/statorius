@@ -279,7 +279,7 @@ impl StatoriusApp {
             self.dns_resolve_target = trimmed;
             self.dns_resolve_pending = Some((method, count));
         } else {
-            self.dns_failed_for = Some(trimmed);
+            self.dns_failed_for = Some((trimmed, "The lookup could not be started".to_owned()));
         }
     }
 
@@ -287,7 +287,7 @@ impl StatoriusApp {
     /// and applies its result: on success, every resolved A/AAAA address (ICMP)
     /// or just one of them (TCP/UDP/HTTP/DNS) is started as a ping target immediately (labelled with the hostname,
     /// `target_input` is left untouched); on failure, `dns_failed_for` is
-    /// set so the input renders in red until the user edits it. Called once per frame from `ui_ping_tab`, the same way the
+    /// set so the input renders in red, with the reason below, until the user edits it. Called once per frame from `ui_ping_tab`, the same way the
     /// L2 tab polls its own duplicate-check oneshot.
     pub(super) fn poll_dns_resolution(&mut self) {
         let Some(rx) = &mut self.dns_resolve_rx else {
@@ -340,16 +340,17 @@ impl StatoriusApp {
                     self.last_error = Some(format!("Failed to queue: {}", failures.join("; ")));
                 }
             }
-            Ok(Err(_reason)) => {
+            Ok(Err(reason)) => {
                 self.dns_resolve_rx = None;
                 self.dns_resolve_pending = None;
-                self.dns_failed_for = Some(self.dns_resolve_target.clone());
+                self.dns_failed_for = Some((self.dns_resolve_target.clone(), reason));
             }
             Err(oneshot::error::TryRecvError::Empty) => {}
             Err(oneshot::error::TryRecvError::Closed) => {
                 self.dns_resolve_rx = None;
                 self.dns_resolve_pending = None;
-                self.dns_failed_for = Some(self.dns_resolve_target.clone());
+                let reason = "The lookup was given up".to_owned();
+                self.dns_failed_for = Some((self.dns_resolve_target.clone(), reason));
             }
         }
     }
@@ -553,7 +554,7 @@ impl StatoriusApp {
         // The failed-lookup highlight only applies to the exact text that
         // failed - the moment the user types anything else, this clears on
         // its own without needing an explicit "dismiss" action.
-        if self.dns_failed_for.as_deref() != Some(self.target_input.trim()) {
+        if self.dns_failed_for.as_ref().is_some_and(|(name, _)| name != self.target_input.trim()) {
             self.dns_failed_for = None;
         }
 
@@ -696,6 +697,9 @@ impl StatoriusApp {
             self.ui_dns_fields(ui);
         }
 
+        if let Some((_, reason)) = &self.dns_failed_for {
+            ui.colored_label(egui::Color32::RED, reason);
+        }
         if let Some(err) = &self.last_error {
             ui.colored_label(egui::Color32::RED, err);
         }
@@ -1337,7 +1341,7 @@ mod tests {
 
         resolve(&mut t, Err("NXDOMAIN".to_owned()));
         assert!(started(&mut t).is_empty());
-        assert_eq!(t.app.dns_failed_for.as_deref(), Some("example.com"));
+        assert_eq!(t.app.dns_failed_for, Some(("example.com".to_owned(), "NXDOMAIN".to_owned())));
     }
 
     #[test]
@@ -1536,9 +1540,11 @@ mod tests {
         screen.draw();
         assert!(!screen.shows("resolving"));
         assert_eq!(screen.color("no.example"), egui::Color32::RED);
+        assert!(screen.shows("NXDOMAIN"));
         // Another text is no failure yet.
         screen.write(0, "yes.example");
         assert_ne!(screen.color("yes.example"), egui::Color32::RED);
+        assert!(!screen.shows("NXDOMAIN"));
     }
 
     #[test]
