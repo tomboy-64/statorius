@@ -523,3 +523,121 @@ pub(super) fn format_hex(raw: &[u8]) -> String {
     }
     raw.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A message with these fixed fields and options, built by hand.
+    fn message(op: u8, yiaddr: [u8; 4], options: &[u8]) -> Vec<u8> {
+        let mut m = vec![0u8; BOOTP_FIXED_LEN];
+        m[..4].copy_from_slice(&[op, 1, 6, 0]);
+        m[4..8].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        m[16..20].copy_from_slice(&yiaddr);
+        m[CHADDR_RANGE.start..CHADDR_RANGE.start + 6].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+        m.extend(MAGIC_COOKIE);
+        m.extend(options);
+        m
+    }
+
+    fn value(msg: &DhcpMessageWire, code: u16) -> &str {
+        &msg.options.iter().find(|o| o.code == code).unwrap().value
+    }
+
+    #[test]
+    fn discover_is_decoded() {
+        let options = [53, 1, 1, 12, 4, b'h', b'o', b's', b't', 55, 3, 1, 3, 6, 255];
+        let msg = parse_dhcp_message(&message(1, [0; 4], &options), Some(42)).unwrap();
+        assert_eq!((msg.version, msg.xid, msg.vlan), (DhcpVersion::V4, 0xdeadbeef, Some(42)));
+        assert_eq!(msg.message_type, "DHCPDISCOVER");
+        assert_eq!(msg.client_mac.as_deref(), Some("02:00:00:00:00:01"));
+        assert_eq!((&msg.ciaddr, &msg.yiaddr, &msg.siaddr, &msg.giaddr), (&None, &None, &None, &None));
+        assert_eq!(value(&msg, 12), "host");
+        assert_eq!(value(&msg, 55), "Subnet Mask (1)\nRouter (3)\nDomain Server (6)");
+    }
+
+    #[test]
+    fn ack_shows_address_lease_and_servers() {
+        let options = [
+            &[53, 1, 5, 1, 4, 255, 255, 255, 0, 3, 4, 10, 0, 0, 1, 6, 8, 10, 0, 0, 2, 10, 0, 0, 3][..],
+            &[51, 4, 0, 1, 0x51, 0x80, 58, 4, 0xff, 0xff, 0xff, 0xff, 255],
+        ]
+        .concat();
+        let msg = parse_dhcp_message(&message(2, [10, 0, 0, 50], &options), None).unwrap();
+        assert_eq!(msg.message_type, "DHCPACK");
+        assert_eq!(msg.yiaddr.as_deref(), Some("10.0.0.50"));
+        assert_eq!(value(&msg, 1), "255.255.255.0");
+        assert_eq!(value(&msg, 3), "10.0.0.1");
+        assert_eq!(value(&msg, 6), "10.0.0.2\n10.0.0.3");
+        assert_eq!(value(&msg, 51), "1d 0h");
+        assert_eq!(value(&msg, 58), "infinite");
+    }
+
+    #[test]
+    fn long_options_are_joined_from_their_parts() {
+        let msg = parse_dhcp_message(&message(2, [0; 4], &[15, 3, b'a', b'b', b'.', 0, 15, 1, b'c', 255]), None);
+        assert_eq!(value(&msg.unwrap(), 15), "ab.c");
+    }
+
+    #[test]
+    fn overloaded_fields_hold_further_options() {
+        for (overload, in_file, in_sname) in [(1, true, false), (2, false, true), (3, true, true)] {
+            let mut m = message(2, [0; 4], &[52, 1, overload, 255]);
+            m[FILE_RANGE.start..FILE_RANGE.start + 4].copy_from_slice(&[12, 1, b'f', 255]);
+            m[SNAME_RANGE.start..SNAME_RANGE.start + 4].copy_from_slice(&[15, 1, b's', 255]);
+            let msg = parse_dhcp_message(&m, None).unwrap();
+            assert_eq!(msg.options.iter().any(|o| o.code == 12), in_file);
+            assert_eq!(msg.options.iter().any(|o| o.code == 15), in_sname);
+        }
+    }
+
+    #[test]
+    fn bootp_and_unknown_values_get_a_label() {
+        let msg = parse_dhcp_message(&message(1, [0; 4], &[]), None).unwrap();
+        assert!(msg.message_type.starts_with("BOOTP"));
+        let msg = parse_dhcp_message(&message(1, [0; 4], &[53, 1, 200, 254, 2, 0xab, 0xcd]), None).unwrap();
+        assert_eq!(msg.message_type, "Unknown (200)");
+        assert_eq!(value(&msg, 254), "ab:cd");
+        let mut token_ring = message(1, [0; 4], &[]);
+        token_ring[1] = 6;
+        assert_eq!(parse_dhcp_message(&token_ring, None).unwrap().client_mac, None);
+    }
+
+    #[test]
+    fn other_traffic_is_rejected_and_cut_off_messages_survive() {
+        let full = message(2, [0; 4], &[53, 1, 5, 51, 4, 0, 0, 0, 60, 6, 4, 1, 1, 1, 1, 255]);
+        for len in 0..full.len() {
+            assert_eq!(parse_dhcp_message(&full[..len], None).is_some(), len >= BOOTP_FIXED_LEN + 4, "{len}");
+        }
+        let mut wrong_cookie = full.clone();
+        wrong_cookie[BOOTP_FIXED_LEN] ^= 1;
+        assert!(parse_dhcp_message(&wrong_cookie, None).is_none());
+        let mut wrong_op = full;
+        wrong_op[0] = 3;
+        assert!(parse_dhcp_message(&wrong_op, None).is_none());
+    }
+
+    /// A value too short for its format is shown as raw bytes; no format may
+    /// panic on any length.
+    #[test]
+    fn every_format_survives_values_of_any_length() {
+        for def in lookup().options.values() {
+            assert!(!def.name.is_empty());
+            let Some(format) = def.format.as_deref() else { continue };
+            assert_ne!(type_label(Some(format)), "raw bytes", "{}: unknown format {format}", def.name);
+            for len in 0..=9 {
+                format_value(format, &vec![0xff; len]);
+            }
+        }
+        assert_eq!(format_value("ipv4", &[1, 2]), "01:02");
+        assert_eq!(format_value("u32", &[]), "(empty)");
+        assert_eq!(format_value("i32", &[0xff, 0xff, 0xf1, 0xf0]), "-3600");
+    }
+
+    #[test]
+    fn durations_are_readable() {
+        for (secs, text) in [(0, "0s"), (59, "59s"), (60, "1m 0s"), (3599, "59m 59s"), (3660, "1h 1m"), (90000, "1d 1h")] {
+            assert_eq!(format_duration(secs), text);
+        }
+    }
+}
