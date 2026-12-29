@@ -385,6 +385,7 @@ pub(super) fn type_label(format: Option<&str>) -> String {
         Some("i32") => "signed 32-bit integer (big-endian)".to_owned(),
         Some("duration-secs") => "unsigned 32-bit integer (big-endian, seconds)".to_owned(),
         Some("message-type") => "unsigned 8-bit integer (enumerated)".to_owned(),
+        Some("algorithm-list") => "list of 8-bit algorithm numbers".to_owned(),
         Some("option-code-list") => "list of 8-bit option codes".to_owned(),
         // "hex"/unrecognized/absent - `format_value` falls back to a hex
         // dump for exactly these same cases.
@@ -445,6 +446,11 @@ pub(super) fn format_value(format: &str, raw: &[u8]) -> String {
             }
         }
         "string" => String::from_utf8_lossy(raw).trim_end_matches('\0').to_string(),
+        // Of RFC 3118's algorithm numbers, as RFC 6704 uses them.
+        "algorithm-list" if !raw.is_empty() => {
+            let name = |n: &u8| if *n == 1 { "1 (HMAC-MD5)".to_owned() } else { n.to_string() };
+            raw.iter().map(name).collect::<Vec<_>>().join(", ")
+        }
         "bool" => match raw.first() {
             Some(0) => "No".to_owned(),
             Some(_) => "Yes".to_owned(),
@@ -639,5 +645,11 @@ mod tests {
         for (secs, text) in [(0, "0s"), (59, "59s"), (60, "1m 0s"), (3599, "59m 59s"), (3660, "1h 1m"), (90000, "1d 1h")] {
             assert_eq!(format_duration(secs), text);
         }
+    }
+
+    #[test]
+    fn forcerenew_algorithms_are_listed() {
+        let msg = parse_dhcp_message(&message(1, [0; 4], &[53, 1, 1, 145, 2, 1, 7, 255]), None);
+        assert_eq!(value(&msg.unwrap(), 145), "1 (HMAC-MD5), 7");
     }
 }

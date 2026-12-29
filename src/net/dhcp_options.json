@@ -938,9 +938,9 @@
     {
       "code": 145,
       "name": "Forcerenew Nonce Capable",
-      "format": "bool",
+      "format": "algorithm-list",
       "rfc": "RFC 6704",
-      "description": "Whether the client supports authenticated FORCERENEW messages."
+      "description": "Algorithms the client supports for authenticated FORCERENEW messages."
     },
     {
       "code": 146,
