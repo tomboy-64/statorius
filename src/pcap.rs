@@ -499,6 +499,24 @@ impl Capture<Active> {
         }
     }
 
+    /// Throws away the frames that arrived so far.
+    ///
+    /// Linux only keeps a few dozen frames of this snaplen for a handle that
+    /// nobody reads, and drops what comes after them. Elsewhere this does
+    /// nothing.
+    pub fn discard_waiting(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Ok(api) = api() {
+            // Ends on a network that is busier than this can read, too.
+            let deadline = std::time::Instant::now() + Duration::from_millis(20);
+            let mut hdr: *mut PktHdr = ptr::null_mut();
+            let mut data: *const u8 = ptr::null();
+            while unsafe { (api.next_ex)(self.handle, &mut hdr, &mut data) } == 1
+                && std::time::Instant::now() < deadline
+            {}
+        }
+    }
+
     pub fn sendpacket(&mut self, buf: impl AsRef<[u8]>) -> Result<(), Error> {
         let api = api()?;
         let buf = buf.as_ref();

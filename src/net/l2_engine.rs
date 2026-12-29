@@ -448,6 +448,7 @@ fn do_ping(
     identifier: u16,
     timeout: Duration,
 ) -> L2PingOutcome {
+    cap.discard_waiting(); // or there may be no room for the answer
     match (source_ip, target) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
             do_ping_v4(cap, ctx, neighbor_cache, src, dst, prefix_len, vlan, identifier, timeout)
@@ -682,6 +683,7 @@ fn do_timestamp_ping(
     identifier: u16,
     timeout: Duration,
 ) -> L2PingOutcome {
+    cap.discard_waiting(); // or there may be no room for the answer
     let (IpAddr::V4(source_ip), IpAddr::V4(target)) = (source_ip, target) else {
         return L2PingOutcome::Error(
             "ICMP Timestamp has no IPv6 equivalent - use ICMP echo for an IPv6 target".to_owned(),
@@ -773,6 +775,7 @@ fn do_arp_ping(
     vlan: Option<u16>,
     timeout: Duration,
 ) -> L2PingOutcome {
+    cap.discard_waiting(); // or there may be no room for the answer
     match (source_ip, target) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => do_arp_ping_v4(cap, ctx, src, dst, vlan, timeout),
         (IpAddr::V6(src), IpAddr::V6(dst)) => do_arp_ping_v6(cap, ctx, src, dst, vlan, timeout),
@@ -888,6 +891,7 @@ fn do_duplicate_check(
     vlan: Option<u16>,
     timeout: Duration,
 ) -> L2DuplicateOutcome {
+    cap.discard_waiting(); // or there may be no room for the answer
     match candidate {
         IpAddr::V4(candidate_v4) => do_duplicate_check_v4(cap, ctx, candidate_v4, vlan, timeout),
         IpAddr::V6(candidate_v6) => do_duplicate_check_v6(cap, ctx, candidate_v6, vlan, timeout),
@@ -1280,6 +1284,33 @@ pub(super) mod veth_tests {
             do_ping(&mut cap, &ctx, &mut cache, us, host, 32, None, 3, TIMEOUT),
             L2PingOutcome::Error(e) if e.contains("gateway")
         ));
+    }
+
+    /// Nobody reads the capture between two jobs, so other traffic fills it.
+    #[test]
+    fn traffic_before_a_job_does_not_hide_the_answer() {
+        let net = network(11);
+        let Some(cable) = Cable::new("t", &format!("{net}.1/24"), Some(&format!("{net}.2/24"))) else { return };
+        let ctx = cable.context(&format!("{net}.1"));
+        let mut cap = open_capture(&ctx).unwrap();
+        let mut other = open_capture(&ctx).unwrap();
+        let (us, host): (IpAddr, IpAddr) = (ctx.ipv4.into(), format!("{net}.2").parse().unwrap());
+        let mut cache = NeighborCache::new();
+        let mut flood = || {
+            let frame = build_ethernet_frame(OLD_DEVICE, ctx.mac, None, 0x88B5, &[0; 60]);
+            for _ in 0..1000 {
+                other.sendpacket(&frame).unwrap();
+            }
+        };
+        flood();
+        let outcome = do_duplicate_check(&mut cap, &ctx, host, None, TIMEOUT);
+        assert!(matches!(outcome, L2DuplicateOutcome::Duplicate { .. }), "{outcome:?}");
+        flood();
+        assert!(succeeded(do_arp_ping(&mut cap, &ctx, us, host, None, TIMEOUT)));
+        flood();
+        assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, 1, TIMEOUT)));
+        flood();
+        assert!(succeeded(do_timestamp_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, 2, TIMEOUT)));
     }
 
     #[test]
