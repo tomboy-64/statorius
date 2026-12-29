@@ -82,11 +82,7 @@ impl InterfaceContext {
     /// Whether `target` is on the same subnet as us (and so should be
     /// ARP-resolved directly, rather than routed via the gateway's MAC).
     pub fn is_on_link(&self, target: Ipv4Addr) -> bool {
-        let mask: u32 = if self.prefix_len >= 32 {
-            u32::MAX
-        } else {
-            !0u32 << (32 - self.prefix_len)
-        };
+        let mask = u32::MAX.checked_shl(32 - u32::from(self.prefix_len.min(32))).unwrap_or(0);
         (u32::from(self.ipv4) & mask) == (u32::from(target) & mask)
     }
 
@@ -1107,6 +1103,8 @@ pub(super) mod tests {
             assert!(ctx.is_on_link_v6(target), "{target}");
             assert_eq!(ctx.ipv6_towards(target), Some(from.parse().unwrap()));
         }
+        let whole_internet = InterfaceContext { prefix_len: 0, ..ctx.clone() };
+        assert!(whole_internet.is_on_link(Ipv4Addr::new(8, 8, 8, 8)));
         let host_only = InterfaceContext { prefix_len: 32, ipv6: Vec::new(), ..ctx };
         assert!(!host_only.is_on_link(Ipv4Addr::new(192, 168, 4, 11)));
         assert!(!host_only.is_on_link_v6("2001:db8:0:1::1".parse().unwrap()));
