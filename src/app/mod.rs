@@ -487,9 +487,12 @@ fn render_tab_bar(
 }
 
 #[cfg(test)]
-mod test_support {
+pub mod test_support {
     use super::*;
     use crate::graphics::{BackendChoice, GraphicsPanel};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable, by};
+    use egui::accesskit::Role;
 
     /// The app without a window, and the other ends of the channels the tests
     /// look at.
@@ -498,13 +501,15 @@ mod test_support {
         pub pings: mpsc::UnboundedReceiver<WorkerCommand>,
         pub lookups: mpsc::Receiver<DnsCommand>,
         pub l2_pings: mpsc::Receiver<L2PingerCommand>,
+        pub l2_commands: mpsc::Receiver<L2Command>,
+        pub l2_jobs: mpsc::Receiver<L2JobRequest>,
     }
 
     pub fn test_app() -> TestApp {
         let (tx, pings) = mpsc::unbounded_channel();
-        let (l2_tx, _) = mpsc::channel(1);
+        let (l2_tx, l2_commands) = mpsc::channel(8);
         let (l2_pinger_tx, l2_pings) = mpsc::channel(8);
-        let (l2_job_tx, _) = mpsc::channel(1);
+        let (l2_job_tx, l2_jobs) = mpsc::channel(8);
         let (dns_tx, lookups) = mpsc::channel(8);
         let icon = egui::Context::default().load_texture(
             "icon",
@@ -526,7 +531,146 @@ mod test_support {
             icon,
             GraphicsPanel::new(BackendChoice::Auto, None),
         );
-        TestApp { app, pings, lookups, l2_pings }
+        TestApp { app, pings, lookups, l2_pings, l2_commands, l2_jobs }
+    }
+
+    /// The app (or a part of it, `T`) as the user sees it, drawn without a
+    /// window and used with simulated clicks and keys.
+    pub struct Screen<T: 'static = TestApp>(Harness<'static, T>);
+
+    impl<T> std::ops::Deref for Screen<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            self.0.state()
+        }
+    }
+
+    impl<T> std::ops::DerefMut for Screen<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            self.0.state_mut()
+        }
+    }
+
+    impl Screen {
+        pub fn new(t: TestApp) -> Self {
+            let mut frame = eframe::Frame::_new_kittest();
+            Self::of(t, move |ui, t| eframe::App::ui(&mut t.app, ui, &mut frame))
+        }
+    }
+
+    impl<T> Screen<T> {
+        pub fn of(state: T, draw: impl FnMut(&mut egui::Ui, &mut T) + 'static) -> Self {
+            let harness = Harness::builder().with_size([1600.0, 1200.0]).build_ui_state(draw, state);
+            harness.ctx.all_styles_mut(|style| {
+                style.interaction.tooltip_delay = 0.0;
+                style.interaction.show_tooltips_only_when_still = false;
+            });
+            let mut screen = Self(harness);
+            screen.draw();
+            screen
+        }
+
+        /// Draws a few frames, enough for clicks to take effect and animations
+        /// to end.
+        pub fn draw(&mut self) {
+            self.0.run_steps(4);
+        }
+
+        /// Clicks the button, checkbox, tab, ... with this text.
+        #[track_caller]
+        pub fn click(&mut self, text: &str) {
+            self.click_nth(text, 0);
+        }
+
+        /// Clicks the `n`th one with this text, if there are several.
+        #[track_caller]
+        pub fn click_nth(&mut self, text: &str, n: usize) {
+            let clickable = by().label(text).predicate(|node| node.role() != Role::Label);
+            let Some(node) = self.0.query_all(clickable).nth(n) else {
+                panic!("nothing to click with the text {text:?} in {:?}", self.texts())
+            };
+            node.click();
+            self.draw();
+        }
+
+        /// Whether the button, checkbox, ... with this text can be used.
+        #[track_caller]
+        pub fn enabled(&self, text: &str) -> bool {
+            let clickable = by().label(text).predicate(|node| node.role() != Role::Label);
+            let node = self.0.query_all(clickable).next().unwrap_or_else(|| panic!("no {text:?}"));
+            !node.accesskit_node().is_disabled()
+        }
+
+        /// Picks an entry from the `n`th drop-down list.
+        #[track_caller]
+        pub fn choose(&mut self, n: usize, entry: &str) {
+            self.0.query_all_by_role(Role::ComboBox).nth(n).expect("no such list").click();
+            self.draw();
+            // The open list is drawn last.
+            let entries = by().label(entry).predicate(|node| node.role() != Role::Label);
+            self.0.query_all(entries).last().expect("no such entry").click();
+            self.draw();
+        }
+
+        /// Replaces the text of the `n`th input field.
+        #[track_caller]
+        pub fn write(&mut self, n: usize, text: &str) {
+            self.0.query_all_by_role(Role::TextInput).nth(n).expect("no such field").focus();
+            self.draw();
+            self.0.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            self.0.key_press(egui::Key::Delete);
+            self.draw();
+            self.0.event(egui::Event::Text(text.to_owned()));
+            self.draw();
+        }
+
+        pub fn press_enter(&mut self) {
+            self.0.key_press(egui::Key::Enter);
+            self.draw();
+        }
+
+        /// Points at the first text or button that contains `text`, for its
+        /// tooltip.
+        #[track_caller]
+        pub fn point_at(&mut self, text: &str) {
+            let node = self.0.query_all_by_label_contains(text).next();
+            node.unwrap_or_else(|| panic!("no {text:?}")).hover();
+            self.draw();
+        }
+
+        /// Every text on the screen with its color.
+        pub fn texts(&self) -> Vec<(String, egui::Color32)> {
+            fn collect(shape: &egui::Shape, texts: &mut Vec<(String, egui::Color32)>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, texts)),
+                    egui::Shape::Text(text) => {
+                        let own = text.galley.job.sections.first().map(|s| s.format.color);
+                        let color = match (text.override_text_color, own) {
+                            (Some(color), _) => color,
+                            (None, Some(color)) if color != egui::Color32::PLACEHOLDER => color,
+                            _ => text.fallback_color,
+                        };
+                        texts.push((text.galley.text().to_owned(), color));
+                    }
+                    _ => {}
+                }
+            }
+            let mut texts = Vec::new();
+            self.0.output().shapes.iter().for_each(|s| collect(&s.shape, &mut texts));
+            texts
+        }
+
+        pub fn shows(&self, text: &str) -> bool {
+            self.texts().iter().any(|(t, _)| t.contains(text))
+        }
+
+        /// The color of the first text that contains `text`.
+        #[track_caller]
+        pub fn color(&self, text: &str) -> egui::Color32 {
+            let texts = self.texts();
+            let found = texts.iter().find(|(t, _)| t.contains(text));
+            found.unwrap_or_else(|| panic!("no {text:?} in {texts:?}")).1
+        }
     }
 
     /// A list file next to the test program, where the app looks for them;
@@ -549,5 +693,75 @@ mod test_support {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{Screen, test_app};
+    use super::*;
+
+    #[test]
+    fn every_tab_opens() {
+        let mut screen = Screen::new(test_app());
+        assert!(screen.shows("Target IP or hostname:"));
+        for (tab, content) in [
+            ("Interfaces", "Network Interfaces"),
+            ("DNS", "Servers configured on this system"),
+            ("About", concat!("Statorius ", env!("CARGO_PKG_VERSION"))),
+            ("Ping", "Target IP or hostname:"),
+        ] {
+            screen.click(tab);
+            assert!(screen.shows(content), "{tab}: {:?}", screen.texts());
+        }
+    }
+
+    #[test]
+    fn l2_tabs_are_open_only_while_l2_mode_is_active() {
+        let mut t = test_app();
+        t.app.l2_readiness = L2Readiness::Ready { detail: "can capture".to_owned() };
+        let mut screen = Screen::new(t);
+        screen.click("L2 Ping");
+        assert!(screen.app.active_tab == ActiveTab::Ping);
+
+        screen.click("L2 mode");
+        assert!(matches!(screen.l2_commands.try_recv(), Ok(L2Command::Activate)));
+        screen.app.l2_status.set(L2Status::Starting);
+        screen.draw();
+        // The request is on its way, another click must not repeat it.
+        screen.click("L2 mode (starting...)");
+        assert!(screen.l2_commands.try_recv().is_err());
+
+        screen.app.l2_status.set(L2Status::Active { detail: "opened eth0".to_owned() });
+        screen.draw();
+        screen.click("DHCP");
+        assert!(screen.shows("DHCP Exchanges"));
+        screen.click("L2 Ping");
+        assert!(screen.shows("Source IP:"));
+        screen.point_at("L2 mode");
+        assert!(screen.shows("opened eth0"));
+
+        screen.click("L2 mode");
+        assert!(matches!(screen.l2_commands.try_recv(), Ok(L2Command::Deactivate)));
+        screen.app.l2_status.set(L2Status::Failed { reason: "helper is gone".to_owned() });
+        screen.draw();
+        assert!(screen.app.active_tab == ActiveTab::Ping && screen.shows("L2 mode (failed)"));
+        screen.point_at("L2 mode (failed)");
+        assert!(screen.shows("helper is gone"));
+        // Another try is possible.
+        screen.click("L2 mode (failed)");
+        assert!(matches!(screen.l2_commands.try_recv(), Ok(L2Command::Activate)));
+    }
+
+    #[test]
+    fn l2_mode_cannot_be_switched_on_without_libpcap() {
+        let mut t = test_app();
+        t.app.l2_readiness = L2Readiness::Unavailable { detail: "no libpcap here".to_owned() };
+        let mut screen = Screen::new(t);
+        assert!(!screen.enabled("L2 mode"));
+        screen.click("L2 mode");
+        assert!(screen.l2_commands.try_recv().is_err());
+        screen.point_at("L2 mode");
+        assert!(screen.shows("no libpcap here"));
     }
 }

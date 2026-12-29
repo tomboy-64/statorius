@@ -51,7 +51,7 @@ impl SharedL2Status {
         self.0.lock().unwrap().clone()
     }
 
-    fn set(&self, status: L2Status) {
+    pub(crate) fn set(&self, status: L2Status) {
         *self.0.lock().unwrap() = status;
     }
 }

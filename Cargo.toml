@@ -96,6 +96,7 @@ serde_json = "1.0.151"
 
 # Certificates for the tests in src/net/
 [dev-dependencies]
+egui_kittest = "0.36.2" # Clicks through the UI without a window
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 
 # Linux-only: `poll` for the read timeout of a capture - see src/pcap.rs
