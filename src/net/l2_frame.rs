@@ -843,19 +843,24 @@ pub fn parse_icmp_timestamp_reply(l4_payload: &[u8]) -> Option<(u16, u16)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// The receiver's check, written out independently of pnet (RFC 4443
     /// §2.3): the one's complement sum over pseudo-header and message,
     /// checksum included, is all ones.
-    fn icmpv6_checksum_is_valid(src: Ipv6Addr, dst: Ipv6Addr, message: &[u8]) -> bool {
+    pub fn icmpv6_checksum_is_valid(src: Ipv6Addr, dst: Ipv6Addr, message: &[u8]) -> bool {
         let mut data = Vec::new();
         data.extend_from_slice(&src.octets());
         data.extend_from_slice(&dst.octets());
         data.extend_from_slice(&(message.len() as u32).to_be_bytes());
         data.extend_from_slice(&[0, 0, 0, 58]);
         data.extend_from_slice(message);
+        sums_to_all_ones(&data)
+    }
+
+    /// The Internet checksum of data that includes its own checksum.
+    fn sums_to_all_ones(data: &[u8]) -> bool {
         let mut sum: u32 = data
             .chunks(2)
             .map(|c| u32::from(u16::from_be_bytes([c[0], c.get(1).copied().unwrap_or(0)])))
@@ -899,5 +904,197 @@ mod tests {
             &probe
         ));
         assert_eq!(parse_neighbor_solicitation(&probe), Some((candidate, None)));
+    }
+
+    const US: MacAddr = MacAddr(2, 0, 0, 0, 0, 1);
+    const THEM: MacAddr = MacAddr(2, 0, 0, 0, 0, 2);
+
+    #[test]
+    fn frames_carry_the_vlan_tag_between_addresses_and_ethertype() {
+        let plain = build_ethernet_frame(THEM, US, None, 0x0800, b"payload");
+        assert_eq!(plain, [&[2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x08, 0x00][..], b"payload"].concat());
+        let link = parse_link(&plain).unwrap();
+        assert_eq!((link.vlan, link.ethertype, link.payload_offset), (None, 0x0800, 14));
+
+        let tagged = build_ethernet_frame(THEM, US, Some(0x123), 0x86dd, b"payload");
+        assert_eq!(tagged[12..18], [0x81, 0x00, 0x01, 0x23, 0x86, 0xdd]);
+        let link = parse_link(&tagged).unwrap();
+        assert_eq!((link.vlan, link.ethertype, link.payload_offset), (Some(0x123), 0x86dd, 18));
+
+        // Priority and drop bits aren't part of the VLAN id.
+        let mut prioritized = tagged;
+        prioritized[14] |= 0xf0;
+        assert_eq!(parse_link(&prioritized).unwrap().vlan, Some(0x123));
+    }
+
+    #[test]
+    fn ipv4_packets_and_icmp_messages_have_valid_checksums() {
+        let (src, dst) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 200));
+        for icmp in [build_icmp_echo_request(0xabcd, 7), build_icmp_timestamp_request(0xabcd, 7)] {
+            assert!(sums_to_all_ones(&icmp));
+            let packet = build_ipv4_packet(src, dst, icmp_protocol(), 99, &icmp);
+            assert!(sums_to_all_ones(&packet[..IPV4_HEADER_LEN]));
+            assert_eq!(usize::from(u16::from_be_bytes([packet[2], packet[3]])), packet.len());
+            let ip = parse_ipv4(&packet).unwrap();
+            assert_eq!((ip.source, ip.destination, ip.protocol), (src, dst, icmp_protocol()));
+            assert_eq!(&packet[ip.l4_offset..], &icmp[..]);
+        }
+        assert_eq!(build_icmp_echo_request(1, 1)[0], 8);
+        assert_eq!(build_icmp_timestamp_request(1, 1)[0], 13);
+    }
+
+    #[test]
+    fn ipv4_options_move_the_payload() {
+        let mut packet = build_ipv4_packet(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            udp_protocol(),
+            0,
+            &[0, 0, 0, 0, 1, 2, 3, 4],
+        );
+        packet[0] = 0x46; // header length 24
+        assert_eq!(parse_ipv4(&packet).unwrap().l4_offset, 24);
+        packet[0] = 0x44; // shorter than an IPv4 header can be
+        assert!(parse_ipv4(&packet).is_none());
+    }
+
+    #[test]
+    fn only_replies_are_taken_for_replies() {
+        let mut echo = build_icmp_echo_request(0xabcd, 7);
+        assert_eq!(parse_icmp_echo_reply(&echo), None);
+        echo[0] = 0;
+        assert_eq!(parse_icmp_echo_reply(&echo), Some((0xabcd, 7)));
+
+        let mut timestamp = build_icmp_timestamp_request(0xabcd, 7);
+        assert_eq!(parse_icmp_timestamp_reply(&timestamp), None);
+        timestamp[0] = 14;
+        assert_eq!(parse_icmp_timestamp_reply(&timestamp), Some((0xabcd, 7)));
+
+        let (a, b) = (Ipv6Addr::LOCALHOST, Ipv6Addr::LOCALHOST);
+        let mut echo = build_icmpv6_echo_request(a, b, 0xabcd, 7);
+        assert_eq!(parse_icmpv6_echo_reply(&echo), None);
+        echo[0] = 129;
+        assert_eq!(parse_icmpv6_echo_reply(&echo), Some((0xabcd, 7)));
+    }
+
+    #[test]
+    fn arp_requests_replies_and_probes_are_told_apart() {
+        let (us, them) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        let request = build_arp_request(US, us, them);
+        assert_eq!(parse_arp_request(&request), Some((us, US, them)));
+        assert_eq!(parse_arp_reply(&request), None);
+
+        let reply = build_arp_reply(US, us, THEM, them);
+        assert_eq!(parse_arp_reply(&reply), Some((us, US)));
+        assert_eq!(parse_arp_request(&reply), None);
+
+        // A probe must not claim the address it asks about.
+        let probe = build_arp_probe(US, them);
+        assert_eq!(parse_arp_request(&probe), Some((Ipv4Addr::UNSPECIFIED, US, them)));
+    }
+
+    #[test]
+    fn neighbor_options_are_searched_and_malformed_ones_end_the_search() {
+        let target: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let mut na = build_neighbor_advertisement(THEM, target, "2001:db8::1".parse().unwrap());
+        let lladdr = na.split_off(24);
+        let with_options = |options: &[u8]| {
+            let message = [&na[..], options].concat();
+            parse_neighbor_advertisement(&message).unwrap().1
+        };
+        assert_eq!(with_options(&lladdr), Some(THEM));
+        let other = [14, 1, 0, 0, 0, 0, 0, 0]; // a nonce option first
+        assert_eq!(with_options(&[&other[..], &lladdr].concat()), Some(THEM));
+        assert_eq!(with_options(&[]), None);
+        assert_eq!(with_options(&[&[14, 0][..], &lladdr].concat()), None); // length 0
+        assert_eq!(with_options(&lladdr[..7]), None); // cut off
+    }
+
+    #[test]
+    fn udp_payload_ends_at_the_declared_length() {
+        let datagram = [0, 67, 0, 68, 0, 10, 0, 0, b'a', b'b', 0, 0, 0];
+        let udp = parse_udp(&datagram).unwrap();
+        assert_eq!((udp.source_port, udp.destination_port, udp.payload), (67, 68, &b"ab"[..]));
+        // A declared length beyond the captured data or below the header.
+        assert_eq!(parse_udp(&[0, 67, 0, 68, 0xff, 0xff, 0, 0, b'a']).unwrap().payload, b"a");
+        assert_eq!(parse_udp(&[0, 67, 0, 68, 0, 0, 0, 0, b'a']).unwrap().payload, b"");
+    }
+
+    /// Every parser sees whatever is on the wire, so neither a cut-off nor a
+    /// damaged packet may panic.
+    #[test]
+    fn cut_off_and_damaged_packets_are_survived() {
+        fn parse_all(data: &[u8]) {
+            if let Some(link) = parse_link(data) {
+                let _ = &data[link.payload_offset..];
+            }
+            if let Some(ip) = parse_ipv4(data) {
+                let _ = &data[ip.l4_offset..];
+            }
+            if let Some(ip) = parse_ipv6(data) {
+                let _ = &data[ip.l4_offset..];
+            }
+            parse_udp(data);
+            parse_arp_request(data);
+            parse_arp_reply(data);
+            parse_neighbor_solicitation(data);
+            parse_neighbor_advertisement(data);
+            parse_icmp_echo_reply(data);
+            parse_icmp_timestamp_reply(data);
+            parse_icmpv6_echo_reply(data);
+        }
+        let (a4, b4) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        let (a6, b6): (Ipv6Addr, Ipv6Addr) = ("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap());
+        let mut echo_reply = build_icmp_echo_request(1, 1);
+        echo_reply[0] = 0;
+        let mut timestamp_reply = build_icmp_timestamp_request(1, 1);
+        timestamp_reply[0] = 14;
+        let mut echo_reply_v6 = build_icmpv6_echo_request(a6, b6, 1, 1);
+        echo_reply_v6[0] = 129;
+        let packets = [
+            build_ethernet_frame(THEM, US, Some(5), 0x0800, &[0; 4]),
+            build_ipv4_packet(a4, b4, icmp_protocol(), 1, &echo_reply),
+            build_ipv6_packet(a6, b6, icmpv6_protocol(), 64, &echo_reply_v6),
+            build_arp_request(US, a4, b4),
+            build_arp_reply(US, a4, THEM, b4),
+            build_neighbor_solicitation(US, a6, b6),
+            build_neighbor_advertisement(US, a6, b6),
+            echo_reply,
+            timestamp_reply,
+            echo_reply_v6,
+        ];
+        for packet in packets {
+            for len in 0..=packet.len() {
+                parse_all(&packet[..len]);
+            }
+            for i in 0..packet.len() {
+                for value in [0, 1, 0x7f, 0xff] {
+                    let mut damaged = packet.clone();
+                    damaged[i] = value;
+                    parse_all(&damaged);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn on_link_follows_the_prefix() {
+        let ctx = InterfaceContext {
+            name: String::new(),
+            mac: US,
+            ipv4: Ipv4Addr::new(192, 168, 4, 10),
+            prefix_len: 22,
+            gateway: None,
+            ipv6: Some("2001:db8:0:1::1".parse().unwrap()),
+            ipv6_prefix_len: Some(64),
+            ipv6_gateway: None,
+        };
+        assert!(ctx.is_on_link(Ipv4Addr::new(192, 168, 7, 255)));
+        assert!(!ctx.is_on_link(Ipv4Addr::new(192, 168, 8, 0)));
+        assert!(ctx.is_on_link_v6("2001:db8:0:1:ffff::".parse().unwrap()));
+        assert!(!ctx.is_on_link_v6("2001:db8:0:2::1".parse().unwrap()));
+        let host_only = InterfaceContext { prefix_len: 32, ipv6: None, ..ctx };
+        assert!(!host_only.is_on_link(Ipv4Addr::new(192, 168, 4, 11)));
+        assert!(!host_only.is_on_link_v6("2001:db8:0:1::1".parse().unwrap()));
     }
 }
