@@ -27,7 +27,7 @@ use tokio::time::timeout;
 
 use super::backend::{connect_failure, socket_addr, udp_failure, PingBackend};
 use super::dns_query::{
-    build_query_message, parse_query_name, response_code_label, to_dns_answer, DnsAnswer, QueryOptions,
+    build_query_message, parse_query_name, response_code_label, to_dns_answer, DnsAnswer, QueryOptions, is_truncated,
 };
 use crate::state::PingResult;
 
@@ -232,6 +232,7 @@ impl DnsBackend {
 
         let mut replies: Vec<DnsReply> = Vec::new();
         let mut got_other_data = false;
+        let mut undecodable_part = false;
         let mut deadline = start + DNS_TIMEOUT;
         let mut buf = vec![0u8; usize::from(u16::MAX)];
         while replies.len() < MAX_REPLIES {
@@ -239,6 +240,7 @@ impl DnsBackend {
             match timeout(remaining, socket.recv(&mut buf)).await {
                 Ok(Ok(n)) => match parse_reply(&buf[..n], id, self.query.record_type, start.elapsed()) {
                     Some(reply) => {
+                        undecodable_part |= reply.details.is_none() && is_truncated(&buf[..n]);
                         if replies.is_empty() {
                             deadline = Instant::now() + EXTRA_WINDOW;
                         }
@@ -254,7 +256,7 @@ impl DnsBackend {
         if replies.is_empty() {
             return if got_other_data { self.not_dns() } else { PingResult::Timeout };
         }
-        self.complete_truncated(target, id, wire, &mut replies).await;
+        self.complete_truncated(target, id, wire, undecodable_part, &mut replies).await;
         // A completed answer can turn out to equal another one.
         let mut different = Vec::with_capacity(replies.len());
         for reply in replies {
@@ -266,8 +268,17 @@ impl DnsBackend {
     /// Replaces the first truncated response by the complete one from TCP,
     /// if the server hands it out; otherwise the truncated one stands. The
     /// round-trip time stays that of the UDP response.
-    async fn complete_truncated(&self, target: IpAddr, id: u16, wire: &[u8], replies: &mut [DnsReply]) {
-        let truncated = |r: &&mut DnsReply| r.details.as_ref().is_some_and(|d| d.flags.truncated);
+    /// `undecodable_part` says that one was cut inside a record.
+    async fn complete_truncated(
+        &self,
+        target: IpAddr,
+        id: u16,
+        wire: &[u8],
+        undecodable_part: bool,
+        replies: &mut [DnsReply],
+    ) {
+        let truncated =
+            |r: &&mut DnsReply| r.details.as_ref().map_or(undecodable_part, |d| d.flags.truncated);
         let Some(reply) = replies.iter_mut().find(truncated) else {
             return;
         };
@@ -537,20 +548,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_truncated_response_is_completed_over_tcp() {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        let udp = UdpSocket::bind(addr).await.unwrap();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 1500];
-            let (n, from) = udp.recv_from(&mut buf).await.unwrap();
-            let mut msg = response(&buf[..n], ResponseCode::NoError, &[]);
-            msg.metadata.truncation = true;
-            udp.send_to(&msg.to_vec().unwrap(), from).await.unwrap();
-            serve_tcp(l, |q| response(q, ResponseCode::NoError, &[[10, 0, 0, 1]]).to_vec().unwrap()).await;
-        });
-        let r = replies(DnsBackend::new(addr.port(), 0, query(false)).ping_once(LO, 0).await);
-        assert_eq!(r[0].content.records, ["10.0.0.1"]);
-        assert!(r[0].details.as_ref().unwrap().retried_over_tcp);
+        // Cut between records, and inside one.
+        for missing in [0, 3] {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            let udp = UdpSocket::bind(addr).await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1500];
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                let mut msg = response(&buf[..n], ResponseCode::NoError, &[[10, 0, 0, 2]]);
+                msg.metadata.truncation = true;
+                msg.edns = None;
+                let data = msg.to_vec().unwrap();
+                udp.send_to(&data[..data.len() - missing], from).await.unwrap();
+                serve_tcp(l, |q| response(q, ResponseCode::NoError, &[[10, 0, 0, 1]]).to_vec().unwrap()).await;
+            });
+            let r = replies(DnsBackend::new(addr.port(), 0, query(false)).ping_once(LO, 0).await);
+            assert_eq!(r[0].content.records, ["10.0.0.1"], "{missing}");
+            assert!(r[0].details.as_ref().unwrap().retried_over_tcp);
+        }
     }
 
     #[test]

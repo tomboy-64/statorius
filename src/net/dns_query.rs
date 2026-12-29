@@ -542,20 +542,24 @@ async fn send_query_to_server(
 
     let (response, message_size, retried_over_tcp) = if options.use_tcp {
         let bytes = send_tcp(server, port, &wire, timeout).await?;
-        let msg = Message::from_vec(&bytes)
-            .map_err(|e| format!("Failed to parse response from {server}: {e}"))?;
-        (msg, bytes.len(), false)
+        (parse_response(server, &bytes)?, bytes.len(), false)
     } else {
         let udp_bytes = send_udp(server, port, &wire, timeout).await?;
-        let udp_msg = Message::from_vec(&udp_bytes)
-            .map_err(|e| format!("Failed to parse response from {server}: {e}"))?;
-        if udp_msg.metadata.truncation {
-            let tcp_bytes = send_tcp(server, port, &wire, timeout).await?;
-            let tcp_msg = Message::from_vec(&tcp_bytes)
-                .map_err(|e| format!("Failed to parse response from {server}: {e}"))?;
-            (tcp_msg, tcp_bytes.len(), true)
+        let from_udp = parse_response(server, &udp_bytes);
+        if is_truncated(&udp_bytes) {
+            // Also if the message was cut inside a record and can't be decoded.
+            let from_tcp = match send_tcp(server, port, &wire, timeout).await {
+                Ok(bytes) => parse_response(server, &bytes).map(|msg| (msg, bytes.len(), true)),
+                Err(e) => Err(e),
+            };
+            match (from_tcp, from_udp) {
+                (Ok(complete), _) => complete,
+                // Better than nothing; the flags say that it is truncated.
+                (Err(_), Ok(msg)) => (msg, udp_bytes.len(), false),
+                (Err(e), Err(_)) => return Err(e),
+            }
         } else {
-            (udp_msg, udp_bytes.len(), false)
+            (from_udp?, udp_bytes.len(), false)
         }
     };
 
@@ -566,6 +570,20 @@ async fn send_query_to_server(
     }
 
     Ok(RawResponse { message: response, message_size, retried_over_tcp })
+}
+
+fn parse_response(server: DnsServer, bytes: &[u8]) -> Result<Message, String> {
+    Message::from_vec(bytes).map_err(|e| format!("Failed to parse response from {server}: {e}"))
+}
+
+/// Whether the header has the TC bit, for a message that may be undecodable.
+pub(super) fn is_truncated(message: &[u8]) -> bool {
+    message.get(2).is_some_and(|flags| flags & 0x02 != 0)
+}
+
+/// Whether the message is a response with the transaction ID of `query`.
+fn is_response_to(message: &[u8], query: &[u8]) -> bool {
+    message.len() >= 12 && message[..2] == query[..2] && message[2] & 0x80 != 0
 }
 
 /// Builds the query message itself: `Message::query()` already gives a
@@ -589,7 +607,8 @@ pub(super) fn build_query_message(name: &Name, options: QueryOptions) -> Message
     msg
 }
 
-/// Sends `wire` to `server:port/udp` and returns whatever comes back.
+/// Sends `wire` to `server:port/udp` and returns the response. Packets that
+/// belong to something else are skipped.
 async fn send_udp(server: DnsServer, port: u16, wire: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
     let bind_addr: std::net::SocketAddr = match server.ip {
         IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
@@ -611,11 +630,24 @@ async fn send_udp(server: DnsServer, port: u16, wire: &[u8], timeout: Duration) 
     // safety margin in case a server ignores that and answers larger
     // anyway, rather than this silently truncating a real answer itself.
     let mut buf = [0u8; 8192];
-    let n = tokio::time::timeout(timeout, socket.recv(&mut buf))
-        .await
-        .map_err(|_| format!("Timed out waiting for {server} to respond"))?
-        .map_err(|e| format!("Failed reading response from {server}: {e}"))?;
-    Ok(buf[..n].to_vec())
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut strays = false;
+    loop {
+        let n = tokio::time::timeout_at(deadline, socket.recv(&mut buf))
+            .await
+            .map_err(|_| {
+                if strays {
+                    format!("{server} only sent packets with a mismatched transaction ID (stray or spoofed)")
+                } else {
+                    format!("Timed out waiting for {server} to respond")
+                }
+            })?
+            .map_err(|e| format!("Failed reading response from {server}: {e}"))?;
+        if is_response_to(&buf[..n], wire) {
+            return Ok(buf[..n].to_vec());
+        }
+        strays = true;
+    }
 }
 
 /// Sends `wire` to `server:port/tcp`, framed per RFC 1035 §4.2.2 (a 2-byte
@@ -985,5 +1017,72 @@ pub(super) mod tests {
         assert!(parse_query_name("2001:db8::1", RecordType::PTR).unwrap().to_string().ends_with("ip6.arpa."));
         assert_eq!(parse_query_name("192.0.2.1", RecordType::A).unwrap(), name("192.0.2.1"));
         assert!(parse_query_name("", RecordType::A).is_err());
+    }
+
+    /// Sends the packets `answers` makes of each query, over UDP only.
+    pub async fn serve_udp(answers: fn(Message) -> Vec<Vec<u8>>) -> u16 {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = udp.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = udp.recv_from(&mut buf).await {
+                for packet in answers(Message::from_vec(&buf[..n]).unwrap()) {
+                    udp.send_to(&packet, from).await.unwrap();
+                }
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_stray_packet_does_not_end_a_query() {
+        let port = serve_udp(|q| {
+            let right = reply(q, vec![a("example.com.", [192, 0, 2, 7])]);
+            let mut stray = right.clone();
+            stray.metadata.id = stray.metadata.id.wrapping_add(1);
+            vec![stray.to_vec().unwrap(), right.to_vec().unwrap()]
+        })
+        .await;
+        let outcomes = query_all_on(port, "example.com", &[LO.into()], OPTIONS).await;
+        assert!(outcomes[0].result.is_ok(), "{:?}", outcomes[0].result);
+    }
+
+    #[tokio::test]
+    async fn a_truncated_answer_is_shown_if_tcp_is_blocked() {
+        let port = serve_udp(|q| {
+            let mut m = reply(q, vec![a("example.com.", [192, 0, 2, 7])]);
+            m.metadata.truncation = true;
+            vec![m.to_vec().unwrap()]
+        })
+        .await;
+        let outcomes = query_all_on(port, "example.com", &[LO.into()], OPTIONS).await;
+        assert!(outcomes[0].result.is_ok(), "{:?}", outcomes[0].result);
+    }
+
+    /// Some servers cut the message anywhere instead of between records.
+    #[tokio::test]
+    async fn an_answer_cut_inside_a_record_is_fetched_over_tcp() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = udp.local_addr().unwrap().port();
+        let tcp = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+            let mut m = reply(Message::from_vec(&buf[..n]).unwrap(), vec![a("example.com.", [192, 0, 2, 7])]);
+            m.edns = None;
+            m.metadata.truncation = true;
+            let mut bytes = m.to_vec().unwrap();
+            bytes.truncate(bytes.len() - 3);
+            udp.send_to(&bytes, from).await.unwrap();
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let mut query = vec![0u8; usize::from(stream.read_u16().await.unwrap())];
+            stream.read_exact(&mut query).await.unwrap();
+            let full = reply(Message::from_vec(&query).unwrap(), vec![a("example.com.", [192, 0, 2, 7])]);
+            let full = full.to_vec().unwrap();
+            stream.write_u16(full.len() as u16).await.unwrap();
+            stream.write_all(&full).await.unwrap();
+        });
+        let outcomes = query_all_on(port, "example.com", &[LO.into()], OPTIONS).await;
+        assert!(outcomes[0].result.is_ok(), "{:?}", outcomes[0].result);
     }
 }
