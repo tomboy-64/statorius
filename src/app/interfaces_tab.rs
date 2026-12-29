@@ -248,3 +248,95 @@ fn format_bps(bps: u64) -> String {
         format!("{s}{}", UNITS[unit_idx])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::ActiveTab;
+    use crate::app::test_support::{Screen, test_app};
+    use default_net::Interface;
+
+    fn interface(index: u32, name: &str, ipv4: Option<[u8; 4]>) -> Interface {
+        let mut iface = Interface::dummy();
+        iface.index = index;
+        iface.name = name.to_owned();
+        iface.mac_addr = Some(default_net::mac::MacAddr::new(2, 0, 0, 0, 0, index as u8));
+        iface.ipv4 = ipv4.map(|ip| default_net::ip::Ipv4Net::new(ip.into(), 24)).into_iter().collect();
+        iface.transmit_speed = Some(2_500_000_000);
+        iface
+    }
+
+    fn interfaces_tab(interfaces: Vec<Interface>) -> Screen {
+        let mut t = test_app();
+        t.app.active_tab = ActiveTab::Interfaces;
+        t.app.interfaces = interfaces;
+        // As if a refresh was running, so that the computer's own interfaces
+        // don't replace these.
+        let (tx, rx) = oneshot::channel();
+        std::mem::forget(tx);
+        t.app.interfaces_refresh_rx = Some(rx);
+        Screen::new(t)
+    }
+
+    #[test]
+    fn interfaces_with_an_address_are_open_at_first() {
+        // Indexes given by the system can have gaps.
+        let mut screen =
+            interfaces_tab(vec![interface(40, "used0", Some([192, 0, 2, 7])), interface(3, "idle0", None)]);
+        assert!(screen.shows("192.0.2.7/24"));
+        assert_eq!(screen.texts().iter().filter(|(t, _)| t == "MAC Address:").count(), 1);
+        assert!(!screen.shows("2.5Gbps"));
+        screen.click("Advanced");
+        assert!(screen.shows("2.5Gbps") && screen.shows("40"));
+
+        // Closed by the user, it stays closed.
+        screen.click("used0 (02:00:00:00:00:28)");
+        assert!(!screen.shows("192.0.2.7/24"));
+        screen.draw();
+        assert!(!screen.shows("192.0.2.7/24"));
+        screen.click("idle0 (02:00:00:00:00:03)");
+        assert!(screen.shows("None"));
+    }
+
+    #[test]
+    fn a_refresh_replaces_the_list() {
+        let mut screen = interfaces_tab(vec![interface(1, "old0", None)]);
+        let (tx, rx) = oneshot::channel();
+        screen.app.interfaces_refresh_rx = Some(rx);
+        screen.click("Refresh Interfaces"); // one is running already
+        assert!(tx.send(vec![interface(2, "new0", None)]).is_ok());
+        screen.draw();
+        assert!(screen.shows("new0") && !screen.shows("old0"));
+        assert!(screen.app.interfaces_refresh_rx.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_button_reads_the_interfaces_of_this_computer() {
+        let mut screen = interfaces_tab(Vec::new());
+        screen.app.interfaces_refresh_rx = None;
+        screen.click("Refresh Interfaces");
+        for _ in 0..200 {
+            if !screen.app.interfaces.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            screen.draw();
+        }
+        assert_eq!(screen.app.interfaces.len(), default_net::get_interfaces().len());
+    }
+
+    #[test]
+    fn speeds_are_shown_in_the_largest_whole_unit() {
+        for (bps, text) in [
+            (0, "0bps"),
+            (999, "999bps"),
+            (1_000, "1Kbps"),
+            (100_000_000, "100Mbps"),
+            (2_500_000_000, "2.5Gbps"),
+            (1_234_567_890, "1.23Gbps"),
+            (u64::MAX, "18446.74Pbps"),
+        ] {
+            assert_eq!(format_bps(bps), text);
+        }
+    }
+}
