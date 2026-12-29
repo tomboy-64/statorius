@@ -30,7 +30,8 @@ jobs:
           PKGBUILD_VERSION=$(grep -m1 '^pkgver=' arch/PKGBUILD | sed -E 's/pkgver=(.*)/\1/' | tr -d '\r' | xargs)
           echo "Cargo.toml version:   $CARGO_VERSION"
           echo "arch/PKGBUILD pkgver: $PKGBUILD_VERSION"
-          if [ "$CARGO_VERSION" != "$PKGBUILD_VERSION" ]; then
+          # pkgver can't contain a hyphen: 0.9.0-pre1 is 0.9.0pre1 there.
+          if [ "${CARGO_VERSION//-/}" != "$PKGBUILD_VERSION" ]; then
             echo "::error::Cargo.toml version ($CARGO_VERSION) does not match arch/PKGBUILD's pkgver ($PKGBUILD_VERSION) - these should stay in sync (see .githooks/pre-commit, which normally keeps this from happening)."
             exit 1
           fi
@@ -148,9 +149,19 @@ jobs:
 
       - name: Build MSI Installer (Windows)
         if: runner.os == 'Windows'
+        shell: bash
+        # An MSI version is purely numeric. cargo-wix maps 0.9.0-1 to 0.9.0.1
+        # but refuses 0.9.0-pre1, so a pre-release is reduced to its number.
         run: |
+          set -euo pipefail
           cargo install cargo-wix
-          cargo wix --nocapture
+          VERSION="${{ needs.determine_version.outputs.version }}"
+          if [[ "$VERSION" == *-* ]]; then
+            NUMBER="${VERSION##*[!0-9]}"
+            cargo wix --nocapture --install-version "${VERSION%%-*}-$((10#${NUMBER:-0}))"
+          else
+            cargo wix --nocapture
+          fi
 
       # Upload the finished pure .exe binary as an artifact
       - name: Upload Binary Artifact
@@ -199,7 +210,7 @@ jobs:
           set -euo pipefail
           CARGO_VERSION="${{ needs.determine_version.outputs.version }}"
 
-          sed -i "s/^pkgver=.*/pkgver=${CARGO_VERSION}/" arch/PKGBUILD
+          sed -i "s/^pkgver=.*/pkgver=${CARGO_VERSION//-/}/" arch/PKGBUILD
 
           curl -sL -o /tmp/source.tar.gz \
             "https://github.com/${{ github.repository }}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
@@ -220,3 +231,5 @@ jobs:
             artifacts/statorius-debian-package/*
             arch/PKGBUILD
           generate_release_notes: true
+          # v0.9.0-pre1 and the like must not become the "latest" release.
+          prerelease: ${{ contains(needs.determine_version.outputs.version, '-') }}

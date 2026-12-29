@@ -56,14 +56,18 @@ if [[ -z "$cargo_version" || -z "$pkg_version" ]]; then
     exit 0
 fi
 
-if [[ "$pkg_version" == "$cargo_version" ]]; then
+# pkgver can't contain a hyphen, so a pre-release loses it: 0.9.0-pre1 ->
+# 0.9.0pre1 (which pacman sorts before 0.9.0).
+wanted_version="${cargo_version//-/}"
+
+if [[ "$pkg_version" == "$wanted_version" ]]; then
     exit 0
 fi
 
 echo "pre-commit: PKGBUILD pkgver ($pkg_version) is out of sync with Cargo.toml ($cargo_version) - updating"
 
 if sed -i.bak \
-    -e "s/^pkgver=.*/pkgver=${cargo_version}/" \
+    -e "s/^pkgver=.*/pkgver=${wanted_version}/" \
     -e "s/^pkgrel=.*/pkgrel=1/" \
     "$PKGBUILD" 2>/dev/null
 then
@@ -76,7 +80,7 @@ then
     # rather than just its contents, defeats per-file negation inside it)
     # turn into a hook failure that blocks the commit.
     if git add -f "$PKGBUILD" 2>/dev/null; then
-        echo "pre-commit: PKGBUILD updated to pkgver=${cargo_version}, pkgrel=1 and staged"
+        echo "pre-commit: PKGBUILD updated to pkgver=${wanted_version}, pkgrel=1 and staged"
     else
         echo "pre-commit: updated $PKGBUILD but couldn't stage it - check it in manually" >&2
     fi
