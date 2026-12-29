@@ -2,10 +2,8 @@
 //! desktop systems allow for everyone (`net.ipv4.ping_group_range`).
 //!
 //! Such a socket only receives echo replies. That a router reported "host
-//! unreachable" or "TTL exceeded" instead is found in the socket's error queue,
-//! which `surge_ping` doesn't read: there these pings look like timeouts.
-//! `surge_ping` remains for raw sockets and other systems - see
-//! `net::IcmpClients`.
+//! unreachable" or "TTL exceeded" instead is found in the socket's error queue.
+//! `raw_echo` is for raw sockets and other systems - see `net::IcmpClients`.
 
 use std::collections::HashMap;
 use std::io;
@@ -21,6 +19,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::backend::socket_addr;
+use super::raw_echo::{Answer, is_failure};
 use super::scope;
 
 const ICMP_HEADER_LEN: usize = 8;
@@ -28,13 +27,6 @@ const ICMP_HEADER_LEN: usize = 8;
 /// How often a send is tried. The socket is shared, so sending fails with the
 /// ICMP error that the ping of another target got, once for each.
 const SEND_ATTEMPTS: usize = 16;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Answer {
-    Reply,
-    /// An ICMP error message instead, and who sent it.
-    Error { kind: u8, code: u8, from: Option<IpAddr> },
-}
 
 /// What tells the pings in flight apart: address, interface of a link-local
 /// address, and sequence number. The kernel assigns the identifier, the same
@@ -251,9 +243,9 @@ fn receive(fd: libc::c_int, flags: libc::c_int) -> io::Result<Option<(Key, Answe
                     available.min(size_of_val(&offender)),
                 );
                 let error = error.read_unaligned();
-                return Ok(is_failure(error.ee_origin, error.ee_type).then(|| {
+                return Ok(failure(&error).map(|kind| {
                     let from = from_c(&offender).map(|address| address.ip);
-                    (key, Answer::Error { kind: error.ee_type, code: error.ee_code, from })
+                    (key, Answer::Error { kind, code: error.ee_code, from })
                 }));
             }
             entry = libc::CMSG_NXTHDR(&message, entry);
@@ -262,14 +254,14 @@ fn receive(fd: libc::c_int, flags: libc::c_int) -> io::Result<Option<(Key, Answe
     }
 }
 
-/// Whether the ping got lost. After a redirect the router has still passed it
-/// on, so its reply is yet to come.
-fn is_failure(origin: u8, kind: u8) -> bool {
-    match origin {
-        libc::SO_EE_ORIGIN_ICMP => matches!(kind, 3 | 11 | 12),
-        libc::SO_EE_ORIGIN_ICMP6 => matches!(kind, 1..=4),
-        _ => false,
-    }
+/// The kind of ICMP message, if this entry is about one that ends the ping.
+fn failure(error: &libc::sock_extended_err) -> Option<u8> {
+    let ipv6 = match error.ee_origin {
+        libc::SO_EE_ORIGIN_ICMP => false,
+        libc::SO_EE_ORIGIN_ICMP6 => true,
+        _ => return None,
+    };
+    is_failure(ipv6, error.ee_type).then_some(error.ee_type)
 }
 
 fn to_c(address: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {

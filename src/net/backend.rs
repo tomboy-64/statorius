@@ -13,12 +13,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use surge_ping::{Client, IcmpPacket, PingIdentifier, PingSequence, Pinger, SurgeError};
 use tokio::net::{TcpSocket, UdpSocket};
 use tokio::time::timeout;
 
 #[cfg(target_os = "linux")]
-use super::echo_socket::{Answer, EchoSocket};
+use super::echo_socket::EchoSocket;
+use super::raw_echo::{Answer, RawEchoSocket};
 use super::tls::CertReport;
 use crate::state::PingResult;
 
@@ -49,13 +49,7 @@ pub enum IcmpClient {
     #[cfg(target_os = "linux")]
     Unprivileged(EchoSocket),
     /// A raw socket, or what other systems offer.
-    Surge(Client),
-}
-
-enum IcmpPinger {
-    #[cfg(target_os = "linux")]
-    Unprivileged { socket: EchoSocket, scope: u32 },
-    Surge(Pinger),
+    Raw(RawEchoSocket),
 }
 
 /// ICMP backend, one per target -
@@ -63,7 +57,11 @@ enum IcmpPinger {
 /// sequence numbers per round, exactly what a real `ping` conversation looks
 /// like on the wire.
 pub struct IcmpSocketBackend {
-    pinger: IcmpPinger,
+    client: IcmpClient,
+    /// The interface of a link-local IPv6 target; ignored for IPv4.
+    scope: u32,
+    /// The kernel chooses its own for unprivileged sockets.
+    ident: u16,
     /// Bytes of payload sent with every echo request - configurable (rather
     /// than fixed) so a target can be pinged with an oversized payload to
     /// probe for fragmentation/MTU issues along the path. The payload's
@@ -72,60 +70,32 @@ pub struct IcmpSocketBackend {
 }
 
 impl IcmpSocketBackend {
-    pub async fn new(
-        target: IpAddr,
-        scope: u32,
-        ident: PingIdentifier,
-        payload_size: usize,
-        client: Result<&IcmpClient, String>,
-    ) -> Result<Self, String> {
-        let pinger = match client? {
-            #[cfg(target_os = "linux")]
-            IcmpClient::Unprivileged(socket) => IcmpPinger::Unprivileged { socket: socket.clone(), scope },
-            IcmpClient::Surge(client) => {
-                let mut pinger = client.pinger(target, ident).await;
-                pinger.timeout(ICMP_TIMEOUT);
-                // The interface of a link-local IPv6 target; ignored for IPv4.
-                pinger.scope_id(scope);
-                IcmpPinger::Surge(pinger)
-            }
-        };
-        Ok(Self { pinger, payload_size })
+    pub fn new(scope: u32, ident: u16, payload_size: usize, client: &IcmpClient) -> Self {
+        Self { client: client.clone(), scope, ident, payload_size }
     }
 }
 
 #[async_trait]
 impl PingBackend for IcmpSocketBackend {
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     async fn ping_once(&mut self, target: IpAddr, seq: u16) -> PingResult {
         let payload = vec![0u8; self.payload_size];
-        let pinger = match &mut self.pinger {
+        let answer = match &self.client {
             #[cfg(target_os = "linux")]
-            IcmpPinger::Unprivileged { socket, scope } => {
-                return match socket.ping(target, *scope, seq, &payload, ICMP_TIMEOUT).await {
-                    Ok(Some((Answer::Reply, rtt))) => PingResult::Success(rtt),
-                    Ok(Some((Answer::Error { kind, code, from }, _))) => {
-                        let from = from.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
-                        let (short, detail) = explain_icmp_error(target.is_ipv6(), kind, code, &from);
-                        PingResult::Rejected { short, detail }
-                    }
-                    Ok(None) => PingResult::Timeout,
-                    Err(e) => PingResult::Error(e.to_string()),
-                };
+            IcmpClient::Unprivileged(socket) => {
+                socket.ping(target, self.scope, seq, &payload, ICMP_TIMEOUT).await
             }
-            IcmpPinger::Surge(pinger) => pinger,
+            IcmpClient::Raw(socket) => {
+                socket.ping(target, self.scope, self.ident, seq, &payload, ICMP_TIMEOUT).await
+            }
         };
-        // `target` was fixed when the pinger was made.
-        match pinger.ping(PingSequence(seq), &payload).await {
-            // `surge_ping` hands back *any* ICMP message that quotes our
-            // request - not just echo replies, but also destination
-            // unreachable / time exceeded from a router on the path - so
-            // the type has to be checked before calling it a success.
-            Ok((packet, rtt)) => match classify_icmp_reply(&packet) {
-                None => PingResult::Success(rtt),
-                Some((short, detail)) => PingResult::Rejected { short, detail },
-            },
-            Err(SurgeError::Timeout { .. }) => PingResult::Timeout,
+        match answer {
+            Ok(Some((Answer::Reply, rtt))) => PingResult::Success(rtt),
+            Ok(Some((Answer::Error { kind, code, from }, _))) => {
+                let from = from.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
+                let (short, detail) = explain_icmp_error(target.is_ipv6(), kind, code, &from);
+                PingResult::Rejected { short, detail }
+            }
+            Ok(None) => PingResult::Timeout,
             Err(e) => PingResult::Error(e.to_string()),
         }
     }
@@ -138,23 +108,6 @@ pub(super) fn socket_addr(target: IpAddr, port: u16, scope: u32) -> std::net::So
         IpAddr::V4(v4) => std::net::SocketAddr::V4(std::net::SocketAddrV4::new(v4, port)),
         IpAddr::V6(v6) => std::net::SocketAddr::V6(std::net::SocketAddrV6::new(v6, port, 0, scope)),
     }
-}
-
-/// `None` for a genuine echo reply; otherwise `(short, detail)` describing
-/// the ICMP error that came back instead (and who sent it - usually a
-/// router on the path, or the target itself).
-fn classify_icmp_reply(packet: &IcmpPacket) -> Option<(String, String)> {
-    let (ty, code, from) = match packet {
-        IcmpPacket::V4(p) => (p.get_icmp_type().0, p.get_icmp_code().0, p.get_source().to_string()),
-        IcmpPacket::V6(p) => (p.get_icmpv6_type().0, p.get_icmpv6_code().0, p.get_source().to_string()),
-    };
-    let v6 = matches!(packet, IcmpPacket::V6(_));
-
-    // Echo reply: type 0 (ICMPv4) / 129 (ICMPv6).
-    if (!v6 && ty == 0) || (v6 && ty == 129) {
-        return None;
-    }
-    Some(explain_icmp_error(v6, ty, code, &from))
 }
 
 /// `(short, detail)` for an ICMP error message.
@@ -171,8 +124,6 @@ fn explain_icmp_error(v6: bool, ty: u8, code: u8, from: &str) -> (String, String
             (3, 6) | (3, 7) => "network/host unknown",
             (3, 9) | (3, 10) | (3, 13) => "administratively prohibited",
             (3, _) => "destination unreachable",
-            (4, _) => "source quench",
-            (5, _) => "redirect",
             (11, 0) => "TTL exceeded",
             (11, 1) => "reassembly time exceeded",
             (12, _) => "parameter problem",
@@ -454,21 +405,8 @@ mod tests {
         );
     }
 
-    /// An ICMPv6 message about an echo request, as it arrives.
-    fn icmpv6(kind: u8, code: u8) -> IcmpPacket {
-        let mut message = vec![kind, code, 0, 0, 0, 0, 0, 0];
-        if kind != 129 {
-            // The IPv6 header and the start of the echo request it is about.
-            message.extend([0x60, 0, 0, 0, 0, 8, 58, 64]);
-            message.extend([[0u8; 16], [1; 16]].concat());
-            message.extend([128, 0, 0, 0, 0, 1, 0, 1]);
-        }
-        IcmpPacket::V6(surge_ping::Icmpv6Packet::decode(&message, "2001:db8::9".parse().unwrap()).unwrap())
-    }
-
     #[test]
     fn icmp_errors_are_named_with_their_sender() {
-        assert_eq!(classify_icmp_reply(&icmpv6(129, 0)), None);
         for (kind, code, text) in [
             (1, 0, "no route to host"),
             (1, 1, "administratively prohibited"),
@@ -480,7 +418,7 @@ mod tests {
             (4, 0, "parameter problem"),
             (100, 0, "ICMPv6 error"),
         ] {
-            let (short, detail) = classify_icmp_reply(&icmpv6(kind, code)).unwrap();
+            let (short, detail) = explain_icmp_error(true, kind, code, "2001:db8::9");
             assert_eq!(short, text);
             assert!(detail.contains(&format!("ICMPv6 type {kind} code {code}: {text} (from ")), "{detail}");
         }

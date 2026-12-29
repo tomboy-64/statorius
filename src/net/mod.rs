@@ -20,6 +20,7 @@ pub(crate) mod l2_ipc;
 pub(crate) mod l2_manager;
 pub(crate) mod l2_pinger;
 pub(crate) mod l2;
+mod raw_echo;
 pub(crate) mod scope;
 pub(crate) mod tls;
 mod windows_elevate;
@@ -30,12 +31,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use surge_ping::{Client, Config, PingIdentifier, ICMP};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use dns_ping::DnsBackend;
 use http_ping::HttpBackend;
+use raw_echo::RawEchoSocket;
 use backend::{IcmpClient, IcmpSocketBackend, PingBackend, TcpConnectBackend, UdpProbeBackend};
 use crate::state::{PingKey, PingMethod, PingResult, SharedState, WorkerCommand};
 
@@ -72,16 +73,16 @@ struct IcmpClients {
 
 impl IcmpClients {
     fn open() -> Self {
-        let open = |kind, name| {
+        let open = |ipv6, name| {
             #[cfg(target_os = "linux")]
-            if let Ok(socket) = echo_socket::EchoSocket::open(kind == ICMP::V6) {
+            if let Ok(socket) = echo_socket::EchoSocket::open(ipv6) {
                 return Ok(IcmpClient::Unprivileged(socket));
             }
-            Client::new(&Config::builder().kind(kind).build())
-                .map(IcmpClient::Surge)
+            RawEchoSocket::open(ipv6)
+                .map(IcmpClient::Raw)
                 .map_err(|e| format!("The system refused an {name} socket: {e}"))
         };
-        Self { v4: open(ICMP::V4, "ICMP"), v6: open(ICMP::V6, "ICMPv6") }
+        Self { v4: open(false, "ICMP"), v6: open(true, "ICMPv6") }
     }
 
     fn for_target(&self, target: IpAddr) -> Result<&IcmpClient, String> {
@@ -139,16 +140,10 @@ async fn run_worker(
                 // this file changes).
                 let backend: Box<dyn PingBackend> = match &request.method {
                     PingMethod::Icmp { payload_size } => {
-                        match IcmpSocketBackend::new(
-                            target,
-                            request.scope,
-                            PingIdentifier(ident),
-                            *payload_size,
-                            icmp.for_target(target),
-                        )
-                            .await
-                        {
-                            Ok(b) => Box::new(b),
+                        match icmp.for_target(target) {
+                            Ok(client) => {
+                                Box::new(IcmpSocketBackend::new(request.scope, ident, *payload_size, client))
+                            }
                             Err(msg) => {
                                 state.record_result(&key, PingResult::Error(msg));
                                 state.set_running(&key, false);
