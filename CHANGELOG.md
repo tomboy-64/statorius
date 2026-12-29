@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0-pre8
+
+- DHCP tab: a long option value that exactly fills its last line is no longer followed by an empty one.
+- New tests click through the whole UI without a window: all tabs, input fields, list files, history windows and the colors of the results. Others run L2 mode with a real helper process, the graphics fallback at startup, hostname lookups and the texts that explain failed pings.
+
 ## 0.9.0-pre7
 
 - L2 mode asks for a device's MAC address again after a ping without an answer, so a replaced device or gateway with the same IP address is found on the next ping. Before, its pings failed until L2 mode was switched off and on.
