@@ -1,9 +1,9 @@
-use std::net::IpAddr;
 use eframe::egui;
 use hickory_resolver::proto::rr::RecordType;
 use tokio::sync::oneshot;
 
 use crate::net::dns::DnsCommand;
+use crate::net::dns_server::DnsServer;
 use crate::net::dns_query::{DnsAnswer, QueryOptions, QueryOutcome, ResponseFlags, TraceHop, TraceOutcome};
 
 use super::{StatoriusApp, list_files};
@@ -180,7 +180,7 @@ impl StatoriusApp {
                 .id_salt("dns_servers_scroll")
                 .max_height(160.0)
                 .show(ui, |ui| {
-                    let mut remove_ip: Option<IpAddr> = None;
+                    let mut remove_ip: Option<DnsServer> = None;
                     for ip in &servers {
                         // Newly-discovered/added servers default to
                         // selected, so DNS resolution works out of the box
@@ -214,7 +214,7 @@ impl StatoriusApp {
     /// whatever's been added manually on this tab, deduplicated (manual
     /// entries that happen to match an OS-configured one don't show up
     /// twice).
-    fn combined_dns_servers(&self) -> Vec<IpAddr> {
+    fn combined_dns_servers(&self) -> Vec<DnsServer> {
         let mut all = self.dns_shared.get();
         for ip in &self.dns_manual_servers {
             if !all.contains(ip) {
@@ -225,7 +225,7 @@ impl StatoriusApp {
     }
 
     /// The servers to ask: all of `combined_dns_servers` that aren't unchecked.
-    pub(super) fn checked_dns_servers(&self) -> Vec<IpAddr> {
+    pub(super) fn checked_dns_servers(&self) -> Vec<DnsServer> {
         let mut servers = self.combined_dns_servers();
         servers.retain(|ip| *self.dns_selected.get(ip).unwrap_or(&true));
         servers
@@ -239,7 +239,7 @@ impl StatoriusApp {
         if trimmed.is_empty() {
             return;
         }
-        match trimmed.parse::<IpAddr>() {
+        match DnsServer::parse(&trimmed) {
             Ok(ip) => {
                 if !self.dns_shared.get().contains(&ip) && !self.dns_manual_servers.contains(&ip) {
                     self.dns_manual_servers.push(ip);
@@ -248,9 +248,7 @@ impl StatoriusApp {
                 self.dns_add_input.clear();
                 self.dns_add_error = None;
             }
-            Err(_) => {
-                self.dns_add_error = Some(format!("'{trimmed}' is not a valid IP address"));
-            }
+            Err(e) => self.dns_add_error = Some(e),
         }
     }
 
@@ -259,8 +257,8 @@ impl StatoriusApp {
     /// user's config directory (see `list_files`).
     fn save_dns_servers(&mut self, filename: &str) {
         let filename = normalize_dns_filename(filename.trim());
-        let selected: Vec<IpAddr> = self.checked_dns_servers();
-        let contents = selected.iter().map(IpAddr::to_string).collect::<Vec<_>>().join("\n");
+        let selected: Vec<DnsServer> = self.checked_dns_servers();
+        let contents = selected.iter().map(DnsServer::to_string).collect::<Vec<_>>().join("\n");
 
         match list_files::save(&filename, &contents) {
             Ok(path) => {
@@ -297,9 +295,9 @@ impl StatoriusApp {
             if line.is_empty() {
                 continue;
             }
-            match line.parse::<IpAddr>() {
-                Ok(ip) => loaded.push(ip),
-                Err(_) => bad_lines += 1,
+            match DnsServer::parse_lenient(line) {
+                Some(ip) => loaded.push(ip),
+                None => bad_lines += 1,
             }
         }
 
@@ -459,7 +457,7 @@ impl StatoriusApp {
         self.dns_query_error = None;
 
         let record_type = self.dns_query_type;
-        let selected_servers: Vec<IpAddr> = self.checked_dns_servers();
+        let selected_servers: Vec<DnsServer> = self.checked_dns_servers();
 
         if self.dns_query_trace {
             let (respond_to, rx) = oneshot::channel();
@@ -689,17 +687,17 @@ mod tests {
     #[test]
     fn a_saved_server_list_restores_the_selection() {
         let file = ListFile::new("servers.dns");
-        std::fs::write(&file.path, "192.0.2.53\r\n\nnonsense\n2001:db8::53\n").unwrap();
+        std::fs::write(&file.path, "192.0.2.53\r\n\nnonsense\n2001:db8::53\nfe80::1%7\n").unwrap();
         let mut t = test_app();
-        t.app.dns_manual_servers.push("192.0.2.99".parse().unwrap()); // selected, but not in the file
+        t.app.dns_manual_servers.push(DnsServer::parse("192.0.2.99").unwrap()); // selected, but not in the file
         // The checkboxes, once the tab was shown.
         for ip in t.app.combined_dns_servers() {
             t.app.dns_selected.insert(ip, true);
         }
         t.app.load_dns_servers(&file.name);
         let (is_error, message) = t.app.dns_io_message.clone().unwrap();
-        assert!(!is_error && message.contains("2 server(s)") && message.contains("1 line(s) ignored"));
-        assert_eq!(selected(&t.app), ["192.0.2.53", "2001:db8::53"]);
+        assert!(!is_error && message.contains("3 server(s)") && message.contains("1 line(s) ignored"));
+        assert_eq!(selected(&t.app), ["192.0.2.53", "2001:db8::53", "fe80::1%7"]);
 
         t.app.save_dns_servers(&file.name);
         let saved = std::fs::read_to_string(&file.path).unwrap();
@@ -709,7 +707,7 @@ mod tests {
     #[test]
     fn an_unchecked_server_stays_unchecked_when_it_comes_back() {
         let mut screen = dns_tab();
-        let server: IpAddr = "192.0.2.53".parse().unwrap();
+        let server = DnsServer::parse("192.0.2.53").unwrap();
         screen.app.dns_shared.set(vec![server]);
         screen.draw();
         screen.click("192.0.2.53");
@@ -746,7 +744,7 @@ mod tests {
             panic!("no query")
         };
         assert_eq!((name.as_str(), options.record_type), ("example.com", RecordType::MX));
-        assert_eq!(servers, ["192.0.2.53".parse::<IpAddr>().unwrap()]);
+        assert_eq!(servers, [DnsServer::parse("192.0.2.53").unwrap()]);
     }
 
     fn dns_tab() -> Screen {
@@ -837,7 +835,7 @@ mod tests {
         assert_eq!(options.record_type, RecordType::MX);
         assert!(!options.recursion_desired && options.use_tcp && options.dnssec_ok && options.checking_disabled);
         let outcome = |server: &str, result| QueryOutcome {
-            server: server.parse().unwrap(),
+            server: DnsServer::parse(server).unwrap(),
             elapsed: Duration::from_millis(12),
             result,
         };

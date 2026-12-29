@@ -19,8 +19,9 @@
 //!   `+trace`) - see `dns_query` for how they're actually built and sent.
 //!
 //! Listing the system's servers and doing `Resolve` lookups both go
-//! through `hickory_resolver`: `system_conf::read_system_conf()` already
-//! knows how to read `/etc/resolv.conf` on Linux and the registry on
+//! through `hickory_resolver` (except that `dns_server` reads
+//! `/etc/resolv.conf`, to keep the interface of a link-local server):
+//! `system_conf::read_system_conf()` already knows how to read the registry on
 //! Windows, and the resolver itself already follows CNAME chains as part
 //! of a normal A/AAAA lookup - neither needs bespoke platform code here.
 //! DNSSEC is never requested or validated for a `Resolve` (that's
@@ -35,12 +36,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig};
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::{Name, RecordType};
 use hickory_resolver::system_conf::read_system_conf;
-use hickory_resolver::TokioResolver;
+use hickory_resolver::Resolver;
 use tokio::sync::{mpsc, oneshot};
 
+use super::dns_server::{DnsServer, ScopedProvider};
 use super::dns_query::{self, QueryOptions, QueryOutcome, TraceOutcome};
 
 /// How often the background task re-lists the OS's configured DNS servers.
@@ -55,7 +56,7 @@ pub enum DnsCommand {
     /// whatever succeeds. Used by the Ping tab.
     Resolve {
         name: String,
-        servers: Vec<IpAddr>,
+        servers: Vec<DnsServer>,
         respond_to: oneshot::Sender<Result<Vec<IpAddr>, String>>,
     },
 
@@ -64,7 +65,7 @@ pub enum DnsCommand {
     /// when `+trace` isn't checked.
     Query {
         name: String,
-        servers: Vec<IpAddr>,
+        servers: Vec<DnsServer>,
         options: QueryOptions,
         respond_to: oneshot::Sender<Vec<QueryOutcome>>,
     },
@@ -78,7 +79,7 @@ pub enum DnsCommand {
         name: String,
         record_type: RecordType,
         dnssec_ok: bool,
-        fallback_servers: Vec<IpAddr>,
+        fallback_servers: Vec<DnsServer>,
         respond_to: oneshot::Sender<TraceOutcome>,
     },
 }
@@ -89,7 +90,7 @@ pub enum DnsCommand {
 /// frame; nothing here needs a channel, since it's just "the current
 /// value".
 #[derive(Clone)]
-pub struct SharedDnsServers(Arc<Mutex<Vec<IpAddr>>>);
+pub struct SharedDnsServers(Arc<Mutex<Vec<DnsServer>>>);
 
 impl SharedDnsServers {
     pub fn new() -> Self {
@@ -98,11 +99,11 @@ impl SharedDnsServers {
 
     /// Every DNS server the OS currently has configured, as of the last
     /// `REFRESH_INTERVAL` tick.
-    pub fn get(&self) -> Vec<IpAddr> {
+    pub fn get(&self) -> Vec<DnsServer> {
         self.0.lock().unwrap().clone()
     }
 
-    pub(crate) fn set(&self, servers: Vec<IpAddr>) {
+    pub(crate) fn set(&self, servers: Vec<DnsServer>) {
         *self.0.lock().unwrap() = servers;
     }
 }
@@ -121,17 +122,27 @@ impl Default for SharedDnsServers {
 /// has to do anything special with - the DNS tab just shows an empty
 /// list, and resolution then fails the same way it would with none
 /// selected.
-fn list_system_dns_servers() -> Vec<IpAddr> {
+fn list_system_dns_servers() -> Vec<DnsServer> {
+    let mut seen = HashSet::new();
+    let mut servers = read_system_dns_servers();
+    servers.retain(|server| seen.insert(*server));
+    servers
+}
+
+/// `hickory_resolver` drops the interface of a link-local server.
+#[cfg(unix)]
+fn read_system_dns_servers() -> Vec<DnsServer> {
+    std::fs::read("/etc/resolv.conf")
+        .map(|contents| super::dns_server::in_resolv_conf(&String::from_utf8_lossy(&contents)))
+        .unwrap_or_default()
+}
+
+#[cfg(not(unix))]
+fn read_system_dns_servers() -> Vec<DnsServer> {
     let Ok((config, _opts)) = read_system_conf() else {
         return Vec::new();
     };
-    let mut seen = HashSet::new();
-    config
-        .name_servers()
-        .iter()
-        .map(|ns| ns.ip)
-        .filter(|ip| seen.insert(*ip))
-        .collect()
+    config.name_servers().iter().map(|ns| ns.ip.into()).collect()
 }
 
 /// Background task: keeps `shared` refreshed every `REFRESH_INTERVAL`, and
@@ -187,7 +198,7 @@ pub async fn dns_worker(mut rx: mpsc::Receiver<DnsCommand>, shared: SharedDnsSer
 /// lookup - not something this function needs to do by hand. Only errors
 /// if both record types fail, or if the name resolves to no addresses at
 /// all.
-async fn resolve(name: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>, String> {
+async fn resolve(name: &str, servers: &[DnsServer]) -> Result<Vec<IpAddr>, String> {
     let search = read_system_conf().map_or_else(|_| SearchList::default(), |(config, options)| SearchList {
         domain: config.domain().cloned(),
         search: config.search().to_vec(),
@@ -208,7 +219,7 @@ struct SearchList {
 async fn resolve_on(
     port: u16,
     name: &str,
-    servers: &[IpAddr],
+    servers: &[DnsServer],
     search: SearchList,
 ) -> Result<Vec<IpAddr>, String> {
     if servers.is_empty() {
@@ -216,13 +227,13 @@ async fn resolve_on(
     }
 
     let mut name_servers: Vec<NameServerConfig> =
-        servers.iter().map(|ip| NameServerConfig::udp_and_tcp(*ip)).collect();
+        servers.iter().map(|server| NameServerConfig::udp_and_tcp(server.ip)).collect();
     for connection in name_servers.iter_mut().flat_map(|server| &mut server.connections) {
         connection.port = port;
     }
     let config = ResolverConfig::from_parts(search.domain, search.search, name_servers);
 
-    let mut builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
+    let mut builder = Resolver::builder_with_config(config, ScopedProvider::new(servers));
     builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
     if let Some(ndots) = search.ndots {
         builder.options_mut().ndots = ndots;
@@ -246,13 +257,18 @@ async fn resolve_on(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::dns_query::tests::{a, reply, serve};
     use super::*;
     use hickory_resolver::proto::op::ResponseCode;
     use std::net::Ipv4Addr;
 
-    const LO: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    const LO: DnsServer = DnsServer { ip: IpAddr::V4(Ipv4Addr::LOCALHOST), scope: 0 };
+
+    #[cfg(target_os = "linux")]
+    pub async fn resolve_with(port: u16, name: &str, server: DnsServer) -> Result<Vec<IpAddr>, String> {
+        resolve_on(port, name, &[server], SearchList::default()).await
+    }
 
     #[tokio::test]
     async fn a_name_resolves_to_its_different_addresses() {
@@ -313,7 +329,7 @@ mod tests {
             checking_disabled: false,
         };
         // Nobody answers there (TEST-NET-1), so it is still waiting.
-        let silent: IpAddr = "192.0.2.1".parse().unwrap();
+        let silent = DnsServer::parse("192.0.2.1").unwrap();
         let (respond_to, mut query) = oneshot::channel();
         let command =
             DnsCommand::Query { name: "example.com".to_owned(), servers: vec![silent], options, respond_to };
@@ -345,7 +361,7 @@ mod tests {
             assert!(tx.send(command).await.is_ok());
             resolved
         };
-        let mut slow = resolve(vec!["127.0.0.9".parse().unwrap()]).await;
+        let mut slow = resolve(vec![DnsServer::parse("127.0.0.9").unwrap()]).await;
         let other = resolve(Vec::new()).await;
         assert!(tokio::time::timeout(Duration::from_secs(1), other).await.unwrap().unwrap().is_err());
         assert!(slow.try_recv().is_err());

@@ -4,6 +4,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::net::dhcp_state::DhcpState;
 use crate::net::dns::{DnsCommand, SharedDnsServers};
+use crate::net::dns_server::DnsServer;
 use crate::net::dns_query::{QueryOutcome, TraceOutcome};
 use crate::net::l2::L2Readiness;
 use crate::net::l2_ipc::L2DuplicateOutcomeWire;
@@ -165,7 +166,7 @@ pub struct StatoriusApp {
     /// by address so a selection survives the list being refreshed out
     /// from under it. A server not yet in this map (just discovered)
     /// defaults to checked/selected.
-    dns_selected: std::collections::HashMap<std::net::IpAddr, bool>,
+    dns_selected: std::collections::HashMap<DnsServer, bool>,
     /// The hostname lookup currently in flight for the Ping tab, if any -
     /// `Some` disables re-submitting until it resolves one way or the
     /// other.
@@ -187,7 +188,7 @@ pub struct StatoriusApp {
     /// by the 10s background refresh - only removed by the user's own "x"
     /// button, or implicitly by loading a `.dns` file that doesn't mention
     /// them.
-    dns_manual_servers: Vec<std::net::IpAddr>,
+    dns_manual_servers: Vec<DnsServer>,
     /// Live text of the DNS tab's "add a server" field.
     dns_add_input: String,
     /// Set when `dns_add_input` didn't parse as an IP address; rendered in

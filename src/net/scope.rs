@@ -8,7 +8,9 @@
 //! (`PingKey::scope`, `0` = none) and the socket backends put it into the
 //! socket address.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::Mutex;
 
 /// Addresses that only mean something together with an interface:
 /// link-local unicast and the interface-/link-local multicast scopes.
@@ -44,13 +46,19 @@ pub fn parse_zone(zone: &str) -> Result<u32, String> {
 }
 
 /// What to print after the `%` for an interface index: the friendly name
-/// where there is one, else the system name, else the number itself.
+/// where there is one, else the system name, else the number itself. Names are
+/// remembered, as listing the interfaces takes too long to do it every frame.
 pub fn zone_name(index: u32) -> String {
-    default_net::get_interfaces()
-        .into_iter()
-        .find(|i| i.index == index)
-        .map(|i| i.friendly_name.unwrap_or(i.name))
-        .unwrap_or_else(|| index.to_string())
+    static KNOWN: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().unwrap();
+    let name = known.entry(index).or_insert_with(|| {
+        default_net::get_interfaces()
+            .into_iter()
+            .find(|i| i.index == index)
+            .map(|i| i.friendly_name.unwrap_or(i.name))
+            .unwrap_or_else(|| index.to_string())
+    });
+    name.clone()
 }
 
 /// `10.0.0.1`, or `fe80::1%eth0` for a scoped address.

@@ -29,6 +29,9 @@ use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
+use super::backend::socket_addr;
+use super::dns_server::DnsServer;
+
 /// How long to wait for a single UDP/TCP round trip before giving up on
 /// that server. Applied per attempt - a `+trace` job tries several
 /// servers per hop, so one slow/unreachable server costs at most
@@ -82,7 +85,7 @@ pub struct QueryOptions {
 /// One server's reply to a single query - or the reason it didn't get one.
 #[derive(Debug, Clone)]
 pub struct QueryOutcome {
-    pub server: IpAddr,
+    pub server: DnsServer,
     pub elapsed: Duration,
     pub result: Result<DnsAnswer, String>,
 }
@@ -223,14 +226,14 @@ const ROOT_HINTS: &[(&str, IpAddr)] = &[
 /// server gets its own spawned task (not just polled concurrently in a
 /// join), so one slow/unreachable server can't delay how quickly the
 /// others' results become available.
-pub async fn query_all(name: &str, servers: &[IpAddr], options: QueryOptions) -> Vec<QueryOutcome> {
+pub async fn query_all(name: &str, servers: &[DnsServer], options: QueryOptions) -> Vec<QueryOutcome> {
     query_all_on(DNS_PORT, name, servers, options).await
 }
 
-async fn query_all_on(
+pub(super) async fn query_all_on(
     port: u16,
     name: &str,
-    servers: &[IpAddr],
+    servers: &[DnsServer],
     options: QueryOptions,
 ) -> Vec<QueryOutcome> {
     let parsed_name = match parse_query_name(name, options.record_type) {
@@ -286,7 +289,7 @@ pub async fn trace(
     name: &str,
     record_type: RecordType,
     dnssec_ok: bool,
-    fallback_servers: &[IpAddr],
+    fallback_servers: &[DnsServer],
 ) -> TraceOutcome {
     trace_from(ROOT_HINTS, DNS_PORT, name, record_type, dnssec_ok, fallback_servers).await
 }
@@ -297,7 +300,7 @@ async fn trace_from(
     name: &str,
     record_type: RecordType,
     dnssec_ok: bool,
-    fallback_servers: &[IpAddr],
+    fallback_servers: &[DnsServer],
 ) -> TraceOutcome {
     let target_name = match parse_query_name(name, record_type) {
         Ok(n) => n,
@@ -400,7 +403,7 @@ impl Hop<'_> {
         &self,
         candidates: &[Candidate],
         unresolved: &[Name],
-        fallback_servers: &[IpAddr],
+        fallback_servers: &[DnsServer],
     ) -> Result<(IpAddr, Option<String>, RawResponse, Duration), String> {
         let mut useless = None;
         let mut last_error = None;
@@ -415,7 +418,7 @@ impl Hop<'_> {
             };
             for (server, label) in group {
                 let start = Instant::now();
-                match send_query_to_server(*server, self.port, self.name, self.options, TRACE_HOP_TIMEOUT).await {
+                match send_query_to_server((*server).into(), self.port, self.name, self.options, TRACE_HOP_TIMEOUT).await {
                     Ok(raw) => {
                         let helps = matches!(
                             raw.message.metadata.response_code,
@@ -442,7 +445,7 @@ impl Hop<'_> {
 /// the first of `fallback_servers` that knows any - looked up the ordinary
 /// (recursive) way, same as dig does. IPv6 addresses only if there are no IPv4
 /// ones: one that works is enough.
-async fn resolve_ns(ns_name: &Name, fallback_servers: &[IpAddr], port: u16) -> Vec<Candidate> {
+async fn resolve_ns(ns_name: &Name, fallback_servers: &[DnsServer], port: u16) -> Vec<Candidate> {
     for record_type in [RecordType::A, RecordType::AAAA] {
         let options = QueryOptions {
             record_type,
@@ -528,7 +531,7 @@ struct RawResponse {
 /// once per selected server, `trace` calls it once per candidate at each
 /// hop.
 async fn send_query_to_server(
-    server: IpAddr,
+    server: DnsServer,
     port: u16,
     name: &Name,
     options: QueryOptions,
@@ -587,8 +590,8 @@ pub(super) fn build_query_message(name: &Name, options: QueryOptions) -> Message
 }
 
 /// Sends `wire` to `server:port/udp` and returns whatever comes back.
-async fn send_udp(server: IpAddr, port: u16, wire: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
-    let bind_addr: std::net::SocketAddr = match server {
+async fn send_udp(server: DnsServer, port: u16, wire: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+    let bind_addr: std::net::SocketAddr = match server.ip {
         IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         IpAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
     };
@@ -596,7 +599,7 @@ async fn send_udp(server: IpAddr, port: u16, wire: &[u8], timeout: Duration) -> 
         .await
         .map_err(|e| format!("Failed to open a UDP socket: {e}"))?;
     socket
-        .connect((server, port))
+        .connect(socket_addr(server.ip, port, server.scope))
         .await
         .map_err(|e| format!("Failed to reach {server}:{port}/udp: {e}"))?;
     socket
@@ -618,8 +621,8 @@ async fn send_udp(server: IpAddr, port: u16, wire: &[u8], timeout: Duration) -> 
 /// Sends `wire` to `server:port/tcp`, framed per RFC 1035 §4.2.2 (a 2-byte
 /// big-endian length prefix ahead of the same wire format UDP uses), and
 /// returns the response body.
-async fn send_tcp(server: IpAddr, port: u16, wire: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
-    let mut stream = tokio::time::timeout(timeout, TcpStream::connect((server, port)))
+async fn send_tcp(server: DnsServer, port: u16, wire: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(socket_addr(server.ip, port, server.scope)))
         .await
         .map_err(|_| format!("Timed out connecting to {server}:{port}/tcp"))?
         .map_err(|e| format!("Failed to connect to {server}:{port}/tcp: {e}"))?;
@@ -716,12 +719,16 @@ pub(super) mod tests {
     /// makes of it, over UDP and TCP; `true` is passed for TCP. Returns the
     /// port.
     pub async fn serve(ip: [u8; 4], port: u16, answer: fn(Message, bool) -> Message) -> u16 {
+        serve_at((ip, port).into(), answer).await
+    }
+
+    pub async fn serve_at(address: std::net::SocketAddr, answer: fn(Message, bool) -> Message) -> u16 {
         // The TCP port of the same number may be taken by another program.
         let (udp, tcp) = loop {
-            let udp = UdpSocket::bind((Ipv4Addr::from(ip), port)).await.unwrap();
+            let udp = UdpSocket::bind(address).await.unwrap();
             match TcpListener::bind(udp.local_addr().unwrap()).await {
                 Ok(tcp) => break (udp, tcp),
-                Err(e) => assert_eq!(port, 0, "{e}"),
+                Err(e) => assert_eq!(address.port(), 0, "{e}"),
             }
         };
         let port = udp.local_addr().unwrap().port();
@@ -804,8 +811,8 @@ pub(super) mod tests {
         })
         .await;
         let other = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
-        let outcomes = query_all_on(port, "example.com", &[LO, other], OPTIONS).await;
-        assert_eq!((outcomes[0].server, outcomes[1].server), (LO, other));
+        let outcomes = query_all_on(port, "example.com", &[LO.into(), other.into()], OPTIONS).await;
+        assert_eq!((outcomes[0].server.ip, outcomes[1].server.ip), (LO, other));
         let first = outcomes[0].result.as_ref().unwrap();
         assert_eq!(first.response_code, "NOERROR");
         assert!(first.flags.authoritative && first.flags.recursion_available && !first.flags.truncated);
@@ -833,7 +840,7 @@ pub(super) mod tests {
             checking_disabled: true,
             ..OPTIONS
         };
-        let outcomes = query_all_on(port, "example.com", &[LO], options).await;
+        let outcomes = query_all_on(port, "example.com", &[LO.into()], options).await;
         let answer = outcomes[0].result.as_ref().unwrap();
         assert_eq!((answer.response_code.as_str(), answer.retried_over_tcp), ("NOERROR", false));
     }
@@ -847,7 +854,7 @@ pub(super) mod tests {
             m
         })
         .await;
-        let outcomes = query_all_on(port, "example.com", &[LO], OPTIONS).await;
+        let outcomes = query_all_on(port, "example.com", &[LO.into()], OPTIONS).await;
         let answer = outcomes[0].result.as_ref().unwrap();
         assert!(answer.retried_over_tcp && !answer.flags.truncated);
         assert_eq!(answer.answers.len(), 1);
@@ -861,9 +868,9 @@ pub(super) mod tests {
             m
         })
         .await;
-        let outcomes = query_all_on(port, "example.com", &[LO], OPTIONS).await;
+        let outcomes = query_all_on(port, "example.com", &[LO.into()], OPTIONS).await;
         assert!(outcomes[0].result.as_ref().unwrap_err().contains("transaction ID"));
-        let outcomes = query_all_on(port, "  ", &[LO], OPTIONS).await;
+        let outcomes = query_all_on(port, "  ", &[LO.into()], OPTIONS).await;
         assert!(outcomes[0].result.as_ref().unwrap_err().contains("Enter a name"));
     }
 
@@ -887,7 +894,7 @@ pub(super) mod tests {
 
         let resolver = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
         let trace =
-            trace_from(&[("root", LO)], port, "example.com.", RecordType::A, false, &[resolver]).await;
+            trace_from(&[("root", LO)], port, "example.com.", RecordType::A, false, &[resolver.into()]).await;
         let hops: Vec<_> =
             trace.hops.iter().map(|h| (h.server.to_string(), h.server_label.as_deref())).collect();
         assert_eq!(
@@ -931,12 +938,12 @@ pub(super) mod tests {
         serve([127, 0, 0, 4], port, |q, _| reply(q, vec![a("example.com.", [192, 0, 2, 1])])).await;
 
         let resolver = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
-        let run = async |fallback: &[IpAddr]| {
+        let run = async |fallback: &[DnsServer]| {
             let trace = trace_from(&[("root", LO)], port, "example.com.", RecordType::A, false, fallback).await;
             let last = trace.hops.last().unwrap();
             (trace.hops.len(), last.server.to_string(), last.result.as_ref().unwrap().response_code.clone())
         };
-        assert_eq!(run(&[resolver]).await, (2, "127.0.0.4".to_owned(), "NOERROR".to_owned()));
+        assert_eq!(run(&[resolver.into()]).await, (2, "127.0.0.4".to_owned(), "NOERROR".to_owned()));
         // If all of them refuse, that is the result.
         assert_eq!(run(&[]).await, (2, "127.0.0.2".to_owned(), "REFUSED".to_owned()));
     }

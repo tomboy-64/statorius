@@ -7,6 +7,7 @@ pub(crate) mod dns;
 pub(crate) mod dns_history;
 pub(crate) mod dns_ping;
 pub(crate) mod dns_query;
+pub(crate) mod dns_server;
 #[cfg(target_os = "linux")]
 mod echo_socket;
 pub(crate) mod history;

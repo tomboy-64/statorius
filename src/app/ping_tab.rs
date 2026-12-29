@@ -267,7 +267,7 @@ impl StatoriusApp {
         };
         self.last_error = None;
 
-        let servers: Vec<IpAddr> = self.checked_dns_servers();
+        let servers = self.checked_dns_servers();
 
         let (respond_to, rx) = oneshot::channel();
         let command = DnsCommand::Resolve { name: trimmed.clone(), servers, respond_to };
@@ -468,7 +468,7 @@ impl StatoriusApp {
             _ => None,
         };
         if let Some(name) = next_name {
-            let servers: Vec<IpAddr> = self.checked_dns_servers();
+            let servers = self.checked_dns_servers();
             let (respond_to, rx) = oneshot::channel();
             let command = DnsCommand::Resolve {
                 name: name.clone(),
@@ -1356,7 +1356,7 @@ mod tests {
     #[test]
     fn names_are_looked_up_on_every_checked_server() {
         let mut t = test_app();
-        let (system, unchecked, added) = (ip("192.0.2.1"), ip("192.0.2.2"), ip("192.0.2.3"));
+        let (system, unchecked, added) = (ip("192.0.2.1").into(), ip("192.0.2.2").into(), ip("192.0.2.3").into());
         t.app.dns_shared.set(vec![system, unchecked]);
         t.app.dns_selected.insert(unchecked, false);
         t.app.dns_manual_servers.push(added);
