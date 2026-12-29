@@ -365,10 +365,15 @@ async fn trace_from(
             .collect();
 
         if ns_names.is_empty() {
-            return TraceOutcome {
-                hops,
-                note: Some("Referral had no NS records to follow".to_owned()),
+            // The zone's own server knows the name, but no such record.
+            let is_soa = |r: &Record| r.record_type() == RecordType::SOA;
+            let no_record = raw.message.metadata.authoritative || raw.message.authorities.iter().any(is_soa);
+            let note = if no_record {
+                format!("The name exists, but has no {record_type} record")
+            } else {
+                "Referral had no NS records to follow".to_owned()
             };
+            return TraceOutcome { hops, note: Some(note) };
         }
 
         let mut next_candidates: Vec<(IpAddr, Option<String>)> = raw
@@ -914,6 +919,11 @@ pub(super) mod tests {
                 m
             }
             "empty." => reply(q, Vec::new()),
+            "other-types." => {
+                let mut m = reply(q, Vec::new());
+                m.metadata.authoritative = true;
+                m
+            }
             _ => referral(q, ns("loop.", "ns.loop."), vec![a("ns.loop.", [127, 0, 0, 1])]),
         })
         .await;
@@ -923,6 +933,8 @@ pub(super) mod tests {
         let missing = run("missing.").await;
         assert_eq!((missing.hops.len(), missing.note), (1, None));
         assert!(run("empty.").await.note.unwrap().contains("no NS records"));
+        let no_record = run("other-types.").await;
+        assert_eq!(no_record.note.unwrap(), "The name exists, but has no A record");
         let endless = run("loop.").await;
         assert_eq!(endless.hops.len(), MAX_TRACE_HOPS);
         assert!(endless.note.unwrap().contains("Stopped after"));
