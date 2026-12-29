@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.0-pre10
+
+- ICMP pings on Linux show "host unreachable", "TTL exceeded" and the like, with the router that said so. Before, they were shown as a timeout for users without raw socket rights, the usual case. Stopping and quickly restarting a pinger no longer fails with "Multiple identical request".
+- L2 mode on Linux starts also if `TMPDIR` is set.
+- L2 mode uses the mask given with a target: source and target in the same network reach each other directly, even if the interface itself is in another network, for example on a VLAN. Before, such pings went to the gateway.
+- L2 mode accepts replies that carry a priority tag without a VLAN (802.1p).
+- L2 mode: the light next to the source address says why a check failed, and the check is repeated. Before, it stayed at "checking".
+- L2 pingers pause while L2 mode is off. Before, they counted failures.
+- DHCP tab: only the last 2000 messages are kept, so a long capture no longer fills the memory.
+- A DNS server that doesn't answer no longer holds up other lookups and queries.
+- Short hostnames are completed with the system's search domains, so `nas` finds `nas.home.example`.
+- DNS servers with a link-local address work with their interface (`fe80::1%eth0`), both from the system (Linux) and added by hand. Before, the interface was dropped.
+- `+trace` tries the other servers of a zone if one refuses or its address can't be found, and also uses IPv6 addresses of servers.
+- A system DNS server stays unchecked if it disappears for a while, for example during a reconnect.
+- Saving a list asks before replacing an existing one, and refuses an empty list or filename.
+- A target list opened while another one is loading is loaded after it. Before, the first one was dropped without a word.
+- The first line of a list saved by Notepad with a byte order mark is no longer ignored.
+- A pasted URL empties the Host field. Before, the old host was asked for.
+- Packaging: the desktop entry is valid, and the `PKGBUILD` of a release builds that release. Before, it failed on the checksum and a missing file.
+
 ## 0.9.0-pre9
 
 - Target lists (`.ips`) and DNS server lists (`.dns`) are saved in the config directory (`%APPDATA%\Statorius` or `~/.config/statorius`). Before, they were saved next to the program, which fails for an installed one. Lists that are already there are still found.
