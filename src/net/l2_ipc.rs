@@ -158,19 +158,30 @@ fn endpoint_path(name: &str) -> String {
 /// helper process is spawned, so the helper can never race ahead of us and
 /// fail to find anything to connect to.
 #[cfg(unix)]
-pub struct Endpoint(tokio::net::UnixListener);
+pub struct Endpoint {
+    listener: tokio::net::UnixListener,
+    path: PathBuf,
+}
 
 #[cfg(unix)]
 impl Endpoint {
     pub fn new(name: &str) -> io::Result<Self> {
         let path = endpoint_path(name);
         let _ = std::fs::remove_file(&path); // clear a stale socket from a previous crash
-        tokio::net::UnixListener::bind(&path).map(Self)
+        Ok(Self { listener: tokio::net::UnixListener::bind(&path)?, path })
     }
 
     /// Waits for the helper to connect.
     pub async fn accept(self) -> io::Result<ServerStream> {
-        Ok(self.0.accept().await?.0)
+        Ok(self.listener.accept().await?.0)
+    }
+}
+
+/// The socket file is only needed until the helper has connected, or can't.
+#[cfg(unix)]
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -258,6 +269,21 @@ mod tests {
 
     async fn through_the_wire(bytes: &[u8]) -> io::Result<Option<L2Message>> {
         recv_message(&mut receiver(bytes)).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_socket_file_is_removed_once_connected() {
+        let name = format!("statorius-test-ipc-{}", std::process::id());
+        let endpoint = Endpoint::new(&name).unwrap();
+        assert!(endpoint_path(&name).exists());
+        let (near, far) = tokio::join!(endpoint.accept(), connect(&name));
+        assert!(!endpoint_path(&name).exists());
+        let mut reader = receiver(far.unwrap());
+        send_message(&mut near.unwrap(), &L2Message::Shutdown).await.unwrap();
+        assert!(matches!(recv_message(&mut reader).await, Ok(Some(L2Message::Shutdown))));
+        drop(Endpoint::new(&name).unwrap());
+        assert!(!endpoint_path(&name).exists());
     }
 
     #[tokio::test]
