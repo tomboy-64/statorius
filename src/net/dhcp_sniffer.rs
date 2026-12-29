@@ -89,7 +89,13 @@ fn sniffer_loop(
                     }
                 }
             }
-            Err(crate::pcap::Error::TimeoutExpired) => continue,
+            // Without this check the thread, and with it the elevated helper
+            // process, would outlive L2 mode until the next DHCP message.
+            Err(crate::pcap::Error::TimeoutExpired) => {
+                if tx.is_closed() {
+                    break;
+                }
+            }
             Err(_) => continue, // a single bad read shouldn't kill the sniffer
         }
     }
@@ -156,6 +162,37 @@ mod tests {
         f.extend([0, 0]); // checksum (not checked)
         f.extend_from_slice(payload);
         f
+    }
+
+    /// The thread must not outlive its receiver, even if nothing is captured
+    /// (skipped without privileges or without libpcap).
+    #[test]
+    fn the_sniffer_ends_with_its_receiver() {
+        let Ok(devs) = crate::pcap::Device::list() else { return };
+        let Some(lo) = devs.into_iter().find(|d| d.flags.is_loopback()) else { return };
+        let ctx = InterfaceContext {
+            name: lo.name,
+            mac: pnet_base::MacAddr::zero(),
+            ipv4: std::net::Ipv4Addr::LOCALHOST,
+            prefix_len: 8,
+            gateway: None,
+            ipv6: None,
+            ipv6_prefix_len: None,
+            ipv6_gateway: None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            sniffer_loop(ctx, tx, ready_tx);
+            let _ = ended_tx.send(());
+        });
+        if ready_rx.blocking_recv().unwrap().is_err() {
+            eprintln!("skipped: cannot open loopback (no privileges)");
+            return;
+        }
+        drop(rx);
+        assert!(ended_rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
     }
 
     #[test]

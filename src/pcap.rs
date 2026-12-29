@@ -104,6 +104,10 @@ struct Api {
     compile: unsafe extern "C" fn(*mut PcapT, *mut BpfProgram, *const c_char, c_int, c_uint) -> c_int,
     setfilter: unsafe extern "C" fn(*mut PcapT, *mut BpfProgram) -> c_int,
     freecode: unsafe extern "C" fn(*mut BpfProgram),
+    #[cfg(target_os = "linux")]
+    setnonblock: unsafe extern "C" fn(*mut PcapT, c_int, *mut c_char) -> c_int,
+    #[cfg(target_os = "linux")]
+    get_selectable_fd: unsafe extern "C" fn(*mut PcapT) -> c_int,
 }
 
 fn library_candidates() -> Vec<String> {
@@ -194,6 +198,10 @@ fn load_api() -> Result<Api, String> {
         compile: sym!("pcap_compile"),
         setfilter: sym!("pcap_setfilter"),
         freecode: sym!("pcap_freecode"),
+        #[cfg(target_os = "linux")]
+        setnonblock: sym!("pcap_setnonblock"),
+        #[cfg(target_os = "linux")]
+        get_selectable_fd: sym!("pcap_get_selectable_fd"),
         _lib: lib,
     })
 }
@@ -420,6 +428,12 @@ impl Capture<Inactive> {
                 None => status,
             }));
         }
+        // Linux: `next_packet` does the waiting itself, see there.
+        #[cfg(target_os = "linux")]
+        if unsafe { (api.setnonblock)(h, 1, errbuf.as_mut_ptr()) } != 0 {
+            unsafe { (api.close)(h) };
+            return Err(Error::PcapError(errbuf_to_string(&errbuf)));
+        }
         // rc > 0 is a warning (e.g. promiscuous mode not supported); the
         // handle is usable, same as the `pcap` crate treats it.
 
@@ -445,11 +459,25 @@ impl Capture<Active> {
 
     /// Next captured frame. `Err(TimeoutExpired)` when the read timeout
     /// elapsed without one. The returned slice is valid until the next call.
+    ///
+    /// On Linux libpcap's own read timeout doesn't end a read while no packet
+    /// arrives at all, so a read on a silent network would never return.
+    /// There the handle is non-blocking and the timeout is a `poll` on its
+    /// file descriptor.
     pub fn next_packet(&mut self) -> Result<Packet<'_>, Error> {
         let api = api()?;
         let mut hdr: *mut PktHdr = ptr::null_mut();
         let mut data: *const u8 = ptr::null();
-        let rc = unsafe { (api.next_ex)(self.handle, &mut hdr, &mut data) };
+        #[allow(unused_mut)]
+        let mut rc = unsafe { (api.next_ex)(self.handle, &mut hdr, &mut data) };
+        #[cfg(target_os = "linux")]
+        if rc == 0 {
+            let fd = unsafe { (api.get_selectable_fd)(self.handle) };
+            let mut poll_fd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut poll_fd, 1, self.timeout_ms) } > 0 {
+                rc = unsafe { (api.next_ex)(self.handle, &mut hdr, &mut data) };
+            }
+        }
         match rc {
             1 if !hdr.is_null() && !data.is_null() => {
                 let len = unsafe { (*hdr).caplen } as usize;
@@ -524,6 +552,30 @@ mod tests {
             // Library not installed on the test machine: must be the clean error.
             Err(e) => assert!(matches!(e, Error::LoadError(_)), "{e}"),
         }
+    }
+
+    /// The read timeout has to end a read even if not a single packet arrives
+    /// (skipped without privileges or without libpcap).
+    #[test]
+    fn a_read_on_a_silent_network_times_out() {
+        let Ok(devs) = Device::list() else { return };
+        let Some(lo) = devs.into_iter().find(|d| d.flags.is_loopback()) else { return };
+        let Ok(mut cap) =
+            Capture::from_device(lo).unwrap().immediate_mode(true).timeout(100).open()
+        else {
+            eprintln!("skipped: cannot open loopback (no privileges)");
+            return;
+        };
+        cap.filter("udp and port 1", true).unwrap();
+        // In a thread, so that a read that never returns fails the test
+        // instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Frames from before the filter was set may still be queued.
+            let timed_out = (0..1000).any(|_| matches!(cap.next_packet(), Err(Error::TimeoutExpired)));
+            let _ = tx.send(timed_out);
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
     }
 
     /// Loopback capture + injection round trip (skipped without privileges

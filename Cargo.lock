@@ -3608,6 +3608,7 @@ dependencies = [
  "eframe",
  "hickory-resolver",
  "image",
+ "libc",
  "libloading",
  "pnet_base",
  "pnet_packet",
