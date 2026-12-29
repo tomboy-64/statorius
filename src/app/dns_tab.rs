@@ -302,7 +302,8 @@ impl StatoriusApp {
     /// unchecked first, then everything the file lists is (re-)added as a
     /// manual server if needed and checked - so opening a `.dns` file
     /// reproduces the exact selection it was saved from, not a merge with
-    /// whatever happened to already be checked.
+    /// whatever happened to already be checked. A file without any server
+    /// is an error and changes nothing.
     fn load_dns_servers(&mut self, filename: &str) {
         let list = list_files::filename(filename, ".dns").and_then(|filename| list_files::load(&filename));
         let (path, contents) = match list {
@@ -324,6 +325,11 @@ impl StatoriusApp {
                 Some(ip) => loaded.push(ip),
                 None => bad_lines += 1,
             }
+        }
+
+        if loaded.is_empty() {
+            self.dns_io_message = Some((true, format!("{} contains no server addresses", path.display())));
+            return;
         }
 
         for selected in self.dns_selected.values_mut() {
@@ -919,5 +925,18 @@ mod tests {
         (flags.authoritative, flags.truncated, flags.recursion_available) = (false, false, false);
         (flags.authenticated_data, flags.checking_disabled) = (false, false);
         assert_eq!(format_flags(&flags), "-");
+    }
+
+    #[test]
+    fn a_file_without_servers_leaves_the_selection_alone() {
+        let file = ListFile::new("wrong.dns");
+        std::fs::write(&file.path, "www.example.com\nwww.example.org\n").unwrap();
+        let mut screen = dns_tab();
+        screen.write(0, "192.0.2.53");
+        screen.press_enter();
+        screen.app.load_dns_servers(&file.name);
+        assert_eq!(selected(&screen.app), ["192.0.2.53"]);
+        let (is_error, message) = screen.app.dns_io_message.clone().unwrap();
+        assert!(is_error && message.contains("no server addresses"), "{message}");
     }
 }
