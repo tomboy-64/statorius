@@ -96,6 +96,7 @@ async fn main() -> eframe::Result<()> {
         rx_l2_pinger,
         l2_pinger_state.clone(),
         tx_l2_jobs.clone(),
+        l2_status.clone(),
     ));
 
     // System DNS servers, for the "DNS Servers" tab, plus on-demand

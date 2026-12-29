@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::l2_ipc::{L2DuplicateOutcomeWire, L2PingOutcomeWire};
-use super::l2_manager::L2JobRequest;
+use super::l2_manager::{L2JobRequest, L2Status, SharedL2Status};
 use crate::state::{PingResult, HISTORY_LEN};
 
 /// A (source IP, target) pair - the unique identity of one row in the L2
@@ -229,11 +229,12 @@ struct TargetHandle {
 
 /// Dispatcher loop - structurally identical to `net::ping_worker`: one
 /// continuous-round task per (source, target) pairing, Start/Stop/Delete
-/// control.
+/// control. While L2 mode isn't active, the pairings wait for it.
 pub async fn l2_pinger_worker(
     mut rx: mpsc::Receiver<L2PingerCommand>,
     state: L2PingerState,
     job_tx: mpsc::Sender<L2JobRequest>,
+    l2_status: SharedL2Status,
 ) {
     let mut handles: HashMap<L2PingerKey, TargetHandle> = HashMap::new();
 
@@ -261,6 +262,7 @@ pub async fn l2_pinger_worker(
                 let task_stop_flag = stop_flag.clone();
                 let task_state = state.clone();
                 let task_job_tx = job_tx.clone();
+                let task_l2_status = l2_status.clone();
 
                 let task = tokio::spawn(async move {
                     run_rounds(
@@ -272,6 +274,7 @@ pub async fn l2_pinger_worker(
                         method,
                         task_state,
                         task_job_tx,
+                        task_l2_status,
                         task_stop_flag,
                     )
                         .await;
@@ -306,11 +309,20 @@ async fn run_rounds(
     method: L2PingMethod,
     state: L2PingerState,
     job_tx: mpsc::Sender<L2JobRequest>,
+    l2_status: SharedL2Status,
     stop_flag: Arc<AtomicBool>,
 ) {
     let key: L2PingerKey = (source_ip, target);
+    let l2_active = || matches!(l2_status.get(), L2Status::Active { .. });
 
     while !stop_flag.load(Ordering::Relaxed) {
+        // Without L2 mode nothing is pinged, so there is nothing to record.
+        if !l2_active() {
+            state.set_phase(key, L2Phase::Idle);
+            tokio::time::sleep(STOP_POLL_INTERVAL).await;
+            continue;
+        }
+
         // 1. Check the *source* IP for duplicateness before every ping, as
         // requested - not the target. `source_ip` is the address we're
         // about to claim as ours for this ping; `target` is just who we're
@@ -357,6 +369,9 @@ async fn run_rounds(
 
         if stop_flag.load(Ordering::Relaxed) {
             break;
+        }
+        if !l2_active() {
+            continue; // switched off during the ping
         }
 
         let result = match outcome {
@@ -521,10 +536,20 @@ mod tests {
 
     /// The worker, and the requests it makes, to be answered by the test.
     fn start_worker() -> (mpsc::Sender<L2PingerCommand>, L2PingerState, mpsc::Receiver<L2JobRequest>) {
+        let l2_status = SharedL2Status::new();
+        l2_status.set(ACTIVE);
+        start_worker_with(l2_status)
+    }
+
+    const ACTIVE: L2Status = L2Status::Active { detail: String::new() };
+
+    fn start_worker_with(
+        l2_status: SharedL2Status,
+    ) -> (mpsc::Sender<L2PingerCommand>, L2PingerState, mpsc::Receiver<L2JobRequest>) {
         let state = L2PingerState::new();
         let (tx, rx) = mpsc::channel(8);
         let (job_tx, job_rx) = mpsc::channel(8);
-        tokio::spawn(l2_pinger_worker(rx, state.clone(), job_tx));
+        tokio::spawn(l2_pinger_worker(rx, state.clone(), job_tx, l2_status));
         (tx, state, job_rx)
     }
 
@@ -580,6 +605,25 @@ mod tests {
         assert_eq!((entry.successes, entry.duplicate_macs.len()), (1, 0));
         // Local networks answer in less than a millisecond.
         assert_eq!(entry.last_result.unwrap().rtt(), Some(Duration::from_micros(250)));
+    }
+
+    #[tokio::test]
+    async fn pingers_wait_while_l2_mode_is_off() {
+        let l2_status = SharedL2Status::new();
+        let (tx, state, mut jobs) = start_worker_with(l2_status.clone());
+        tx.send(start(L2PingMethod::Icmp)).await.unwrap();
+        entry_when(&state, |e| e.running).await;
+        tokio::time::sleep(STOP_POLL_INTERVAL * 3).await;
+        assert!(jobs.try_recv().is_err());
+
+        l2_status.set(ACTIVE);
+        answer_check(&mut jobs, L2DuplicateOutcomeWire::Clear).await;
+        let Some(L2JobRequest::Ping { respond_to, .. }) = jobs.recv().await else { panic!("no ping") };
+        l2_status.set(L2Status::Inactive);
+        respond_to.send(L2PingOutcomeWire::Error("L2 mode was deactivated".to_owned())).unwrap();
+        let entry = entry_when(&state, |e| e.phase == L2Phase::Idle).await;
+        assert_eq!((entry.attempts, entry.running), (0, true));
+        assert!(jobs.try_recv().is_err());
     }
 
     #[tokio::test]
