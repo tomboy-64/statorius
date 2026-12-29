@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.0-pre4
+
+- The release workflow runs only for `v*` tags, no longer for branch pushes. Pre-release tags (`v0.9.0-pre4`, `v0.9.0-rc1`) are tested and built, with the packages available from the workflow run, but only final versions create a GitHub release.
+
 ## 0.9.0-pre3
 
 - HTTPS for HTTP pings: an SSL button next to the port (default port then 443). A pasted `https://` URL switches it on. The same target with and without SSL is two pingers (`HTTP/80`, `HTTPS/443`).
