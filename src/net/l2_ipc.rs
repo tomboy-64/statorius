@@ -227,3 +227,56 @@ where
         .map(Some)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn through_the_wire(bytes: &[u8]) -> io::Result<Option<L2Message>> {
+        recv_message(&mut BufReader::new(bytes)).await
+    }
+
+    #[tokio::test]
+    async fn messages_survive_the_connection_in_order() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let messages = [
+            L2Message::Ready { detail: "two\nlines \u{e4}".to_owned() },
+            L2Message::PingRequest {
+                id: u64::MAX,
+                source_ip: ip("10.0.0.1"),
+                target: ip("10.0.0.2"),
+                vlan: Some(7),
+                timeout_ms: 1000,
+            },
+            L2Message::DuplicateCheckRequest { id: 2, candidate: ip("2001:db8::1"), vlan: None, timeout_ms: 1 },
+            L2Message::PingResponse { id: 1, outcome: L2PingOutcomeWire::Success { rtt_ms: 3 } },
+            L2Message::DuplicateCheckResponse {
+                id: 2,
+                outcome: L2DuplicateOutcomeWire::Duplicate { macs: vec!["02:00:00:00:00:01".to_owned()] },
+            },
+            L2Message::DhcpSnifferStatus { error: Some("no".to_owned()) },
+            L2Message::Shutdown,
+        ];
+        let (mut near, far) = tokio::io::duplex(64); // smaller than a message
+        let expected: Vec<String> = messages.iter().map(|m| format!("{m:?}")).collect();
+        let sender = tokio::spawn(async move {
+            for message in &messages {
+                send_message(&mut near, message).await.unwrap();
+            }
+        });
+        let mut reader = BufReader::new(far);
+        for message in expected {
+            assert_eq!(format!("{:?}", recv_message(&mut reader).await.unwrap().unwrap()), message);
+        }
+        sender.await.unwrap();
+        assert!(recv_message(&mut reader).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn garbage_and_cut_off_messages_are_errors() {
+        for bytes in [&b"nonsense\n"[..], b"{\"Unknown\":{}}\n", b"{\"Ready\":{\"det", b"\xff\xfe\n"] {
+            assert!(through_the_wire(bytes).await.is_err(), "{bytes:?}");
+        }
+        assert!(through_the_wire(b"").await.unwrap().is_none());
+    }
+}

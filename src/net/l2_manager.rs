@@ -255,6 +255,21 @@ pub async fn l2_manager_task(
     readiness: L2Readiness,
     dhcp_state: DhcpState,
 ) {
+    run_manager(&mut rx, &mut job_rx, status, readiness, dhcp_state, launch_helper).await;
+}
+
+/// Starts the helper process for an endpoint, elevated if necessary; `None`
+/// if the platform hands back no process handle.
+type LaunchHelper = fn(&L2Readiness, &str) -> Result<Option<Child>, String>;
+
+async fn run_manager(
+    rx: &mut mpsc::Receiver<L2Command>,
+    job_rx: &mut mpsc::Receiver<L2JobRequest>,
+    status: SharedL2Status,
+    readiness: L2Readiness,
+    dhcp_state: DhcpState,
+    launch: LaunchHelper,
+) {
     let mut session: Option<L2Session> = None;
     let mut helper_rx: Option<mpsc::Receiver<L2Message>> = None;
     let mut pending: HashMap<u64, PendingReply> = HashMap::new();
@@ -275,7 +290,7 @@ pub async fn l2_manager_task(
                             continue;
                         }
                         status.set(L2Status::Starting);
-                        match start_session(&readiness, &dhcp_state).await {
+                        match start_session(&readiness, &dhcp_state, launch).await {
                             Ok((sess, events, detail)) => {
                                 status.set(L2Status::Active { detail });
                                 session = Some(sess);
@@ -382,26 +397,16 @@ pub async fn l2_manager_task(
 async fn start_session(
     readiness: &L2Readiness,
     dhcp_state: &DhcpState,
+    launch: LaunchHelper,
 ) -> Result<(L2Session, mpsc::Receiver<L2Message>, String), String> {
     let endpoint = l2_ipc::endpoint_name();
-    let exe =
-        env::current_exe().map_err(|e| format!("Couldn't locate our own executable: {e}"))?;
 
     // Create the IPC endpoint *before* spawning the helper, so the helper
     // can never race ahead of us and find nothing to connect to.
     let accept_fut = l2_ipc::listen_and_accept(&endpoint);
     tokio::pin!(accept_fut);
 
-    let maybe_child = match readiness {
-        L2Readiness::Ready { .. } => Some(
-            spawn_unprivileged(&exe, &endpoint)
-                .map_err(|e| format!("Failed to start the L2 helper: {e}"))?,
-        ),
-        L2Readiness::NeedsElevation { .. } => spawn_elevated(&exe, &endpoint)?,
-        L2Readiness::Unavailable { .. } => {
-            return Err("L2 is unavailable on this system.".to_owned());
-        }
-    };
+    let maybe_child = launch(readiness, &endpoint)?;
 
     // Race the handshake against the child exiting early (e.g. a declined
     // pkexec/UAC prompt), so "Starting..." never hangs forever.
@@ -490,6 +495,18 @@ async fn start_session(
     ))
 }
 
+fn launch_helper(readiness: &L2Readiness, endpoint: &str) -> Result<Option<Child>, String> {
+    let exe =
+        env::current_exe().map_err(|e| format!("Couldn't locate our own executable: {e}"))?;
+    match readiness {
+        L2Readiness::Ready { .. } => spawn_unprivileged(&exe, endpoint)
+            .map(Some)
+            .map_err(|e| format!("Failed to start the L2 helper: {e}")),
+        L2Readiness::NeedsElevation { .. } => spawn_elevated(&exe, endpoint),
+        L2Readiness::Unavailable { .. } => Err("L2 is unavailable on this system.".to_owned()),
+    }
+}
+
 fn spawn_unprivileged(exe: &Path, endpoint: &str) -> std::io::Result<Child> {
     let mut cmd = Command::new(exe);
     cmd.arg("--l2-helper")
@@ -535,4 +552,190 @@ fn spawn_elevated(exe: &Path, endpoint: &str) -> Result<Option<Child>, String> {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn spawn_elevated(_exe: &Path, _endpoint: &str) -> Result<Option<Child>, String> {
     Err("Elevation isn't supported on this platform yet.".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The endpoint is named after the process, so only one test at a time
+    /// can use it.
+    static ENDPOINT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct Manager {
+        commands: mpsc::Sender<L2Command>,
+        jobs: mpsc::Sender<L2JobRequest>,
+        status: SharedL2Status,
+        dhcp: DhcpState,
+    }
+
+    fn start_manager(launch: LaunchHelper) -> Manager {
+        let (commands, mut rx) = mpsc::channel(8);
+        let (jobs, mut job_rx) = mpsc::channel(8);
+        let (status, dhcp) = (SharedL2Status::new(), DhcpState::new());
+        let (task_status, task_dhcp) = (status.clone(), dhcp.clone());
+        let readiness = L2Readiness::Ready { detail: String::new() };
+        tokio::spawn(async move {
+            run_manager(&mut rx, &mut job_rx, task_status, readiness, task_dhcp, launch).await;
+        });
+        Manager { commands, jobs, status, dhcp }
+    }
+
+    impl Manager {
+        /// Waits until the status satisfies `done`, for at most ten seconds.
+        async fn status_when(&self, done: impl Fn(&L2Status) -> bool) -> L2Status {
+            for _ in 0..200 {
+                if done(&self.status.get()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            self.status.get()
+        }
+
+        async fn ping(&self) -> oneshot::Receiver<L2PingOutcomeWire> {
+            let (respond_to, rx) = oneshot::channel();
+            let job = L2JobRequest::Ping {
+                source_ip: "10.0.0.1".parse().unwrap(),
+                target: "10.0.0.2".parse().unwrap(),
+                vlan: Some(5),
+                timeout: Duration::from_millis(250),
+                respond_to,
+            };
+            assert!(self.jobs.send(job).await.is_ok());
+            rx
+        }
+
+        async fn check_duplicate(&self) -> oneshot::Receiver<L2DuplicateOutcomeWire> {
+            let (respond_to, rx) = oneshot::channel();
+            let job = L2JobRequest::CheckDuplicate {
+                candidate: "10.0.0.1".parse().unwrap(),
+                vlan: None,
+                timeout: Duration::from_millis(250),
+                respond_to,
+            };
+            assert!(self.jobs.send(job).await.is_ok());
+            rx
+        }
+    }
+
+    /// The helper's end of the connection, played by the test.
+    struct FakeHelper(BufReader<l2_ipc::ClientStream>);
+
+    impl FakeHelper {
+        async fn connect() -> Self {
+            for _ in 0..200 {
+                if let Ok(stream) = l2_ipc::connect(&l2_ipc::endpoint_name()).await {
+                    return Self(BufReader::new(stream));
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("the manager opened no endpoint");
+        }
+
+        async fn send(&mut self, message: L2Message) {
+            l2_ipc::send_message(self.0.get_mut(), &message).await.unwrap();
+        }
+
+        async fn receive(&mut self) -> Option<L2Message> {
+            l2_ipc::recv_message(&mut self.0).await.unwrap()
+        }
+    }
+
+    /// A manager that is active, with the test as its helper.
+    async fn active() -> (Manager, FakeHelper) {
+        let manager = start_manager(|_, _| Ok(None));
+        manager.commands.send(L2Command::Activate).await.unwrap();
+        let mut helper = FakeHelper::connect().await;
+        helper.send(L2Message::DhcpSnifferStatus { error: Some("no sniffer".to_owned()) }).await;
+        helper.send(L2Message::Ready { detail: "ready".to_owned() }).await;
+        let status = manager.status_when(|s| matches!(s, L2Status::Active { .. })).await;
+        assert!(matches!(status, L2Status::Active { detail } if detail == "ready"));
+        (manager, helper)
+    }
+
+    fn is_error(outcome: Result<L2PingOutcomeWire, oneshot::error::RecvError>, text: &str) -> bool {
+        matches!(outcome, Ok(L2PingOutcomeWire::Error(e)) if e.contains(text))
+    }
+
+    #[tokio::test]
+    async fn answers_reach_the_request_they_belong_to() {
+        let _endpoint = ENDPOINT.lock().await;
+        let (manager, mut helper) = active().await;
+        assert_eq!(manager.dhcp.sniffer_error().as_deref(), Some("no sniffer"));
+
+        let (first, second, check) =
+            (manager.ping().await, manager.ping().await, manager.check_duplicate().await);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let Some(L2Message::PingRequest { id, vlan: Some(5), timeout_ms: 250, .. }) =
+                helper.receive().await
+            else {
+                panic!("not the ping that was asked for")
+            };
+            ids.push(id);
+        }
+        let Some(L2Message::DuplicateCheckRequest { id, .. }) = helper.receive().await else {
+            panic!("not the duplicate check that was asked for")
+        };
+        // Answered in another order than asked, with a stray answer before.
+        helper.send(L2Message::PingResponse { id: 999, outcome: L2PingOutcomeWire::Timeout }).await;
+        helper.send(L2Message::DuplicateCheckResponse { id, outcome: L2DuplicateOutcomeWire::Clear }).await;
+        helper
+            .send(L2Message::PingResponse { id: ids[1], outcome: L2PingOutcomeWire::Success { rtt_ms: 2 } })
+            .await;
+        helper.send(L2Message::PingResponse { id: ids[0], outcome: L2PingOutcomeWire::Timeout }).await;
+        assert!(matches!(check.await, Ok(L2DuplicateOutcomeWire::Clear)));
+        assert!(matches!(second.await, Ok(L2PingOutcomeWire::Success { rtt_ms: 2 })));
+        assert!(matches!(first.await, Ok(L2PingOutcomeWire::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn a_crashed_helper_fails_open_requests_and_can_be_started_again() {
+        let _endpoint = ENDPOINT.lock().await;
+        let (manager, mut helper) = active().await;
+        let open = manager.ping().await;
+        helper.receive().await.unwrap();
+        drop(helper);
+        assert!(is_error(open.await, "disconnected"));
+        let status = manager.status_when(|s| matches!(s, L2Status::Failed { .. })).await;
+        assert!(matches!(status, L2Status::Failed { reason } if reason.contains("unexpectedly")));
+        assert!(is_error(manager.ping().await.await, "not active"));
+
+        manager.commands.send(L2Command::Activate).await.unwrap();
+        let mut helper = FakeHelper::connect().await;
+        helper.send(L2Message::Ready { detail: String::new() }).await;
+        let status = manager.status_when(|s| matches!(s, L2Status::Active { .. })).await;
+        assert!(matches!(status, L2Status::Active { .. }));
+    }
+
+    #[tokio::test]
+    async fn deactivating_tells_the_helper_and_fails_open_requests() {
+        let _endpoint = ENDPOINT.lock().await;
+        let (manager, mut helper) = active().await;
+        let open = manager.ping().await;
+        helper.receive().await.unwrap();
+        manager.commands.send(L2Command::Deactivate).await.unwrap();
+        assert!(matches!(helper.receive().await, Some(L2Message::Shutdown)));
+        assert!(is_error(open.await, "deactivated"));
+        assert!(matches!(manager.status.get(), L2Status::Inactive));
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_cannot_start_shows_its_reason() {
+        let _endpoint = ENDPOINT.lock().await;
+        let manager = start_manager(|_, _| Ok(None));
+        manager.commands.send(L2Command::Activate).await.unwrap();
+        let mut helper = FakeHelper::connect().await;
+        helper.send(L2Message::Failed { reason: "no raw access".to_owned() }).await;
+        let status = manager.status_when(|s| matches!(s, L2Status::Failed { .. })).await;
+        assert!(matches!(status, L2Status::Failed { reason } if reason == "no raw access"));
+
+        // A process that ends without connecting, like a declined elevation
+        // prompt: the test program itself, which doesn't know `--l2-helper`.
+        let manager = start_manager(launch_helper);
+        manager.commands.send(L2Command::Activate).await.unwrap();
+        let status = manager.status_when(|s| matches!(s, L2Status::Failed { .. })).await;
+        assert!(matches!(status, L2Status::Failed { reason } if reason.contains("exited before connecting")));
+    }
 }

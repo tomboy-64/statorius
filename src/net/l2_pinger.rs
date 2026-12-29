@@ -512,4 +512,89 @@ mod tests {
         );
         assert_eq!((e.attempts, e.history.len()), (1, 1));
     }
+
+    /// The worker, and the requests it makes, to be answered by the test.
+    fn start_worker() -> (mpsc::Sender<L2PingerCommand>, L2PingerState, mpsc::Receiver<L2JobRequest>) {
+        let state = L2PingerState::new();
+        let (tx, rx) = mpsc::channel(8);
+        let (job_tx, job_rx) = mpsc::channel(8);
+        tokio::spawn(l2_pinger_worker(rx, state.clone(), job_tx));
+        (tx, state, job_rx)
+    }
+
+    const KEY: L2PingerKey = (
+        IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+        IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+    );
+
+    fn start(method: L2PingMethod) -> L2PingerCommand {
+        L2PingerCommand::Start {
+            source_ip: KEY.0,
+            target: KEY.1,
+            prefix_len: 24,
+            vlan: Some(5),
+            timeout: Duration::from_millis(250),
+            method,
+        }
+    }
+
+    async fn entry_when(state: &L2PingerState, done: impl Fn(&L2PingEntry) -> bool) -> L2PingEntry {
+        for _ in 0..100 {
+            if let Some(entry) = state.snapshot().into_iter().find(|e| done(e)) {
+                return entry;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("got {:?}", state.snapshot());
+    }
+
+    async fn answer_check(jobs: &mut mpsc::Receiver<L2JobRequest>, outcome: L2DuplicateOutcomeWire) {
+        let Some(L2JobRequest::CheckDuplicate { candidate, vlan: Some(5), respond_to, .. }) = jobs.recv().await
+        else {
+            panic!("a round has to begin with the duplicate check")
+        };
+        assert_eq!(candidate, KEY.0);
+        respond_to.send(outcome).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_source_address_is_not_pinged_from() {
+        let (tx, state, mut jobs) = start_worker();
+        tx.send(start(L2PingMethod::Icmp)).await.unwrap();
+        let macs = vec!["02:00:00:00:00:09".to_owned()];
+        answer_check(&mut jobs, L2DuplicateOutcomeWire::Duplicate { macs: macs.clone() }).await;
+        let entry = entry_when(&state, |e| e.attempts == 1).await;
+        assert_eq!((entry.phase, entry.duplicate_macs, entry.successes), (L2Phase::Duplicate, macs, 0));
+
+        // The next request is the next round's check, not a ping.
+        answer_check(&mut jobs, L2DuplicateOutcomeWire::Clear).await;
+        let Some(L2JobRequest::Ping { respond_to, .. }) = jobs.recv().await else { panic!("no ping") };
+        respond_to.send(L2PingOutcomeWire::Success { rtt_ms: 4 }).unwrap();
+        let entry = entry_when(&state, |e| e.attempts == 2).await;
+        assert_eq!((entry.successes, entry.duplicate_macs.len()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn each_method_sends_its_own_kind_of_ping() {
+        for method in [L2PingMethod::Icmp, L2PingMethod::ArpNdp, L2PingMethod::Timestamp] {
+            let (tx, state, mut jobs) = start_worker();
+            tx.send(start(method)).await.unwrap();
+            // An inconclusive check doesn't hold up the ping.
+            answer_check(&mut jobs, L2DuplicateOutcomeWire::Error(String::new())).await;
+            let (asked, respond_to) = match jobs.recv().await {
+                Some(L2JobRequest::Ping { respond_to, .. }) => (L2PingMethod::Icmp, respond_to),
+                Some(L2JobRequest::ArpPing { respond_to, .. }) => (L2PingMethod::ArpNdp, respond_to),
+                Some(L2JobRequest::TimestampPing { respond_to, .. }) => (L2PingMethod::Timestamp, respond_to),
+                _ => panic!("no ping"),
+            };
+            assert_eq!(asked, method);
+            respond_to.send(L2PingOutcomeWire::Timeout).unwrap();
+            let entry = entry_when(&state, |e| e.attempts == 1).await;
+            assert!(matches!(entry.last_result, Some(PingResult::Timeout)));
+
+            tx.send(L2PingerCommand::Delete(KEY)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(state.snapshot().is_empty());
+        }
+    }
 }
