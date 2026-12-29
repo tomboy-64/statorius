@@ -144,6 +144,16 @@ impl StatoriusApp {
                             }
                         });
 
+                        // --- Gateway ---
+                        // `default_net` only knows IPv4 gateways.
+                        ui.horizontal(|ui| {
+                            ui.strong("IPv4 gateway:");
+                            match iface.gateway.as_ref().filter(|gw| !gw.ip_addr.is_unspecified()) {
+                                Some(gateway) => ui.label(gateway.ip_addr.to_string()),
+                                None => ui.label("None"),
+                            };
+                        });
+
                         // --- Bond / Teaming Status ---
                         /*
                         ui.horizontal(|ui| {
@@ -338,5 +348,16 @@ mod tests {
         ] {
             assert_eq!(format_bps(bps), text);
         }
+    }
+
+    #[test]
+    fn the_gateway_is_shown() {
+        let mut iface = interface(1, "eth0", Some([192, 0, 2, 7]));
+        iface.gateway = Some(default_net::Gateway {
+            mac_addr: default_net::mac::MacAddr::zero(),
+            ip_addr: "192.0.2.1".parse().unwrap(),
+        });
+        let screen = interfaces_tab(vec![iface]);
+        assert!(screen.texts().iter().any(|(t, _)| t == "192.0.2.1"));
     }
 }
