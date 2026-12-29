@@ -1011,3 +1011,264 @@ mod tests {
         assert!(resolve(None).is_err());
     }
 }
+
+/// The jobs end to end over a veth pair, a virtual network cable. Needs Linux,
+/// root and the `ip` command; the tests skip themselves otherwise.
+#[cfg(all(test, target_os = "linux"))]
+mod veth_tests {
+    use super::*;
+    use crate::net::l2_frame::tests::icmpv6_checksum_is_valid;
+    use crate::pcap::{Active, Capture, Device};
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const TIMEOUT: Duration = Duration::from_millis(500);
+
+    fn ip(args: &str) -> bool {
+        Command::new("ip")
+            .args(args.split_whitespace())
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    /// The first three octets of a network of this test alone, also among test
+    /// processes running at the same time: captures are opened by address.
+    fn network(test: u32) -> String {
+        format!("10.231.{}", (std::process::id() * 3 + test) % 256)
+    }
+
+    /// A veth pair named after the test process, removed when dropped.
+    struct Cable {
+        near: String,
+        far: String,
+        namespace: Option<String>,
+    }
+
+    impl Cable {
+        /// `id` tells the cables of parallel tests apart. With `far_ipv4` the
+        /// far end is a host of its own, a network namespace whose kernel
+        /// answers; without, it is left to the test.
+        fn new(id: &str, near_ipv4: &str, far_ipv4: Option<&str>) -> Option<Self> {
+            let pid = std::process::id();
+            let mut cable =
+                Self { near: format!("sn{id}{pid}"), far: format!("sf{id}{pid}"), namespace: None };
+            let (near, far) = (cable.near.clone(), cable.far.clone());
+            // Fixed MAC addresses, as udev may replace random ones a moment later.
+            let last = pid % 256;
+            let add = format!(
+                "link add {near} address 02:00:00:00:01:{last:02x} type veth \
+                 peer name {far} address 02:00:00:00:02:{last:02x}"
+            );
+            if Device::list().is_err() || !ip(&add) {
+                eprintln!("skipped: needs libpcap, root and the ip command");
+                return None;
+            }
+            if let Some(address) = far_ipv4 {
+                let ns = format!("statorius{id}{pid}");
+                assert!(ip(&format!("netns add {ns}")));
+                cable.namespace = Some(ns.clone());
+                assert!(ip(&format!("link set {far} netns {ns}")));
+                assert!(ip(&format!("-n {ns} addr add {address} dev {far}")));
+                assert!(ip(&format!("-n {ns} link set {far} up")));
+            } else {
+                assert!(ip(&format!("link set {far} up")));
+            }
+            assert!(ip(&format!("addr add {near_ipv4} dev {near}")));
+            assert!(ip(&format!("link set {near} up")));
+            Some(cable)
+        }
+
+        fn context(&self, ipv4: &str) -> InterfaceContext {
+            InterfaceContext {
+                name: self.near.clone(),
+                mac: mac_of(&self.near),
+                ipv4: ipv4.parse().unwrap(),
+                prefix_len: 24,
+                gateway: None,
+                ipv6: Some("2001:db8::1".parse().unwrap()),
+                ipv6_prefix_len: Some(64),
+                ipv6_gateway: None,
+            }
+        }
+    }
+
+    impl Drop for Cable {
+        fn drop(&mut self) {
+            ip(&format!("link del {}", self.near));
+            if let Some(ns) = &self.namespace {
+                ip(&format!("netns del {ns}"));
+            }
+        }
+    }
+
+    fn mac_of(interface: &str) -> MacAddr {
+        let text = std::fs::read_to_string(format!("/sys/class/net/{interface}/address")).unwrap();
+        text.trim().parse().unwrap()
+    }
+
+    fn succeeded(outcome: L2PingOutcome) -> bool {
+        matches!(outcome, L2PingOutcome::Success { .. })
+    }
+
+    #[test]
+    fn ipv4_jobs_against_a_real_host() {
+        let net = network(0);
+        let far_ipv4 = format!("{net}.2/24");
+        let Some(cable) = Cable::new("a", &format!("{net}.1/24"), Some(&far_ipv4)) else { return };
+        let ctx = cable.context(&format!("{net}.1"));
+        let mut cap = open_capture(&ctx).unwrap();
+        let mut cache = NeighborCache::new();
+        let addr = |last: u8| format!("{net}.{last}").parse::<IpAddr>().unwrap();
+        let (us, host, free) = (addr(1), addr(2), addr(99));
+
+        assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, None, 1, TIMEOUT)));
+        assert!(succeeded(do_timestamp_ping(&mut cap, &ctx, &mut cache, us, host, None, 2, TIMEOUT)));
+        assert!(succeeded(do_arp_ping(&mut cap, &ctx, us, host, None, TIMEOUT)));
+        // The host has to find the way back to an address nobody has.
+        assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, free, host, None, 3, TIMEOUT)));
+
+        assert!(matches!(do_arp_ping(&mut cap, &ctx, us, free, None, TIMEOUT), L2PingOutcome::Timeout));
+        assert!(matches!(
+            do_ping(&mut cap, &ctx, &mut cache, us, free, None, 4, TIMEOUT),
+            L2PingOutcome::Error(e) if e.contains("timed out")
+        ));
+        // The host isn't on this VLAN, although its MAC address is known.
+        assert!(!succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, Some(77), 5, TIMEOUT)));
+
+        let L2DuplicateOutcome::Duplicate { macs } = do_duplicate_check(&mut cap, &ctx, host, None, TIMEOUT)
+        else {
+            panic!("the host's address was reported as free")
+        };
+        assert_eq!(macs.len(), 1);
+        let started = Instant::now();
+        assert!(matches!(
+            do_duplicate_check(&mut cap, &ctx, free, None, TIMEOUT),
+            L2DuplicateOutcome::Clear
+        ));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn impossible_ipv4_pings_say_why() {
+        let us = format!("{}.1", network(1));
+        let Some(cable) = Cable::new("b", &format!("{us}/24"), None) else { return };
+        let ctx = cable.context(&us);
+        let mut cap = open_capture(&ctx).unwrap();
+        let mut cache = NeighborCache::new();
+        let (v4, v6): (IpAddr, IpAddr) = (us.parse().unwrap(), "2001:db8::1".parse().unwrap());
+        let far_away: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut ping = |from, to| do_ping(&mut cap, &ctx, &mut cache, from, to, None, 1, TIMEOUT);
+        assert!(matches!(ping(v4, far_away), L2PingOutcome::Error(e) if e.contains("gateway")));
+        assert!(matches!(ping(v4, v6), L2PingOutcome::Error(e) if e.contains("same address family")));
+        assert!(matches!(
+            do_timestamp_ping(&mut cap, &ctx, &mut cache, v6, v6, None, 1, TIMEOUT),
+            L2PingOutcome::Error(e) if e.contains("IPv6")
+        ));
+    }
+
+    /// An IPv6 host at the far end that is as strict about neighbor
+    /// solicitations as RFC 4861 §7.1.1 demands. It works without IPv6 in the
+    /// kernel. Before answering an echo request it asks who has the sender's
+    /// address, like a host that never heard of it.
+    fn run_ipv6_host(mut cap: Capture<Active>, mac: MacAddr, address: Ipv6Addr, stop: Arc<AtomicBool>) {
+        let mut waiting: Option<(Ipv6Addr, Vec<u8>)> = None;
+        while !stop.load(Ordering::Relaxed) {
+            let Ok(frame) = cap.next_packet().map(|p| p.data.to_vec()) else { continue };
+            let Some(link) = parse_link(&frame) else { continue };
+            // Skips what this host sent itself.
+            if !l2_frame::is_ipv6_ethertype(link.ethertype) || frame[6..12] == mac_bytes(mac) {
+                continue;
+            }
+            let Some(ip) = parse_ipv6(&frame[link.payload_offset..]) else { continue };
+            let message = &frame[link.payload_offset + ip.l4_offset..];
+            if ip.protocol != l2_frame::icmpv6_protocol()
+                || !icmpv6_checksum_is_valid(ip.source, ip.destination, message)
+            {
+                continue;
+            }
+            let hop_limit = frame[link.payload_offset + 7];
+            let mut send = |to_mac: MacAddr, to: Ipv6Addr, hop_limit: u8, message: &[u8]| {
+                let packet = build_ipv6_packet(address, to, l2_frame::icmpv6_protocol(), hop_limit, message);
+                cap.sendpacket(build_ethernet_frame(to_mac, mac, link.vlan, 0x86DD, &packet)).unwrap();
+            };
+            if let Some((target, asker)) = parse_neighbor_solicitation(message) {
+                if target != address || hop_limit != 255 {
+                    continue;
+                }
+                match asker {
+                    // Duplicate Address Detection: the answer goes to all nodes.
+                    None if ip.source.is_unspecified() => {
+                        let all_nodes: Ipv6Addr = "ff02::1".parse().unwrap();
+                        let answer = build_neighbor_advertisement(mac, address, all_nodes);
+                        send(multicast_mac_for_ipv6(all_nodes), all_nodes, 255, &answer);
+                    }
+                    Some(asker) if !ip.source.is_unspecified() => {
+                        let answer = build_neighbor_advertisement(mac, address, ip.source);
+                        send(asker, ip.source, 255, &answer);
+                    }
+                    _ => {} // invalid
+                }
+            } else if let Some((advertised, Some(their_mac))) = parse_neighbor_advertisement(message) {
+                if let Some((to, reply)) = waiting.take_if(|(to, _)| *to == advertised) {
+                    send(their_mac, to, 64, &reply);
+                }
+            } else if message[0] == 128 && ip.destination == address {
+                // The checksum covers the type, so the reply needs a new one.
+                let ident = u16::from_be_bytes([message[4], message[5]]);
+                let seq = u16::from_be_bytes([message[6], message[7]]);
+                let mut reply = build_icmpv6_echo_request(address, ip.source, ident, seq);
+                reply[0] = 129;
+                waiting = Some((ip.source, reply));
+                let group = solicited_node_multicast(ip.source);
+                let question = build_neighbor_solicitation(mac, address, ip.source);
+                send(multicast_mac_for_ipv6(group), group, 255, &question);
+            }
+        }
+    }
+
+    fn mac_bytes(mac: MacAddr) -> [u8; 6] {
+        [mac.0, mac.1, mac.2, mac.3, mac.4, mac.5]
+    }
+
+    #[test]
+    fn ipv6_jobs_against_a_strict_host() {
+        let near_ipv4 = format!("{}.1", network(2));
+        let Some(cable) = Cable::new("c", &format!("{near_ipv4}/24"), None) else { return };
+        let ctx = cable.context(&near_ipv4);
+        let host: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let far = Device::list().unwrap().into_iter().find(|d| d.name == cable.far).unwrap();
+        let far_cap = Capture::from_device(far)
+            .unwrap()
+            .promisc(true)
+            .immediate_mode(true)
+            .timeout(100)
+            .open()
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let far_mac = mac_of(&cable.far);
+        let far_stop = stop.clone();
+        let far_host = std::thread::spawn(move || run_ipv6_host(far_cap, far_mac, host, far_stop));
+
+        let mut cap = open_capture(&ctx).unwrap();
+        let mut cache = NeighborCache::new();
+        let host = IpAddr::V6(host);
+        let addr = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (us, free) = (addr("2001:db8::1"), addr("2001:db8::99"));
+        for vlan in [None, Some(10)] {
+            assert!(succeeded(do_arp_ping(&mut cap, &ctx, us, host, vlan, TIMEOUT)));
+            assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, vlan, 1, TIMEOUT)));
+            assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, free, host, vlan, 2, TIMEOUT)));
+            match do_duplicate_check(&mut cap, &ctx, host, vlan, TIMEOUT) {
+                L2DuplicateOutcome::Duplicate { macs } => assert_eq!(macs, [far_mac.to_string()]),
+                other => panic!("{vlan:?}: {other:?}"),
+            }
+            assert!(matches!(
+                do_duplicate_check(&mut cap, &ctx, free, vlan, TIMEOUT),
+                L2DuplicateOutcome::Clear
+            ));
+        }
+        stop.store(true, Ordering::Relaxed);
+        far_host.join().unwrap();
+    }
+}
