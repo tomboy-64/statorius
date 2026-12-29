@@ -21,6 +21,10 @@ use super::l2_engine::open_capture;
 const CAPTURE_FILTER: &str = "udp and (port 67 or port 68 or port 546 or port 547)";
 use super::l2_frame::{self, InterfaceContext};
 
+/// How many reads in a row may fail before the capture counts as dead, e.g.
+/// because the interface was unplugged. Each takes the read timeout, 100 ms.
+const MAX_READ_ERRORS: u32 = 30;
+
 /// Start the sniffer on its own blocking OS thread against `ctx` - the same
 /// interface the job engine's own handle already opened. Returns the
 /// channel it pushes decoded messages into, plus a one-shot that fires once
@@ -29,7 +33,7 @@ use super::l2_frame::{self, InterfaceContext};
 /// got going - `l2_helper` relays this to the GUI as
 /// `L2Message::DhcpSnifferStatus` specifically so that failure is visible
 /// somewhere, rather than only in a console a built .exe typically doesn't
-/// show.
+/// show. If the capture dies later, the reason is the channel's last item.
 ///
 /// Call only after the job engine's own handle has already opened
 /// successfully (see `l2_engine::spawn_engine`) - never concurrently with
@@ -38,7 +42,7 @@ use super::l2_frame::{self, InterfaceContext};
 pub fn spawn_dhcp_sniffer(
     ctx: InterfaceContext,
 ) -> (
-    mpsc::UnboundedReceiver<DhcpMessageWire>,
+    mpsc::UnboundedReceiver<Result<DhcpMessageWire, String>>,
     oneshot::Receiver<Result<(), String>>,
 ) {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -49,7 +53,7 @@ pub fn spawn_dhcp_sniffer(
 
 fn sniffer_loop(
     ctx: InterfaceContext,
-    tx: mpsc::UnboundedSender<DhcpMessageWire>,
+    tx: mpsc::UnboundedSender<Result<DhcpMessageWire, String>>,
     ready_tx: oneshot::Sender<Result<(), String>>,
 ) {
     let mut cap = match open_capture(&ctx) {
@@ -77,26 +81,26 @@ fn sniffer_loop(
     // there's no one left to signal; not this thread's problem to handle.
     let _ = ready_tx.send(Ok(()));
 
-    loop {
+    let mut errors = 0;
+    // Without this check the thread, and with it the elevated helper process,
+    // would outlive L2 mode.
+    while !tx.is_closed() {
         match cap.next_packet() {
             Ok(packet) => {
+                errors = 0;
                 if let Some(msg) = decode_frame(packet.data) {
-                    // The GUI side dropped its receiver (L2 mode was
-                    // deactivated, or the whole session is tearing down) -
-                    // nothing left to do here.
-                    if tx.send(msg).is_err() {
-                        break;
-                    }
+                    let _ = tx.send(Ok(msg));
                 }
             }
-            // Without this check the thread, and with it the elevated helper
-            // process, would outlive L2 mode until the next DHCP message.
-            Err(crate::pcap::Error::TimeoutExpired) => {
-                if tx.is_closed() {
+            Err(crate::pcap::Error::TimeoutExpired) => errors = 0,
+            // A single bad read shouldn't kill the sniffer.
+            Err(e) => {
+                errors += 1;
+                if errors == MAX_READ_ERRORS {
+                    let _ = tx.send(Err(format!("the capture on '{}' ended: {e}", ctx.name)));
                     break;
                 }
             }
-            Err(_) => continue, // a single bad read shouldn't kill the sniffer
         }
     }
 }
@@ -193,6 +197,30 @@ pub(super) mod tests {
         }
         drop(rx);
         assert!(ended_rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_sniffer_ends_with_its_interface() {
+        use crate::net::l2_engine::veth_tests::{Cable, ip, network};
+        use crate::net::l2_helper::tests::cpu_time;
+
+        let net = network(4);
+        let Some(cable) = Cable::new("d", &format!("{net}.1/24"), None) else { return };
+        let ctx = cable.context(&format!("{net}.1"));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let sniffer = std::thread::spawn(move || {
+            sniffer_loop(ctx, tx, ready_tx);
+            cpu_time()
+        });
+        ready_rx.blocking_recv().unwrap().unwrap();
+        assert!(ip(&format!("link del {}", cable.near)));
+
+        let reason = rx.blocking_recv().unwrap().unwrap_err();
+        assert!(reason.contains(&cable.near), "{reason}");
+        let used = sniffer.join().unwrap();
+        assert!(used < std::time::Duration::from_secs(1), "{used:?}");
     }
 
     #[test]

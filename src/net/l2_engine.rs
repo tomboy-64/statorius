@@ -1044,7 +1044,7 @@ pub(super) mod veth_tests {
     /// The first three octets of a network of this test alone, also among test
     /// processes running at the same time: captures are opened by address.
     pub fn network(test: u32) -> String {
-        format!("10.231.{}", (std::process::id() * 4 + test) % 256)
+        format!("10.231.{}", (std::process::id() * 8 + test) % 256)
     }
 
     /// A veth pair named after the test process, removed when dropped.

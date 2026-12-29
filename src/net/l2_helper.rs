@@ -93,7 +93,7 @@ async fn serve<R, W>(
     mut reader: BufReader<R>,
     writer: Arc<Mutex<W>>,
     job_tx: mpsc::Sender<L2Job>,
-    mut dhcp_rx: mpsc::UnboundedReceiver<DhcpMessageWire>,
+    mut dhcp_rx: mpsc::UnboundedReceiver<Result<DhcpMessageWire, String>>,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -113,7 +113,11 @@ async fn serve<R, W>(
                     sniffing = false;
                     continue;
                 };
-                let _ = send(&writer, &L2Message::DhcpEvent(dhcp_msg)).await;
+                let message = match dhcp_msg {
+                    Ok(message) => L2Message::DhcpEvent(message),
+                    Err(reason) => L2Message::DhcpSnifferStatus { error: Some(reason) },
+                };
+                let _ = send(&writer, &message).await;
             }
 
             incoming = l2_ipc::recv_message(&mut reader) => {

@@ -20,6 +20,7 @@ use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 // ---------------------------------------------------------------- errors
 
@@ -464,6 +465,10 @@ impl Capture<Active> {
     /// arrives at all, so a read on a silent network would never return.
     /// There the handle is non-blocking and the timeout is a `poll` on its
     /// file descriptor.
+    ///
+    /// Any other error is reported after the read timeout as well. Reading
+    /// from an interface that is gone fails at once, every time, and callers
+    /// that try again would keep a processor core busy.
     pub fn next_packet(&mut self) -> Result<Packet<'_>, Error> {
         let api = api()?;
         let mut hdr: *mut PktHdr = ptr::null_mut();
@@ -486,8 +491,11 @@ impl Capture<Active> {
                 })
             }
             0 => Err(Error::TimeoutExpired),
-            -2 => Err(Error::PcapError("end of capture".to_owned())),
-            _ => Err(Error::PcapError(self.last_error())),
+            _ => {
+                let reason = if rc == -2 { "end of capture".to_owned() } else { self.last_error() };
+                std::thread::sleep(Duration::from_millis(self.timeout_ms.max(0) as u64));
+                Err(Error::PcapError(reason))
+            }
         }
     }
 
