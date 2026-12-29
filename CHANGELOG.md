@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.0-pre7
+
+- L2 mode asks for a device's MAC address again after a ping without an answer, so a replaced device or gateway with the same IP address is found on the next ping. Before, its pings failed until L2 mode was switched off and on.
+
 ## 0.9.0-pre6
 
 - L2 mode shows round-trip times below a millisecond, as on most local networks. Before, they were cut to whole milliseconds and showed as 0.
