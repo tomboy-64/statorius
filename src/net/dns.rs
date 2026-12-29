@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
-use hickory_resolver::proto::rr::RecordType;
+use hickory_resolver::proto::rr::{Name, RecordType};
 use hickory_resolver::system_conf::read_system_conf;
 use hickory_resolver::TokioResolver;
 use tokio::sync::{mpsc, oneshot};
@@ -179,17 +179,38 @@ pub async fn dns_worker(mut rx: mpsc::Receiver<DnsCommand>, shared: SharedDnsSer
 
 /// Resolves `name` against exactly `servers`: builds a one-off resolver
 /// configured with only those nameservers (so "use those servers" means
-/// literally that - nothing else is ever consulted), queries A and AAAA in
+/// literally that - no other server is ever asked; `hickory_resolver` looks
+/// into the hosts file first, though). A name that isn't found as it is, or
+/// without a dot, is also tried with the system's search domains. Queries A and AAAA in
 /// parallel, and returns the union of whichever succeed. CNAME chains are
 /// followed automatically by `hickory_resolver` itself as part of that
 /// lookup - not something this function needs to do by hand. Only errors
 /// if both record types fail, or if the name resolves to no addresses at
 /// all.
 async fn resolve(name: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>, String> {
-    resolve_on(DNS_PORT, name, servers).await
+    let search = read_system_conf().map_or_else(|_| SearchList::default(), |(config, options)| SearchList {
+        domain: config.domain().cloned(),
+        search: config.search().to_vec(),
+        ndots: Some(options.ndots),
+    });
+    resolve_on(DNS_PORT, name, servers, search).await
 }
 
-async fn resolve_on(port: u16, name: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>, String> {
+/// What the system's configuration says about completing names.
+#[derive(Default)]
+struct SearchList {
+    domain: Option<Name>,
+    search: Vec<Name>,
+    /// Names with at least so many dots are first tried as they are.
+    ndots: Option<usize>,
+}
+
+async fn resolve_on(
+    port: u16,
+    name: &str,
+    servers: &[IpAddr],
+    search: SearchList,
+) -> Result<Vec<IpAddr>, String> {
     if servers.is_empty() {
         return Err("No DNS servers selected".to_owned());
     }
@@ -199,10 +220,13 @@ async fn resolve_on(port: u16, name: &str, servers: &[IpAddr]) -> Result<Vec<IpA
     for connection in name_servers.iter_mut().flat_map(|server| &mut server.connections) {
         connection.port = port;
     }
-    let config = ResolverConfig::from_parts(None, Vec::new(), name_servers);
+    let config = ResolverConfig::from_parts(search.domain, search.search, name_servers);
 
     let mut builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
     builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+    if let Some(ndots) = search.ndots {
+        builder.options_mut().ndots = ndots;
+    }
     let resolver = builder
         .build()
         .map_err(|e| format!("Failed to set up the resolver: {e}"))?;
@@ -244,12 +268,37 @@ mod tests {
             m
         })
         .await;
-        let mut addresses = resolve_on(port, "www.example.com.", &[LO]).await.unwrap();
+        let mut addresses = resolve_on(port, "www.example.com.", &[LO], SearchList::default()).await.unwrap();
         addresses.sort();
         assert_eq!(addresses, ["192.0.2.1", "192.0.2.2"].map(|ip| ip.parse::<IpAddr>().unwrap()));
-        let error = resolve_on(port, "no.example.com.", &[LO]).await.unwrap_err();
+        let error = resolve_on(port, "no.example.com.", &[LO], SearchList::default()).await.unwrap_err();
         assert!(error.contains("Could not resolve 'no.example.com.'"), "{error}");
-        assert_eq!(resolve_on(port, "www.example.com.", &[]).await, Err("No DNS servers selected".to_owned()));
+        let no_server = resolve_on(port, "www.example.com.", &[], SearchList::default()).await;
+        assert_eq!(no_server, Err("No DNS servers selected".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn short_names_are_completed_with_the_search_domains() {
+        let port = serve([127, 0, 0, 1], 0, |q, _| {
+            let known = q.queries[0].name().to_ascii() == "nas.home.example.";
+            let mut m = reply(q, Vec::new());
+            match (known, m.queries[0].query_type()) {
+                (true, RecordType::A) => m.answers = vec![a("nas.home.example.", [192, 0, 2, 7])],
+                (true, _) => {}
+                (false, _) => m.metadata.response_code = ResponseCode::NXDomain,
+            }
+            m
+        })
+        .await;
+        let search = || SearchList {
+            domain: None,
+            search: ["office.example.", "home.example."].map(|d| Name::from_ascii(d).unwrap()).into(),
+            ndots: Some(1),
+        };
+        let nas: IpAddr = "192.0.2.7".parse().unwrap();
+        assert_eq!(resolve_on(port, "nas", &[LO], search()).await, Ok(vec![nas]));
+        assert!(resolve_on(port, "nas.", &[LO], search()).await.is_err());
+        assert!(resolve_on(port, "nas", &[LO], SearchList::default()).await.is_err());
     }
 
     #[tokio::test]
