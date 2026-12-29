@@ -166,7 +166,8 @@ impl StatoriusApp {
     /// or is tried as one hostname.)
     ///
     /// With HTTP selected, a pasted `http://` or `https://` URL is first
-    /// spread over the target, port and path fields and the SSL button.
+    /// spread over the target, port and path fields and the SSL button; the
+    /// Host field is emptied.
     fn submit_ping_target(&mut self) {
         if self.ping_method_choice == PingMethodChoice::Http {
             match http_ping::parse_url(&self.target_input) {
@@ -175,6 +176,8 @@ impl StatoriusApp {
                     self.ping_http_tls = url.tls;
                     self.ping_port_input = url.port.map(|p| p.to_string()).unwrap_or_default();
                     self.ping_http_path_input = url.path;
+                    // The URL's own host is the one to ask for.
+                    self.ping_http_host_input.clear();
                 }
                 Some(Err(e)) => {
                     self.last_error = Some(e);
@@ -1266,6 +1269,19 @@ mod tests {
         assert_eq!((t.app.ping_port_input.as_str(), t.app.ping_http_tls), ("8443", true));
         assert_eq!(t.app.ping_http_path_input, "/status");
         assert_eq!(started(&mut t), ["192.0.2.1 HTTPS/8443"]);
+    }
+
+    #[test]
+    fn a_pasted_url_replaces_the_host_field() {
+        let mut t = test_app();
+        t.app.ping_method_choice = PingMethodChoice::Http;
+        t.app.ping_http_host_input = "old.example".to_owned();
+        t.app.target_input = "http://192.0.2.1/status".to_owned();
+        t.app.submit_ping_target();
+        let Ok(WorkerCommand::Start(started)) = t.pings.try_recv() else { panic!("not started") };
+        let PingMethod::Http { port, request } = started.method else { panic!("not HTTP") };
+        assert_eq!(request.url(started.target, port), "http://192.0.2.1/status");
+        assert_eq!(t.app.ping_http_host_input, "");
     }
 
     #[test]
