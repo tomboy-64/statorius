@@ -288,7 +288,7 @@ impl StatoriusApp {
                             L2PingMethod::ArpNdp => "ARP/NDP",
                             L2PingMethod::Timestamp => "Timestamp",
                         });
-                        render_l2_phase_indicator(ui, entry.phase, &entry.duplicate_macs);
+                        render_l2_phase_indicator(ui, &entry);
                         render_last_indicator(ui, &entry.last_result);
                         render_since_indicator(ui, &entry.last_updated);
                         render_average_indicator(ui, &entry.history);
@@ -436,8 +436,20 @@ fn render_l2_input_indicator(ui: &mut egui::Ui, validation: &L2InputValidation) 
 /// Per-round phase dot for an L2 pinger row: yellow (checking the *source*
 /// IP's duplicateness) / red (duplicate) / teal (ping in flight) / green
 /// (response arrived). Grey between rounds.
-fn render_l2_phase_indicator(ui: &mut egui::Ui, phase: L2Phase, duplicate_macs: &[String]) {
-    let (color, hover): (egui::Color32, String) = match phase {
+fn render_l2_phase_indicator(ui: &mut egui::Ui, entry: &L2PingEntry) {
+    let (color, hover) = phase_light(entry);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 6.0, color);
+    resp.on_hover_text(hover);
+}
+
+fn phase_light(entry: &L2PingEntry) -> (egui::Color32, String) {
+    // The phase stays at whatever the last round was doing when it was stopped.
+    if !entry.running {
+        return (egui::Color32::from_gray(90), "Stopped.".to_owned());
+    }
+    let duplicate_macs = &entry.duplicate_macs;
+    match entry.phase {
         L2Phase::Idle => (
             egui::Color32::from_gray(90),
             "Idle - waiting for the next round.".to_owned(),
@@ -469,10 +481,7 @@ fn render_l2_phase_indicator(ui: &mut egui::Ui, phase: L2Phase, duplicate_macs: 
             egui::Color32::from_rgb(210, 60, 60),
             "No response (or an error) this round.".to_owned(),
         ),
-    };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 6.0, color);
-    resp.on_hover_text(hover);
+    }
 }
 
 /// Same stop/play/delete pattern as `render_controls` on the plain Ping tab,
@@ -577,6 +586,18 @@ mod tests {
             assert!(t.app.l2_pinger_error.as_ref().unwrap().contains("timeout"), "{bad:?}");
             assert!(t.l2_pings.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn a_stopped_pinger_has_no_round_going_on() {
+        let t = test_app();
+        let key: L2PingerKey = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let state = &t.app.l2_pinger_state;
+        state.ensure_target(key.0, key.1, 24, None, Duration::from_secs(1), L2PingMethod::Icmp);
+        state.set_phase(key, L2Phase::CheckingDuplicate);
+        assert!(phase_light(&state.snapshot()[0]).1.contains("Checking"));
+        state.set_running(key, false);
+        assert_eq!(phase_light(&state.snapshot()[0]).1, "Stopped.");
     }
 
     #[test]
