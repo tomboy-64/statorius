@@ -107,6 +107,13 @@ pub enum L2DuplicateOutcome {
     Error(String),
 }
 
+/// (VLAN, IP) -> MAC, so a continuously-pinged target doesn't need a fresh
+/// ARP/NDP resolution every single round. The VLAN is part of the key because
+/// each one is its own network: the same address can be a different host
+/// there, or nobody. Shared across both address families since `IpAddr`
+/// already distinguishes them.
+type NeighborCache = HashMap<(Option<u16>, IpAddr), MacAddr>;
+
 /// Start the engine on its own blocking OS thread against the given
 /// (already-resolved) interface. Returns the channel to send jobs to, plus
 /// a one-shot that fires once the capture handle has either opened or
@@ -137,10 +144,7 @@ fn engine_loop(
     };
     let _ = ready_tx.send(Ok(()));
 
-    // IP -> MAC, so a continuously-pinged target doesn't need a fresh
-    // ARP/NDP resolution every single round. Shared across both address
-    // families since `IpAddr` already distinguishes them.
-    let mut neighbor_cache: HashMap<IpAddr, MacAddr> = HashMap::new();
+    let mut neighbor_cache = NeighborCache::new();
     let mut next_identifier: u16 = 1;
 
     while let Some(job) = rx.blocking_recv() {
@@ -276,12 +280,12 @@ fn read_until<T>(
 fn resolve_mac(
     cap: &mut crate::pcap::Capture<crate::pcap::Active>,
     ctx: &InterfaceContext,
-    cache: &mut HashMap<IpAddr, MacAddr>,
+    cache: &mut NeighborCache,
     target: IpAddr,
     vlan: Option<u16>,
     timeout: Duration,
 ) -> Result<MacAddr, String> {
-    if let Some(mac) = cache.get(&target) {
+    if let Some(mac) = cache.get(&(vlan, target)) {
         return Ok(*mac);
     }
 
@@ -289,7 +293,7 @@ fn resolve_mac(
         IpAddr::V4(target_v4) => resolve_mac_v4(cap, ctx, target_v4, vlan, timeout)?,
         IpAddr::V6(target_v6) => resolve_mac_v6(cap, ctx, target_v6, vlan, timeout)?,
     };
-    cache.insert(target, mac);
+    cache.insert((vlan, target), mac);
     Ok(mac)
 }
 
@@ -366,7 +370,7 @@ fn resolve_mac_v6(
 fn do_ping(
     cap: &mut crate::pcap::Capture<crate::pcap::Active>,
     ctx: &InterfaceContext,
-    neighbor_cache: &mut HashMap<IpAddr, MacAddr>,
+    neighbor_cache: &mut NeighborCache,
     source_ip: IpAddr,
     target: IpAddr,
     vlan: Option<u16>,
@@ -389,7 +393,7 @@ fn do_ping(
 fn do_ping_v4(
     cap: &mut crate::pcap::Capture<crate::pcap::Active>,
     ctx: &InterfaceContext,
-    neighbor_cache: &mut HashMap<IpAddr, MacAddr>,
+    neighbor_cache: &mut NeighborCache,
     source_ip: Ipv4Addr,
     target: Ipv4Addr,
     vlan: Option<u16>,
@@ -493,7 +497,7 @@ fn do_ping_v4(
 fn do_ping_v6(
     cap: &mut crate::pcap::Capture<crate::pcap::Active>,
     ctx: &InterfaceContext,
-    neighbor_cache: &mut HashMap<IpAddr, MacAddr>,
+    neighbor_cache: &mut NeighborCache,
     source_ip: Ipv6Addr,
     target: Ipv6Addr,
     vlan: Option<u16>,
@@ -619,7 +623,7 @@ fn do_ping_v6(
 fn do_timestamp_ping(
     cap: &mut crate::pcap::Capture<crate::pcap::Active>,
     ctx: &InterfaceContext,
-    neighbor_cache: &mut HashMap<IpAddr, MacAddr>,
+    neighbor_cache: &mut NeighborCache,
     source_ip: IpAddr,
     target: IpAddr,
     vlan: Option<u16>,
@@ -966,5 +970,44 @@ fn do_duplicate_check_v6(
         L2DuplicateOutcome::Duplicate {
             macs: seen.iter().map(|m| m.to_string()).collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The loopback interface as an engine context; `None` (test skipped)
+    /// without libpcap or raw-socket privileges.
+    fn loopback() -> Option<(InterfaceContext, crate::pcap::Capture<crate::pcap::Active>)> {
+        let lo = crate::pcap::Device::list().ok()?.into_iter().find(|d| d.flags.is_loopback())?;
+        let ctx = InterfaceContext {
+            name: lo.name,
+            mac: MacAddr::new(2, 0, 0, 0, 0, 1),
+            ipv4: Ipv4Addr::LOCALHOST,
+            prefix_len: 8,
+            gateway: None,
+            ipv6: None,
+            ipv6_prefix_len: None,
+            ipv6_gateway: None,
+        };
+        let Ok(cap) = open_capture(&ctx) else {
+            eprintln!("skipped: cannot open loopback (no privileges)");
+            return None;
+        };
+        Some((ctx, cap))
+    }
+
+    #[test]
+    fn a_mac_address_is_only_reused_within_its_vlan() {
+        let Some((ctx, mut cap)) = loopback() else { return };
+        let target: IpAddr = "127.1.2.3".parse().unwrap();
+        let mac = MacAddr::new(2, 0, 0, 0, 0, 9);
+        let mut cache = NeighborCache::from([((Some(10), target), mac)]);
+        let mut resolve =
+            |vlan| resolve_mac(&mut cap, &ctx, &mut cache, target, vlan, Duration::from_millis(200));
+        assert_eq!(resolve(Some(10)), Ok(mac));
+        assert!(resolve(Some(20)).is_err());
+        assert!(resolve(None).is_err());
     }
 }
