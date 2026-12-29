@@ -126,18 +126,19 @@ impl StatoriusApp {
                 return;
             }
         };
+        let timeout = match parse_timeout(&self.l2_pinger_timeout_input) {
+            Ok(timeout) => timeout,
+            Err(e) => {
+                self.l2_pinger_error = Some(e);
+                return;
+            }
+        };
         if let Some(v) = vlan {
             if !self.known_vlans.contains(&v) {
                 self.known_vlans.push(v);
                 self.known_vlans.sort_unstable();
             }
         }
-        let timeout_ms: u64 = self
-            .l2_pinger_timeout_input
-            .trim()
-            .parse()
-            .unwrap_or(1000)
-            .max(1);
 
         self.l2_pinger_error = None;
         let command = L2PingerCommand::Start {
@@ -145,7 +146,7 @@ impl StatoriusApp {
             target,
             prefix_len: prefix,
             vlan,
-            timeout: Duration::from_millis(timeout_ms),
+            timeout,
             method: self.l2_pinger_method,
         };
         if let Err(e) = self.l2_pinger_tx.try_send(command) {
@@ -193,7 +194,8 @@ impl StatoriusApp {
             ui.label("Timeout (ms):");
             ui.add(
                 egui::TextEdit::singleline(&mut self.l2_pinger_timeout_input)
-                    .desired_width(60.0),
+                    .desired_width(60.0)
+                    .hint_text(DEFAULT_TIMEOUT_MS.to_string()),
             );
 
             if ui.button("Add").clicked() {
@@ -514,6 +516,24 @@ fn render_l2_pinger_controls(
     });
 }
 
+const DEFAULT_TIMEOUT_MS: u64 = 1000;
+
+/// L2 pingers take turns, so one with an endless timeout would hold up all
+/// others.
+const MAX_TIMEOUT_MS: u64 = 60_000;
+
+/// The timeout in milliseconds, the default if the field is empty.
+fn parse_timeout(s: &str) -> Result<Duration, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Ok(Duration::from_millis(DEFAULT_TIMEOUT_MS));
+    }
+    match t.parse::<u64>() {
+        Ok(ms @ 1..=MAX_TIMEOUT_MS) => Ok(Duration::from_millis(ms)),
+        _ => Err(format!("'{t}' isn't a valid timeout - enter 1 to {MAX_TIMEOUT_MS} ms")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,6 +560,22 @@ mod tests {
         }
         for bad in ["0", "4095", "5000", "65536", "-1", "abc"] {
             assert!(parse_vlan(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_usable_timeouts_are_accepted() {
+        for (text, ms) in [("", 1000), (" 1 ", 1), ("60000", 60_000)] {
+            assert_eq!(parse_timeout(text), Ok(Duration::from_millis(ms)));
+        }
+        let mut t = test_app();
+        t.app.l2_pinger_source_input = "10.0.0.1".to_owned();
+        t.app.l2_pinger_target_input = "10.0.0.2/24".to_owned();
+        for bad in ["0", "60001", "-1", "1s", "1.5"] {
+            t.app.l2_pinger_timeout_input = bad.to_owned();
+            t.app.submit_l2_pinger();
+            assert!(t.app.l2_pinger_error.as_ref().unwrap().contains("timeout"), "{bad:?}");
+            assert!(t.l2_pings.try_recv().is_err());
         }
     }
 
