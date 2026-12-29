@@ -1,7 +1,10 @@
 //! System DNS server discovery, plus name resolution against a
 //! user-chosen subset of those servers.
 //!
-//! Three independent things live here, mirroring `dhcp_state`/`l2_manager`'s
+//! Three independent things live here (every request is spawned rather than
+//! awaited in the worker's loop, since it can take many seconds with a server
+//! that doesn't answer, and shouldn't stall the refresh tick or the other
+//! requests meanwhile), mirroring `dhcp_state`/`l2_manager`'s
 //! shared-state shape:
 //! - a background task that re-lists the OS's configured DNS servers every
 //!   `REFRESH_INTERVAL` and publishes them via `SharedDnsServers` (read by
@@ -13,11 +16,7 @@
 //!   oneshot channel;
 //! - the DNS tab's own Query panel: `DnsCommand::Query` (a normal query,
 //!   fanned out to every checked server) and `DnsCommand::Trace` (dig's
-//!   `+trace`) - both spawned rather than awaited inline here, since
-//!   unlike a single `Resolve`, either can take several seconds (several
-//!   servers/hops, each with its own timeout) and shouldn't stall the 10s
-//!   refresh tick or a concurrent request while they run. See
-//!   `dns_query` for how they're actually built and sent.
+//!   `+trace`) - see `dns_query` for how they're actually built and sent.
 //!
 //! Listing the system's servers and doing `Resolve` lookups both go
 //! through `hickory_resolver`: `system_conf::read_system_conf()` already
@@ -154,11 +153,12 @@ pub async fn dns_worker(mut rx: mpsc::Receiver<DnsCommand>, shared: SharedDnsSer
                 let Some(command) = command else { break };
                 match command {
                     DnsCommand::Resolve { name, servers, respond_to } => {
-                        let outcome = resolve(&name, &servers).await;
-                        let _ = respond_to.send(outcome);
+                        tokio::spawn(async move {
+                            let outcome = resolve(&name, &servers).await;
+                            let _ = respond_to.send(outcome);
+                        });
                     }
                     DnsCommand::Query { name, servers, options, respond_to } => {
-                        // Spawned - see the module docs above for why.
                         tokio::spawn(async move {
                             let outcomes = dns_query::query_all(&name, &servers, options).await;
                             let _ = respond_to.send(outcomes);
@@ -280,5 +280,25 @@ mod tests {
         // The worker ends with the app.
         drop(tx);
         assert!(tokio::time::timeout(Duration::from_secs(5), worker).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_lookup_on_a_silent_server_holds_up_nothing() {
+        let Ok(_silent) = std::net::UdpSocket::bind("127.0.0.9:53") else {
+            eprintln!("skipped: no privileges to be a DNS server");
+            return;
+        };
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(dns_worker(rx, SharedDnsServers::new()));
+        let resolve = async |servers| {
+            let (respond_to, resolved) = oneshot::channel();
+            let command = DnsCommand::Resolve { name: "example.com".to_owned(), servers, respond_to };
+            assert!(tx.send(command).await.is_ok());
+            resolved
+        };
+        let mut slow = resolve(vec!["127.0.0.9".parse().unwrap()]).await;
+        let other = resolve(Vec::new()).await;
+        assert!(tokio::time::timeout(Duration::from_secs(1), other).await.unwrap().unwrap().is_err());
+        assert!(slow.try_recv().is_err());
     }
 }
