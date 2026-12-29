@@ -1263,6 +1263,26 @@ pub(super) mod veth_tests {
         ));
     }
 
+    #[test]
+    fn a_reply_with_just_a_priority_tag_counts() {
+        let near = format!("{}.1", network(5));
+        let Some(cable) = Cable::new("p", &format!("{near}/24"), None) else { return };
+        let mut far = InterfaceContext { name: cable.far.clone(), ..cable.context(&near) };
+        far.mac = OLD_DEVICE;
+        let mut far_cap = open_capture(&far).unwrap();
+        let ctx = cable.context(&near);
+        let mut cap = open_capture(&ctx).unwrap();
+        let (us, device) = (ctx.ipv4, Ipv4Addr::new(10, 232, 0, 50));
+        let answer = build_arp_reply(far.mac, device, ctx.mac, us);
+        let answer = build_ethernet_frame(ctx.mac, far.mac, Some(0), 0x0806, &answer);
+        let answering = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            far_cap.sendpacket(answer).unwrap();
+        });
+        assert!(succeeded(do_arp_ping(&mut cap, &ctx, us.into(), device.into(), None, TIMEOUT)));
+        answering.join().unwrap();
+    }
+
     const HOST_IPV6: [&str; 2] = ["2001:db8::2", "fe80::2"];
     const BEHIND_ROUTER: &str = "2001:db8:9::9";
 

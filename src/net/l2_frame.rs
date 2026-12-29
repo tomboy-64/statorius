@@ -210,7 +210,8 @@ pub fn build_ethernet_frame(
 
 /// Parsed view of an incoming frame's Ethernet+VLAN framing: the inner
 /// ethertype (post-VLAN, if any), the VLAN ID if tagged, and the byte offset
-/// where the L3 payload starts.
+/// where the L3 payload starts. A tag with VLAN ID 0 only carries a priority
+/// (IEEE 802.1Q), the frame belongs to no VLAN then.
 pub struct ParsedLink {
     pub vlan: Option<u16>,
     pub ethertype: u16,
@@ -232,7 +233,7 @@ pub fn parse_link(frame: &[u8]) -> Option<ParsedLink> {
         let tci = u16::from_be_bytes([frame[14], frame[15]]);
         let inner_ethertype = u16::from_be_bytes([frame[16], frame[17]]);
         Some(ParsedLink {
-            vlan: Some(tci & 0x0FFF),
+            vlan: Some(tci & 0x0FFF).filter(|vlan| *vlan != 0),
             ethertype: inner_ethertype,
             payload_offset: ETH_HEADER_LEN + VLAN_TAG_LEN,
         })
