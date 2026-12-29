@@ -316,4 +316,75 @@ mod tests {
         tokio::spawn(run_worker(rx, state.clone(), no_icmp()));
         assert_eq!(rows_when(&state, |r| r.len() == 510).await.len(), 510);
     }
+
+    /// A worker with a TCP listener to ping, and the key of that pinger.
+    async fn tcp_setup() -> (tokio::net::TcpListener, PingMethod, PingKey, SharedState, mpsc::UnboundedSender<WorkerCommand>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let method = PingMethod::Tcp { port: listener.local_addr().unwrap().port() };
+        let key = method.key("127.0.0.1".parse().unwrap(), 0);
+        let state = SharedState::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_worker(rx, state.clone(), no_icmp()));
+        (listener, method, key, state, tx)
+    }
+
+    fn request(method: &PingMethod, count: Option<u32>) -> WorkerCommand {
+        WorkerCommand::Start(PingRequest {
+            target: "127.0.0.1".parse().unwrap(),
+            scope: 0,
+            method: method.clone(),
+            count,
+            label: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_count_ends_the_pinger_and_a_restart_continues_its_row() {
+        let (_listener, method, _, state, tx) = tcp_setup().await;
+        tx.send(request(&method, Some(2))).unwrap();
+        let rows = rows_when(&state, |r| r.iter().any(|e| !e.running)).await;
+        assert_eq!((rows[0].attempts, rows[0].successes, rows[0].running), (2, 2, false));
+
+        tx.send(request(&method, Some(1))).unwrap();
+        let rows = rows_when(&state, |r| r[0].attempts == 3 && !r[0].running).await;
+        assert_eq!((rows.len(), rows[0].attempts, rows[0].running), (1, 3, false));
+    }
+
+    #[tokio::test]
+    async fn stop_keeps_the_row_and_ends_the_pings() {
+        let (_listener, method, key, state, tx) = tcp_setup().await;
+        tx.send(request(&method, None)).unwrap();
+        rows_when(&state, |r| r.iter().any(|e| e.attempts >= 1)).await;
+        tx.send(WorkerCommand::Stop(key)).unwrap();
+        let stopped = rows_when(&state, |r| !r[0].running).await[0].clone();
+        assert!(!stopped.running);
+        tokio::time::sleep(PING_INTERVAL + Duration::from_millis(300)).await;
+        let rows = state.snapshot();
+        assert_eq!((rows.len(), rows[0].attempts, rows[0].running), (1, stopped.attempts, false));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_row_does_not_come_back() {
+        let (_listener, method, key, state, tx) = tcp_setup().await;
+        tx.send(request(&method, None)).unwrap();
+        rows_when(&state, |r| r.iter().any(|e| e.attempts >= 1)).await;
+        tx.send(WorkerCommand::Delete(key)).unwrap();
+        assert!(rows_when(&state, |r| r.is_empty()).await.is_empty());
+        tokio::time::sleep(PING_INTERVAL + Duration::from_millis(300)).await;
+        assert!(state.snapshot().is_empty());
+    }
+
+    /// A restart while a pinger is running replaces its loop: two of them
+    /// would record twice as many attempts.
+    #[tokio::test]
+    async fn restarting_a_running_pinger_does_not_double_it() {
+        let (_listener, method, _, state, tx) = tcp_setup().await;
+        tx.send(request(&method, None)).unwrap();
+        rows_when(&state, |r| r.iter().any(|e| e.attempts >= 1)).await;
+        tx.send(request(&method, Some(2))).unwrap();
+        rows_when(&state, |r| !r[0].running).await;
+        tokio::time::sleep(PING_INTERVAL + Duration::from_millis(300)).await;
+        let rows = state.snapshot();
+        assert_eq!((rows.len(), rows[0].attempts, rows[0].running), (1, 3, false));
+    }
 }
