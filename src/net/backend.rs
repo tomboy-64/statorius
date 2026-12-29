@@ -406,4 +406,56 @@ mod tests {
             "{r:?}"
         );
     }
+
+    /// An ICMPv6 message about an echo request, as it arrives.
+    fn icmpv6(kind: u8, code: u8) -> IcmpPacket {
+        let mut message = vec![kind, code, 0, 0, 0, 0, 0, 0];
+        if kind != 129 {
+            // The IPv6 header and the start of the echo request it is about.
+            message.extend([0x60, 0, 0, 0, 0, 8, 58, 64]);
+            message.extend([[0u8; 16], [1; 16]].concat());
+            message.extend([128, 0, 0, 0, 0, 1, 0, 1]);
+        }
+        IcmpPacket::V6(surge_ping::Icmpv6Packet::decode(&message, "2001:db8::9".parse().unwrap()).unwrap())
+    }
+
+    #[test]
+    fn icmp_errors_are_named_with_their_sender() {
+        assert_eq!(classify_icmp_reply(&icmpv6(129, 0)), None);
+        for (kind, code, text) in [
+            (1, 0, "no route to host"),
+            (1, 1, "administratively prohibited"),
+            (1, 3, "address unreachable"),
+            (1, 4, "port unreachable"),
+            (1, 99, "destination unreachable"),
+            (2, 0, "packet too big"),
+            (3, 0, "hop limit exceeded"),
+            (4, 0, "parameter problem"),
+            (100, 0, "ICMPv6 error"),
+        ] {
+            let (short, detail) = classify_icmp_reply(&icmpv6(kind, code)).unwrap();
+            assert_eq!(short, text);
+            assert!(detail.contains(&format!("ICMPv6 type {kind} code {code}: {text} (from ")), "{detail}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_told_apart_from_a_local_error() {
+        use std::io::{Error, ErrorKind};
+        let short = |result| match result {
+            PingResult::Rejected { short, .. } => short,
+            PingResult::Error(_) => "local error".to_owned(),
+            other => panic!("{other:?}"),
+        };
+        for (kind, tcp, udp) in [
+            (ErrorKind::ConnectionRefused, "refused (RST)", "port unreachable"),
+            (ErrorKind::ConnectionReset, "refused (RST)", "port unreachable"),
+            (ErrorKind::HostUnreachable, "host unreachable", "host unreachable"),
+            (ErrorKind::NetworkUnreachable, "network unreachable", "network unreachable"),
+            (ErrorKind::PermissionDenied, "local error", "local error"),
+        ] {
+            assert_eq!(short(connect_failure(Error::from(kind), 9)), tcp);
+            assert_eq!(short(udp_failure(Error::from(kind), 9)), udp);
+        }
+    }
 }

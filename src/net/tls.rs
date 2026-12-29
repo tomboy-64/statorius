@@ -679,4 +679,42 @@ pub(super) mod tests {
         assert_eq!(format_time(0), "1970-01-01 00:00 UTC");
         assert_eq!(format_time(1_798_563_377), "2026-12-29 16:56 UTC");
     }
+
+    #[test]
+    fn broken_connections_say_what_the_server_wants() {
+        use rustls::AlertDescription as A;
+        let failure = |e: rustls::Error| match tls_failure(&std::io::Error::other(e), 443) {
+            Some(PingResult::Rejected { short, detail }) => (short, detail),
+            other => panic!("{other:?}"),
+        };
+        for (alert, hint) in [
+            (A::CertificateRequired, "client certificate"),
+            (A::UnrecognisedName, "set the Host field"),
+            (A::ProtocolVersion, "TLS 1.1 or older"),
+            (A::HandshakeFailure, "outdated encryption"),
+            (A::InternalError, "refused the TLS connection (InternalError)"),
+        ] {
+            let (short, detail) = failure(rustls::Error::AlertReceived(alert));
+            assert!(short == "SSL refused" && detail.contains(hint), "{short}: {detail}");
+        }
+        let plain_http = rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType);
+        assert_eq!(failure(plain_http).0, "not SSL");
+        assert_eq!(failure(rustls::Error::DecryptError).0, "SSL failed");
+        // Not a matter of TLS.
+        assert!(tls_failure(&std::io::ErrorKind::ConnectionReset.into(), 443).is_none());
+    }
+
+    #[test]
+    fn outdated_signatures_are_known() {
+        for (oid, name, weak) in [
+            ("1.2.840.113549.1.1.4", "MD5 with RSA", true),
+            ("1.2.840.113549.1.1.5", "SHA-1 with RSA", true),
+            ("1.2.840.10045.4.1", "SHA-1 with ECDSA", true),
+            ("1.2.840.113549.1.1.11", "SHA-256 with RSA", false),
+            ("1.3.101.112", "Ed25519", false),
+            ("1.2.3", "1.2.3", false),
+        ] {
+            assert_eq!(signature_name(oid), (name.to_owned(), weak));
+        }
+    }
 }
