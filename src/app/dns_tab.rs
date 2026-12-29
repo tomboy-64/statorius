@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::net::IpAddr;
 use eframe::egui;
 use hickory_resolver::proto::rr::RecordType;
@@ -43,12 +42,9 @@ impl StatoriusApp {
     pub(super) fn ui_dns_tab(&mut self, ui: &mut egui::Ui) {
         let servers = self.combined_dns_servers();
 
-        // Drop selections for servers that are no longer present at all -
-        // neither still configured by the OS nor manually added - so this
-        // doesn't grow forever on a machine that rotates DNS servers (e.g.
-        // switching networks).
-        let current: HashSet<IpAddr> = servers.iter().copied().collect();
-        self.dns_selected.retain(|ip, _| current.contains(ip));
+        // A server that is gone (e.g. when switching networks) may come back,
+        // so it is remembered if it was unchecked. Checked is the default.
+        self.dns_selected.retain(|ip, checked| !*checked || servers.contains(ip));
 
         ui.heading("DNS");
         ui.label(
@@ -708,6 +704,23 @@ mod tests {
         t.app.save_dns_servers(&file.name);
         let saved = std::fs::read_to_string(&file.path).unwrap();
         assert_eq!(saved.lines().collect::<Vec<_>>(), selected(&t.app));
+    }
+
+    #[test]
+    fn an_unchecked_server_stays_unchecked_when_it_comes_back() {
+        let mut screen = dns_tab();
+        let server: IpAddr = "192.0.2.53".parse().unwrap();
+        screen.app.dns_shared.set(vec![server]);
+        screen.draw();
+        screen.click("192.0.2.53");
+        assert!(screen.app.checked_dns_servers().is_empty());
+        for servers in [Vec::new(), vec![server]] {
+            screen.app.dns_shared.set(servers);
+            screen.draw();
+        }
+        assert!(screen.app.checked_dns_servers().is_empty());
+        screen.click("192.0.2.53");
+        assert_eq!(screen.app.checked_dns_servers(), [server]);
     }
 
     #[test]
