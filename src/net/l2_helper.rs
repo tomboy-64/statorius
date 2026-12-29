@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 use super::dhcp::DhcpMessageWire;
@@ -35,7 +35,7 @@ pub async fn run_l2_helper(endpoint: String) {
     // each other (the engine still only ever runs one at a time; this split
     // just means the IPC connection itself isn't blocked while it does).
     let (read_half, write_half) = tokio::io::split(stream);
-    let reader = BufReader::new(read_half);
+    let reader = l2_ipc::receiver(read_half);
     let writer = Arc::new(Mutex::new(write_half));
 
     let ctx = match l2_frame::resolve_default_interface() {
@@ -90,7 +90,7 @@ pub async fn run_l2_helper(endpoint: String) {
 
 /// Works for the GUI until it says to stop or goes away.
 async fn serve<R, W>(
-    mut reader: BufReader<R>,
+    mut reader: l2_ipc::Receiver<R>,
     writer: Arc<Mutex<W>>,
     job_tx: mpsc::Sender<L2Job>,
     mut dhcp_rx: mpsc::UnboundedReceiver<Result<DhcpMessageWire, String>>,
@@ -316,7 +316,7 @@ pub(super) mod tests {
         let (job_tx, _jobs) = mpsc::channel(1);
         let (_, dhcp_rx) = mpsc::unbounded_channel(); // closed, as if it never started
         let serving = tokio::spawn(serve(
-            BufReader::new(read_half),
+            l2_ipc::receiver(read_half),
             Arc::new(Mutex::new(write_half)),
             job_tx,
             dhcp_rx,

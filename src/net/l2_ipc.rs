@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 
 use super::dhcp::DhcpMessageWire;
 
@@ -229,17 +229,25 @@ where
     stream.write_all(line.as_bytes()).await
 }
 
+/// The receiving end of a connection.
+pub type Receiver<S> = Lines<BufReader<S>>;
+
+pub fn receiver<S: AsyncRead>(stream: S) -> Receiver<S> {
+    BufReader::new(stream).lines()
+}
+
 /// Receive one message. `Ok(None)` means the peer disconnected (EOF).
-pub async fn recv_message<S>(stream: &mut BufReader<S>) -> io::Result<Option<L2Message>>
+///
+/// Can be given up halfway, as `tokio::select!` does: the receiver keeps what
+/// was read of a message for the next call.
+pub async fn recv_message<S>(receiver: &mut Receiver<S>) -> io::Result<Option<L2Message>>
 where
     S: AsyncRead + Unpin,
 {
-    let mut line = String::new();
-    let n = stream.read_line(&mut line).await?;
-    if n == 0 {
+    let Some(line) = receiver.next_line().await? else {
         return Ok(None);
-    }
-    serde_json::from_str(line.trim_end())
+    };
+    serde_json::from_str(&line)
         .map(Some)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
@@ -249,7 +257,21 @@ mod tests {
     use super::*;
 
     async fn through_the_wire(bytes: &[u8]) -> io::Result<Option<L2Message>> {
-        recv_message(&mut BufReader::new(bytes)).await
+        recv_message(&mut receiver(bytes)).await
+    }
+
+    #[tokio::test]
+    async fn a_message_that_arrives_in_two_parts_is_kept() {
+        let (mut near, far) = tokio::io::duplex(1024);
+        let mut reader = receiver(far);
+        near.write_all(b"\"Shut").await.unwrap();
+        tokio::select! {
+            biased;
+            _ = recv_message(&mut reader) => panic!("half a message"),
+            _ = tokio::task::yield_now() => {}
+        }
+        near.write_all(b"down\"\n").await.unwrap();
+        assert!(matches!(recv_message(&mut reader).await, Ok(Some(L2Message::Shutdown))));
     }
 
     #[tokio::test]
@@ -280,7 +302,7 @@ mod tests {
                 send_message(&mut near, message).await.unwrap();
             }
         });
-        let mut reader = BufReader::new(far);
+        let mut reader = receiver(far);
         for message in expected {
             assert_eq!(format!("{:?}", recv_message(&mut reader).await.unwrap().unwrap()), message);
         }

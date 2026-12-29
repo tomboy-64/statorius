@@ -15,7 +15,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{BufReader, WriteHalf};
+use tokio::io::WriteHalf;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
@@ -442,7 +442,7 @@ async fn start_session(
     };
 
     let (read_half, write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
+    let mut reader = l2_ipc::receiver(read_half);
 
     // The helper sends `DhcpSnifferStatus` before its actual Ready/Failed
     // message (see l2_helper.rs) - deliberately, so the DHCP tab's error
@@ -622,13 +622,13 @@ mod tests {
     }
 
     /// The helper's end of the connection, played by the test.
-    struct FakeHelper(BufReader<l2_ipc::ClientStream>);
+    struct FakeHelper(l2_ipc::Receiver<l2_ipc::ClientStream>);
 
     impl FakeHelper {
         async fn connect() -> Self {
             for _ in 0..200 {
                 if let Ok(stream) = l2_ipc::connect(&l2_ipc::endpoint_name()).await {
-                    return Self(BufReader::new(stream));
+                    return Self(l2_ipc::receiver(stream));
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
@@ -636,7 +636,7 @@ mod tests {
         }
 
         async fn send(&mut self, message: L2Message) {
-            l2_ipc::send_message(self.0.get_mut(), &message).await.unwrap();
+            l2_ipc::send_message(self.0.get_mut().get_mut(), &message).await.unwrap();
         }
 
         async fn receive(&mut self) -> Option<L2Message> {
