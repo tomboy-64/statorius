@@ -547,7 +547,7 @@ impl StatoriusApp {
         // The failed-lookup highlight only applies to the exact text that
         // failed - the moment the user types anything else, this clears on
         // its own without needing an explicit "dismiss" action.
-        if self.dns_failed_for.as_deref() != Some(self.target_input.as_str()) {
+        if self.dns_failed_for.as_deref() != Some(self.target_input.trim()) {
             self.dns_failed_for = None;
         }
 
@@ -1406,6 +1406,19 @@ mod tests {
         }
         screen.draw();
         assert_eq!(started(&mut screen), ["192.0.2.1 ICMP", "192.0.2.2 ICMP"]);
+    }
+
+    #[test]
+    fn a_failed_lookup_is_shown_despite_spaces_around_the_name() {
+        let mut screen = Screen::new(test_app());
+        screen.write(0, " nowhere.example ");
+        screen.press_enter();
+        let Ok(DnsCommand::Resolve { respond_to, .. }) = screen.lookups.try_recv() else { panic!("no lookup") };
+        respond_to.send(Err("NXDOMAIN".to_owned())).unwrap();
+        screen.draw();
+        assert_eq!(screen.color("nowhere.example"), egui::Color32::RED);
+        screen.write(0, "other.example");
+        assert_ne!(screen.color("other.example"), egui::Color32::RED);
     }
 
     #[test]
