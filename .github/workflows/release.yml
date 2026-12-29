@@ -1,16 +1,18 @@
 name: Release Build
 
-# Runs on every push (any branch or tag) so the version check and the unit
-# tests below always run and catch problems early - but the actual build and
-# release only ever happen for a tag matching 'v*' (e.g. v1.0.0), via the
-# `if:` guards on the build and create_release jobs further down.
+# Runs only for a pushed tag matching 'v*', never for a branch push or a pull
+# request. Every such tag is checked, tested and built, with the packages
+# available as artifacts of the workflow run. Only a final version (v1.0.0)
+# also gets a GitHub release, a pre-release (v1.0.0-pre1, v1.0.0-rc1) doesn't:
+# see the `if:` on create_release.
 on:
   push:
+    tags:
+      - 'v*'
 
 jobs:
-  # Runs on every push, unlike build/create_release below - nothing else
-  # in the pipeline can run without this having passed first, so a version
-  # mismatch fails immediately rather than at release time.
+  # Nothing else in the pipeline can run without this having passed first, so
+  # a version mismatch fails immediately rather than at release time.
   determine_version:
     name: Determine and validate version
     runs-on: ubuntu-latest
@@ -37,11 +39,7 @@ jobs:
           fi
           echo "version=$CARGO_VERSION" >> "$GITHUB_OUTPUT"
 
-      # Only meaningful once an actual release tag exists to compare
-      # against - a plain branch push has no tag, so this step is skipped
-      # there rather than comparing Cargo.toml against a branch name.
       - name: Check Cargo.toml version against the pushed tag
-        if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
         run: |
           set -euo pipefail
           CARGO_VERSION="${{ steps.cargo_version.outputs.version }}"
@@ -103,9 +101,6 @@ jobs:
   build:
     name: Build on ${{ matrix.os }}
     needs: [determine_version, test]
-    # Actual builds only happen for a 'v*' tag push - see the top-level
-    # comment on `on:`. A plain branch push stops after determine_version.
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ${{ matrix.os }}
 
     # Run two jobs in parallel: one on Linux, one on Windows
@@ -184,11 +179,14 @@ jobs:
           name: statorius-windows-installer
           path: target/wix/*.msi
 
-  # Once both builds finish, create a GitHub Release and attach the binaries
+  # Once both builds finish, create a GitHub Release and attach the binaries.
+  # Final versions only: a pre-release always has a hyphen (0.9.0-pre1,
+  # 0.9.0-rc1), as Cargo accepts no other spelling and the tag has to match
+  # Cargo.toml.
   create_release:
     name: Create GitHub Release
     needs: [determine_version, build]
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    if: ${{ !contains(needs.determine_version.outputs.version, '-') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -210,7 +208,7 @@ jobs:
           set -euo pipefail
           CARGO_VERSION="${{ needs.determine_version.outputs.version }}"
 
-          sed -i "s/^pkgver=.*/pkgver=${CARGO_VERSION//-/}/" arch/PKGBUILD
+          sed -i "s/^pkgver=.*/pkgver=${CARGO_VERSION}/" arch/PKGBUILD
 
           curl -sL -o /tmp/source.tar.gz \
             "https://github.com/${{ github.repository }}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
@@ -231,5 +229,3 @@ jobs:
             artifacts/statorius-debian-package/*
             arch/PKGBUILD
           generate_release_notes: true
-          # v0.9.0-pre1 and the like must not become the "latest" release.
-          prerelease: ${{ contains(needs.determine_version.outputs.version, '-') }}
