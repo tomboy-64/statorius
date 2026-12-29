@@ -7,6 +7,8 @@ pub(crate) mod dns;
 pub(crate) mod dns_history;
 pub(crate) mod dns_ping;
 pub(crate) mod dns_query;
+#[cfg(target_os = "linux")]
+mod echo_socket;
 pub(crate) mod history;
 pub(crate) mod http_ping;
 mod ipv6_gateway;
@@ -33,7 +35,7 @@ use tokio::task::JoinHandle;
 
 use dns_ping::DnsBackend;
 use http_ping::HttpBackend;
-use backend::{IcmpSocketBackend, PingBackend, TcpConnectBackend, UdpProbeBackend};
+use backend::{IcmpClient, IcmpSocketBackend, PingBackend, TcpConnectBackend, UdpProbeBackend};
 use crate::state::{PingKey, PingMethod, PingResult, SharedState, WorkerCommand};
 
 /// Delay between successive pings to the same target once its continuous loop
@@ -63,20 +65,25 @@ pub async fn ping_worker(rx: mpsc::UnboundedReceiver<WorkerCommand>, state: Shar
 /// ICMP pingers of that family then show; every other kind of pinger works
 /// without it.
 struct IcmpClients {
-    v4: Result<Client, String>,
-    v6: Result<Client, String>,
+    v4: Result<IcmpClient, String>,
+    v6: Result<IcmpClient, String>,
 }
 
 impl IcmpClients {
     fn open() -> Self {
         let open = |kind, name| {
+            #[cfg(target_os = "linux")]
+            if let Ok(socket) = echo_socket::EchoSocket::open(kind == ICMP::V6) {
+                return Ok(IcmpClient::Unprivileged(socket));
+            }
             Client::new(&Config::builder().kind(kind).build())
+                .map(IcmpClient::Surge)
                 .map_err(|e| format!("The system refused an {name} socket: {e}"))
         };
         Self { v4: open(ICMP::V4, "ICMP"), v6: open(ICMP::V6, "ICMPv6") }
     }
 
-    fn for_target(&self, target: IpAddr) -> Result<&Client, String> {
+    fn for_target(&self, target: IpAddr) -> Result<&IcmpClient, String> {
         let client = if target.is_ipv6() { &self.v6 } else { &self.v4 };
         client.as_ref().map_err(Clone::clone)
     }
@@ -362,6 +369,29 @@ mod tests {
         tokio::time::sleep(PING_INTERVAL + Duration::from_millis(300)).await;
         let rows = state.snapshot();
         assert_eq!((rows.len(), rows[0].attempts, rows[0].running), (1, stopped.attempts, false));
+    }
+
+    /// The first ping is still waiting for an answer when the second one is
+    /// sent.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_icmp_pinger_can_be_stopped_and_started_again_at_once() {
+        use l2_engine::veth_tests::{Cable, ip, network};
+        let net = network(8);
+        let Some(cable) = Cable::new("w", &format!("{net}.1/24"), None) else { return };
+        assert!(ip(&format!("neigh add {net}.77 lladdr 02:00:00:00:09:99 dev {}", cable.near)));
+        let state = SharedState::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(ping_worker(rx, state.clone()));
+        let command = start(format!("{net}.77").parse().unwrap(), PingMethod::Icmp { payload_size: 56 });
+        let WorkerCommand::Start(request) = &command else { unreachable!() };
+        let key = request.method.key(request.target, 0);
+        for next in [command.clone(), WorkerCommand::Stop(key), command] {
+            tx.send(next).unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let row = rows_when(&state, |r| r[0].attempts == 1).await[0].clone();
+        assert!(matches!(row.last_result, Some(PingResult::Timeout)), "{:?}", row.last_result);
     }
 
     #[tokio::test]

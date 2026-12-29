@@ -90,14 +90,14 @@ jobs:
       # virtual network: without root those tests skip themselves above. Run
       # them again as root, on the already-built test binary so nothing is
       # rebuilt as root.
-      - name: Run pcap, sniffer and L2 tests as root (Linux)
+      - name: Run pcap, sniffer, L2 and ICMP tests as root (Linux)
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           TEST_BIN=$(cargo test --locked --no-run --message-format=json \
             | jq -r 'select(.profile.test == true and .executable != null) | .executable' | head -n1)
           echo "Test binary: $TEST_BIN"
-          sudo "$TEST_BIN" pcap:: dhcp_sniffer:: l2_engine:: l2_manager::
+          sudo "$TEST_BIN" pcap:: dhcp_sniffer:: l2_engine:: l2_manager:: echo_socket:: net::tests::
 
   build:
     name: Build on ${{ matrix.os }}

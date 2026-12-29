@@ -17,6 +17,8 @@ use surge_ping::{Client, IcmpPacket, PingIdentifier, PingSequence, Pinger, Surge
 use tokio::net::{TcpSocket, UdpSocket};
 use tokio::time::timeout;
 
+#[cfg(target_os = "linux")]
+use super::echo_socket::{Answer, EchoSocket};
 use super::tls::CertReport;
 use crate::state::PingResult;
 
@@ -41,12 +43,27 @@ pub trait PingBackend: Send {
     }
 }
 
-/// ICMP backend: a single long-lived `surge_ping::Pinger` per target -
+/// The socket that the ICMP pings of an address family share.
+#[derive(Clone)]
+pub enum IcmpClient {
+    #[cfg(target_os = "linux")]
+    Unprivileged(EchoSocket),
+    /// A raw socket, or what other systems offer.
+    Surge(Client),
+}
+
+enum IcmpPinger {
+    #[cfg(target_os = "linux")]
+    Unprivileged { socket: EchoSocket, scope: u32 },
+    Surge(Pinger),
+}
+
+/// ICMP backend, one per target -
 /// one identifier for the whole continuous-ping session, incrementing
 /// sequence numbers per round, exactly what a real `ping` conversation looks
 /// like on the wire.
 pub struct IcmpSocketBackend {
-    pinger: Pinger,
+    pinger: IcmpPinger,
     /// Bytes of payload sent with every echo request - configurable (rather
     /// than fixed) so a target can be pinged with an oversized payload to
     /// probe for fragmentation/MTU issues along the path. The payload's
@@ -60,21 +77,46 @@ impl IcmpSocketBackend {
         scope: u32,
         ident: PingIdentifier,
         payload_size: usize,
-        client: Result<&Client, String>,
+        client: Result<&IcmpClient, String>,
     ) -> Result<Self, String> {
-        let mut pinger = client?.pinger(target, ident).await;
-        pinger.timeout(ICMP_TIMEOUT);
-        // The interface of a link-local IPv6 target; ignored for IPv4.
-        pinger.scope_id(scope);
+        let pinger = match client? {
+            #[cfg(target_os = "linux")]
+            IcmpClient::Unprivileged(socket) => IcmpPinger::Unprivileged { socket: socket.clone(), scope },
+            IcmpClient::Surge(client) => {
+                let mut pinger = client.pinger(target, ident).await;
+                pinger.timeout(ICMP_TIMEOUT);
+                // The interface of a link-local IPv6 target; ignored for IPv4.
+                pinger.scope_id(scope);
+                IcmpPinger::Surge(pinger)
+            }
+        };
         Ok(Self { pinger, payload_size })
     }
 }
 
 #[async_trait]
 impl PingBackend for IcmpSocketBackend {
-    async fn ping_once(&mut self, _target: IpAddr, seq: u16) -> PingResult {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    async fn ping_once(&mut self, target: IpAddr, seq: u16) -> PingResult {
         let payload = vec![0u8; self.payload_size];
-        match self.pinger.ping(PingSequence(seq), &payload).await {
+        let pinger = match &mut self.pinger {
+            #[cfg(target_os = "linux")]
+            IcmpPinger::Unprivileged { socket, scope } => {
+                return match socket.ping(target, *scope, seq, &payload, ICMP_TIMEOUT).await {
+                    Ok(Some((Answer::Reply, rtt))) => PingResult::Success(rtt),
+                    Ok(Some((Answer::Error { kind, code, from }, _))) => {
+                        let from = from.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
+                        let (short, detail) = explain_icmp_error(target.is_ipv6(), kind, code, &from);
+                        PingResult::Rejected { short, detail }
+                    }
+                    Ok(None) => PingResult::Timeout,
+                    Err(e) => PingResult::Error(e.to_string()),
+                };
+            }
+            IcmpPinger::Surge(pinger) => pinger,
+        };
+        // `target` was fixed when the pinger was made.
+        match pinger.ping(PingSequence(seq), &payload).await {
             // `surge_ping` hands back *any* ICMP message that quotes our
             // request - not just echo replies, but also destination
             // unreachable / time exceeded from a router on the path - so
@@ -102,9 +144,9 @@ pub(super) fn socket_addr(target: IpAddr, port: u16, scope: u32) -> std::net::So
 /// the ICMP error that came back instead (and who sent it - usually a
 /// router on the path, or the target itself).
 fn classify_icmp_reply(packet: &IcmpPacket) -> Option<(String, String)> {
-    let (family, ty, code, from) = match packet {
-        IcmpPacket::V4(p) => ("ICMP", p.get_icmp_type().0, p.get_icmp_code().0, p.get_source().to_string()),
-        IcmpPacket::V6(p) => ("ICMPv6", p.get_icmpv6_type().0, p.get_icmpv6_code().0, p.get_source().to_string()),
+    let (ty, code, from) = match packet {
+        IcmpPacket::V4(p) => (p.get_icmp_type().0, p.get_icmp_code().0, p.get_source().to_string()),
+        IcmpPacket::V6(p) => (p.get_icmpv6_type().0, p.get_icmpv6_code().0, p.get_source().to_string()),
     };
     let v6 = matches!(packet, IcmpPacket::V6(_));
 
@@ -112,7 +154,12 @@ fn classify_icmp_reply(packet: &IcmpPacket) -> Option<(String, String)> {
     if (!v6 && ty == 0) || (v6 && ty == 129) {
         return None;
     }
+    Some(explain_icmp_error(v6, ty, code, &from))
+}
 
+/// `(short, detail)` for an ICMP error message.
+fn explain_icmp_error(v6: bool, ty: u8, code: u8, from: &str) -> (String, String) {
+    let family = if v6 { "ICMPv6" } else { "ICMP" };
     let short: &str = if !v6 {
         match (ty, code) {
             (3, 0) => "network unreachable",
@@ -147,7 +194,7 @@ fn classify_icmp_reply(packet: &IcmpPacket) -> Option<(String, String)> {
             _ => "ICMPv6 error",
         }
     };
-    Some((short.to_owned(), format!("{family} type {ty} code {code}: {short} (from {from})")))
+    (short.to_owned(), format!("{family} type {ty} code {code}: {short} (from {from})"))
 }
 
 /// Maps an I/O error that is really "the network told us no" (an ICMP
