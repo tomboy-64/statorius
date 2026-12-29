@@ -330,6 +330,106 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::ActiveTab;
+    use crate::app::test_support::{Screen, test_app};
+    use crate::net::dhcp::DhcpOptionWire;
+
+    fn message(version: DhcpVersion, message_type: &str, at_ms: u64) -> DhcpMessageWire {
+        DhcpMessageWire {
+            captured_at_unix_ms: at_ms,
+            version,
+            xid: 0xab_cdef,
+            message_type: message_type.to_owned(),
+            client_mac: None,
+            ciaddr: None,
+            yiaddr: None,
+            siaddr: None,
+            giaddr: None,
+            vlan: None,
+            options: Vec::new(),
+            client_duid: None,
+            server_duid: None,
+            src_ip: None,
+            dst_ip: None,
+            addresses: Vec::new(),
+        }
+    }
+
+    fn dhcp_tab() -> Screen {
+        let mut t = test_app();
+        t.app.l2_status.set(L2Status::Active { detail: String::new() });
+        t.app.active_tab = ActiveTab::Dhcp;
+        Screen::new(t)
+    }
+
+    #[test]
+    fn an_exchange_opens_to_its_messages_and_options() {
+        let mut screen = dhcp_tab();
+        assert!(screen.shows("No DHCP traffic captured yet"));
+        let state = screen.app.dhcp_state.clone();
+        state.record(DhcpMessageWire {
+            client_mac: Some("02:00:00:00:00:01".to_owned()),
+            vlan: Some(20),
+            ..message(DhcpVersion::V4, "DHCPDISCOVER", 1_000)
+        });
+        state.record(DhcpMessageWire {
+            yiaddr: Some("192.0.2.50".to_owned()),
+            options: vec![DhcpOptionWire {
+                code: 51,
+                name: "IP Address Lease Time".to_owned(),
+                data_type: "duration".to_owned(),
+                value: "1 hour".to_owned(),
+            }],
+            ..message(DhcpVersion::V4, "DHCPOFFER", 2_000)
+        });
+        screen.draw();
+        let header = "DHCPv4 xid 0x00abcdef  \u{2014}  1970-01-01 00:00:01 UTC  \u{2014}  2 message(s)";
+        assert!(screen.shows(header), "{:?}", screen.texts());
+        assert!(!screen.shows("DHCPOFFER"), "closed at first");
+        screen.click(header);
+        for text in ["DHCPDISCOVER", "client 02:00:00:00:00:01", "VLAN 20", "DHCPOFFER", "yiaddr 192.0.2.50"] {
+            assert!(screen.shows(text), "{text}: {:?}", screen.texts());
+        }
+        assert!(!screen.shows("ciaddr"), "unset addresses are left out");
+        screen.click("Options (0)");
+        assert!(screen.shows("No options."));
+        screen.click("Options (1)");
+        assert!(screen.shows("IP Address Lease Time") && screen.shows("1 hour"));
+        screen.click(header);
+        assert!(!screen.shows("DHCPOFFER"));
+    }
+
+    #[test]
+    fn dhcpv6_shows_who_talked_and_what_was_assigned() {
+        let mut screen = dhcp_tab();
+        screen.app.dhcp_state.record(DhcpMessageWire {
+            src_ip: Some("fe80::1".to_owned()),
+            dst_ip: Some("ff02::1:2".to_owned()),
+            client_duid: Some("DUID-LL 1".to_owned()),
+            server_duid: Some("DUID-LL 2".to_owned()),
+            addresses: vec!["2001:db8::5".to_owned(), "2001:db8:1::/56".to_owned()],
+            ..message(DhcpVersion::V6, "REPLY", 0)
+        });
+        screen.draw();
+        screen.click("DHCPv6 xid 0xabcdef  \u{2014}  1970-01-01 00:00:00 UTC  \u{2014}  1 message(s)");
+        for text in [
+            "fe80::1 \u{2192} ff02::1:2",
+            "client DUID-LL 1",
+            "server DUID-LL 2",
+            "address 2001:db8::5",
+            "prefix 2001:db8:1::/56",
+        ] {
+            assert!(screen.shows(text), "{text}: {:?}", screen.texts());
+        }
+    }
+
+    #[test]
+    fn a_capture_that_failed_says_why() {
+        let mut screen = dhcp_tab();
+        screen.app.dhcp_state.set_sniffer_error(Some("device busy".to_owned()));
+        screen.draw();
+        assert!(screen.shows("DHCP capture isn't running: device busy"));
+    }
 
     #[test]
     fn long_values_are_wrapped_after_a_separator() {
@@ -338,5 +438,18 @@ mod tests {
         assert_eq!(wrap_text("aa:bb:cc:dd", 7), "aa:bb:\ncc:dd");
         assert_eq!(wrap_text("abcdefgh", 3), "abc\ndef\ngh");
         assert_eq!(wrap_text("\u{e4}\u{f6}\u{fc}\u{df}", 2), "\u{e4}\u{f6}\n\u{fc}\u{df}");
+    }
+
+    #[test]
+    fn capture_times_are_calendar_dates() {
+        for (secs, text) in [
+            (0, "1970-01-01 00:00:00 UTC"),
+            (951_782_399, "2000-02-28 23:59:59 UTC"),
+            (951_782_400, "2000-02-29 00:00:00 UTC"),
+            (1_798_761_599, "2026-12-31 23:59:59 UTC"),
+            (4_107_542_400, "2100-03-01 00:00:00 UTC"),
+        ] {
+            assert_eq!(format_timestamp(secs * 1000 + 999), text);
+        }
     }
 }
