@@ -111,7 +111,8 @@ pub enum L2DuplicateOutcome {
 /// ARP/NDP resolution every single round. The VLAN is part of the key because
 /// each one is its own network: the same address can be a different host
 /// there, or nobody. Shared across both address families since `IpAddr`
-/// already distinguishes them.
+/// already distinguishes them. An entry lasts until a ping that used it gets
+/// no answer; that way a replaced device or gateway is found again.
 type NeighborCache = HashMap<(Option<u16>, IpAddr), MacAddr>;
 
 /// Start the engine on its own blocking OS thread against the given
@@ -491,6 +492,8 @@ fn do_ping_v4(
             Err(_) => continue,
         }
     }
+    // Maybe another device has this address by now, so ask again next time.
+    neighbor_cache.remove(&(vlan, IpAddr::V4(resolve_target)));
     L2PingOutcome::Timeout
 }
 
@@ -607,6 +610,8 @@ fn do_ping_v6(
             Err(_) => continue,
         }
     }
+    // Maybe another device has this address by now, so ask again next time.
+    neighbor_cache.remove(&(vlan, IpAddr::V6(resolve_target)));
     L2PingOutcome::Timeout
 }
 
@@ -717,6 +722,8 @@ fn do_timestamp_ping(
             Err(_) => continue,
         }
     }
+    // Maybe another device has this address by now, so ask again next time.
+    neighbor_cache.remove(&(vlan, IpAddr::V4(resolve_target)));
     L2PingOutcome::Timeout
 }
 
@@ -1024,6 +1031,8 @@ mod veth_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const TIMEOUT: Duration = Duration::from_millis(500);
+    /// The MAC address of a device that is gone.
+    const OLD_DEVICE: MacAddr = MacAddr(2, 0, 0, 0, 9, 9);
 
     fn ip(args: &str) -> bool {
         Command::new("ip")
@@ -1136,11 +1145,23 @@ mod veth_tests {
         // The host isn't on this VLAN, although its MAC address is known.
         assert!(!succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, Some(77), 5, TIMEOUT)));
 
+        // Another device takes over the address: one ping is lost to the old
+        // MAC address, the next one finds the new device.
+        let (ns, far) = (cable.namespace.as_ref().unwrap(), &cable.far);
+        assert!(ip(&format!("-n {ns} link set {far} address 02:00:00:00:03:01")));
+        let mut ping = |ident| do_ping(&mut cap, &ctx, &mut cache, us, host, None, ident, TIMEOUT);
+        assert!(matches!(ping(6), L2PingOutcome::Timeout));
+        assert!(succeeded(ping(7)));
+        cache.insert((None, host), OLD_DEVICE);
+        let mut ping = |ident| do_timestamp_ping(&mut cap, &ctx, &mut cache, us, host, None, ident, TIMEOUT);
+        assert!(matches!(ping(8), L2PingOutcome::Timeout));
+        assert!(succeeded(ping(9)));
+
         let L2DuplicateOutcome::Duplicate { macs } = do_duplicate_check(&mut cap, &ctx, host, None, TIMEOUT)
         else {
             panic!("the host's address was reported as free")
         };
-        assert_eq!(macs.len(), 1);
+        assert_eq!(macs, ["02:00:00:00:03:01"]);
         let started = Instant::now();
         assert!(matches!(
             do_duplicate_check(&mut cap, &ctx, free, None, TIMEOUT),
@@ -1176,8 +1197,9 @@ mod veth_tests {
         while !stop.load(Ordering::Relaxed) {
             let Ok(frame) = cap.next_packet().map(|p| p.data.to_vec()) else { continue };
             let Some(link) = parse_link(&frame) else { continue };
-            // Skips what this host sent itself.
-            if !l2_frame::is_ipv6_ethertype(link.ethertype) || frame[6..12] == mac_bytes(mac) {
+            // Skips what this host sent itself and what is for another one.
+            let for_us = frame[..6] == mac_bytes(mac) || frame[..2] == [0x33, 0x33];
+            if !l2_frame::is_ipv6_ethertype(link.ethertype) || frame[6..12] == mac_bytes(mac) || !for_us {
                 continue;
             }
             let Some(ip) = parse_ipv6(&frame[link.payload_offset..]) else { continue };
@@ -1259,6 +1281,11 @@ mod veth_tests {
             assert!(succeeded(do_arp_ping(&mut cap, &ctx, us, host, vlan, TIMEOUT)));
             assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, vlan, 1, TIMEOUT)));
             assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, free, host, vlan, 2, TIMEOUT)));
+            // The address used to belong to another device.
+            cache.insert((vlan, host), OLD_DEVICE);
+            let mut ping = |ident| do_ping(&mut cap, &ctx, &mut cache, us, host, vlan, ident, TIMEOUT);
+            assert!(matches!(ping(3), L2PingOutcome::Timeout));
+            assert!(succeeded(ping(4)));
             match do_duplicate_check(&mut cap, &ctx, host, vlan, TIMEOUT) {
                 L2DuplicateOutcome::Duplicate { macs } => assert_eq!(macs, [far_mac.to_string()]),
                 other => panic!("{vlan:?}: {other:?}"),
