@@ -746,7 +746,7 @@ mod tests {
         let _endpoint = ENDPOINT.lock().await;
         let manager = start_manager(|_, endpoint| {
             #[cfg(unix)]
-            let found = std::os::unix::net::UnixStream::connect(env::temp_dir().join(format!("{endpoint}.sock"))).is_ok();
+            let found = std::os::unix::net::UnixStream::connect(endpoint).is_ok();
             #[cfg(windows)]
             let found = std::fs::File::open(format!(r"\\.\pipe\{endpoint}")).is_ok();
             Err(format!("found: {found}"))
@@ -791,6 +791,9 @@ mod tests {
                 .arg(env::current_exe().unwrap())
                 .args(["net::l2_manager::tests::helper_process", "--exact"])
                 .env(HELPER_ENDPOINT, endpoint)
+                // Like pkexec, which passes on nothing: the helper has to find
+                // the socket anyway.
+                .env("TMPDIR", "/nonexistent")
                 .stdout(Stdio::null())
                 .spawn()
                 .map(Some)

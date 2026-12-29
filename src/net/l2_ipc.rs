@@ -139,14 +139,17 @@ pub type ClientStream = tokio::net::UnixStream;
 pub type ClientStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 /// A unique-enough endpoint name for one GUI process's helper session - the
-/// PID is unique among currently-running processes, which is all we need.
+/// PID is unique among currently-running processes, which is all we need. On
+/// Unix it is the whole path of the socket: `pkexec` clears the environment, so
+/// the helper can't tell from `TMPDIR` where the GUI put it.
 pub fn endpoint_name() -> String {
-    format!("statorius-l2-{}", std::process::id())
+    let name = format!("statorius-l2-{}", std::process::id());
+    if cfg!(unix) { std::env::temp_dir().join(name + ".sock").display().to_string() } else { name }
 }
 
 #[cfg(unix)]
 fn endpoint_path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("{name}.sock"))
+    PathBuf::from(name)
 }
 
 #[cfg(windows)]
@@ -274,7 +277,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_socket_file_is_removed_once_connected() {
-        let name = format!("statorius-test-ipc-{}", std::process::id());
+        let path = std::env::temp_dir().join(format!("statorius-test-ipc-{}.sock", std::process::id()));
+        let name = path.display().to_string();
         let endpoint = Endpoint::new(&name).unwrap();
         assert!(endpoint_path(&name).exists());
         let (near, far) = tokio::join!(endpoint.accept(), connect(&name));
