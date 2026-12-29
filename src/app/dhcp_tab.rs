@@ -292,7 +292,8 @@ fn wrap_line(line: &str, width: usize) -> String {
         }
     }
     out.push_str(&current);
-    out
+    // No empty line after text that fills its last one.
+    out.trim_end_matches('\n').to_owned()
 }
 
 /// `unix_ms` -> `"YYYY-MM-DD HH:MM:SS UTC"`. No date/time crate is a
@@ -324,4 +325,18 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
     let y = if m <= 2 { y + 1 } else { y };
     (y, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_values_are_wrapped_after_a_separator() {
+        assert_eq!(wrap_text("short\nlines", 10), "short\nlines");
+        assert_eq!(wrap_text("192.0.2.1, 192.0.2.2", 12), "192.0.2.1,\n192.0.2.2");
+        assert_eq!(wrap_text("aa:bb:cc:dd", 7), "aa:bb:\ncc:dd");
+        assert_eq!(wrap_text("abcdefgh", 3), "abc\ndef\ngh");
+        assert_eq!(wrap_text("\u{e4}\u{f6}\u{fc}\u{df}", 2), "\u{e4}\u{f6}\n\u{fc}\u{df}");
+    }
 }
