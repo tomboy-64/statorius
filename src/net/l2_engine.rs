@@ -221,21 +221,9 @@ fn engine_loop(
 /// since that would mean competing with the job engine's one-at-a-time
 /// send/wait loop for reads.
 ///
-/// Matches by name first (works as-is on Linux/macOS, where `default-net`
-/// and `pcap` both report the plain OS interface name, e.g. "eth0") and
-/// falls back to matching by this interface's own IPv4 address. The
-/// fallback is what actually matters on Windows: `default-net` sets
-/// `InterfaceContext::name` from `GetAdaptersAddresses`'s `AdapterName`,
-/// which is the bare adapter GUID (e.g. "{4D36E972-...}"), while Npcap
-/// names the same device "\\Device\\NPF_{4D36E972-...}" - never equal, so a
-/// name-only match here silently failed on every Windows machine
-/// regardless of privileges. Matching by address sidesteps the naming
-/// convention entirely.
+/// See `device_of` for how the interface is found.
 pub(crate) fn open_capture(ctx: &InterfaceContext) -> Result<crate::pcap::Capture<crate::pcap::Active>, crate::pcap::Error> {
-    let target_ip = IpAddr::V4(ctx.ipv4);
-    let device = crate::pcap::Device::list()?
-        .into_iter()
-        .find(|d| d.name == ctx.name || d.addresses.iter().any(|a| a.addr == target_ip))
+    let device = device_of(ctx, crate::pcap::Device::list()?)
         .ok_or_else(|| {
             crate::pcap::Error::PcapError(format!(
                 "no pcap device found matching interface '{}' (name or address {})",
@@ -248,6 +236,25 @@ pub(crate) fn open_capture(ctx: &InterfaceContext) -> Result<crate::pcap::Captur
         .immediate_mode(true)
         .timeout(100)
         .open()
+}
+
+/// The capture device of the interface. By name first: on Linux and macOS,
+/// `default-net` and `pcap` both report the plain one, e.g. "eth0". On
+/// Windows, `default-net` reports the bare adapter GUID ("{4D36E972-...}"),
+/// and Npcap the same with a prefix ("\\Device\\NPF_{4D36E972-...}").
+///
+/// The interface's IPv4 address is only the last resort, as several devices
+/// can have the same one.
+fn device_of(ctx: &InterfaceContext, mut devices: Vec<crate::pcap::Device>) -> Option<crate::pcap::Device> {
+    let npcap_name = format!("\\Device\\NPF_{}", ctx.name);
+    let position = devices
+        .iter()
+        .position(|d| d.name == ctx.name || d.name.eq_ignore_ascii_case(&npcap_name))
+        .or_else(|| {
+            let has_address = |d: &crate::pcap::Device| d.addresses.iter().any(|a| a.addr == IpAddr::V4(ctx.ipv4));
+            devices.iter().position(has_address)
+        })?;
+    Some(devices.swap_remove(position))
 }
 
 /// Read captured frames for up to `deadline`, calling `on_frame` for each -
@@ -982,6 +989,36 @@ fn do_duplicate_check_v6(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_name_decides_which_interface_is_opened() {
+        let device = |name: &str, ipv4: &str| crate::pcap::Device {
+            name: name.to_owned(),
+            description: None,
+            addresses: vec![crate::pcap::Address { addr: ipv4.parse().unwrap() }],
+            flags: Default::default(),
+        };
+        let found = |name: &str, devices: Vec<crate::pcap::Device>| {
+            let ctx = InterfaceContext {
+                name: name.to_owned(),
+                mac: BROADCAST_MAC,
+                ipv4: Ipv4Addr::new(10, 0, 0, 1),
+                prefix_len: 24,
+                gateway: None,
+                ipv6: Vec::new(),
+                ipv6_gateway: None,
+            };
+            device_of(&ctx, devices).map(|d| d.name)
+        };
+        // Another interface with the same address comes first.
+        assert_eq!(found("eth0", vec![device("br0", "10.0.0.1"), device("eth0", "10.0.0.1")]).unwrap(), "eth0");
+        let npcap = r"\Device\NPF_{4D36E972}";
+        let devices = vec![device(r"\Device\NPF_{1}", "10.0.0.1"), device(npcap, "10.0.0.1")];
+        assert_eq!(found("{4D36E972}", devices).unwrap(), npcap);
+        let devices = vec![device("a", "10.0.0.2"), device("b", "10.0.0.1")];
+        assert_eq!(found("renamed", devices).unwrap(), "b");
+        assert_eq!(found("eth0", vec![device("a", "10.0.0.2")]), None);
+    }
 
     /// The loopback interface as an engine context; `None` (test skipped)
     /// without libpcap or raw-socket privileges.

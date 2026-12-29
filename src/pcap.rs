@@ -221,7 +221,7 @@ fn api() -> Result<&'static Api, Error> {
 const PCAP_IF_LOOPBACK: c_uint = 0x1;
 const ERRBUF_SIZE: usize = 256;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct IfFlags(c_uint);
 
 impl IfFlags {
