@@ -82,8 +82,7 @@ impl InterfaceContext {
     /// Whether `target` is on the same subnet as us (and so should be
     /// ARP-resolved directly, rather than routed via the gateway's MAC).
     pub fn is_on_link(&self, target: Ipv4Addr) -> bool {
-        let mask = u32::MAX.checked_shl(32 - u32::from(self.prefix_len.min(32))).unwrap_or(0);
-        (u32::from(self.ipv4) & mask) == (u32::from(target) & mask)
+        same_network_v4((self.ipv4, self.prefix_len), target)
     }
 
     /// Same idea as `is_on_link`, for IPv6. An interface usually has several
@@ -105,7 +104,12 @@ impl InterfaceContext {
     }
 }
 
-fn same_network_v6((ours, prefix_len): (Ipv6Addr, u8), other: Ipv6Addr) -> bool {
+pub fn same_network_v4((ours, prefix_len): (Ipv4Addr, u8), other: Ipv4Addr) -> bool {
+    let mask = u32::MAX.checked_shl(32 - u32::from(prefix_len.min(32))).unwrap_or(0);
+    (u32::from(ours) & mask) == (u32::from(other) & mask)
+}
+
+pub fn same_network_v6((ours, prefix_len): (Ipv6Addr, u8), other: Ipv6Addr) -> bool {
     let mask = u128::MAX.checked_shl(128 - u32::from(prefix_len.min(128))).unwrap_or(0);
     (u128::from(ours) & mask) == (u128::from(other) & mask)
 }

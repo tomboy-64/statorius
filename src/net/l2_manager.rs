@@ -71,6 +71,7 @@ pub enum L2JobRequest {
     Ping {
         source_ip: IpAddr,
         target: IpAddr,
+        prefix_len: u8,
         vlan: Option<u16>,
         timeout: Duration,
         respond_to: oneshot::Sender<L2PingOutcomeWire>,
@@ -89,6 +90,7 @@ pub enum L2JobRequest {
     TimestampPing {
         source_ip: IpAddr,
         target: IpAddr,
+        prefix_len: u8,
         vlan: Option<u16>,
         timeout: Duration,
         respond_to: oneshot::Sender<L2PingOutcomeWire>,
@@ -127,6 +129,7 @@ impl L2JobRequest {
             L2JobRequest::Ping {
                 source_ip,
                 target,
+                prefix_len,
                 vlan,
                 timeout,
                 respond_to,
@@ -135,6 +138,7 @@ impl L2JobRequest {
                     id,
                     source_ip,
                     target,
+                    prefix_len,
                     vlan,
                     timeout_ms: timeout.as_millis() as u32,
                 },
@@ -164,6 +168,7 @@ impl L2JobRequest {
             L2JobRequest::TimestampPing {
                 source_ip,
                 target,
+                prefix_len,
                 vlan,
                 timeout,
                 respond_to,
@@ -172,6 +177,7 @@ impl L2JobRequest {
                     id,
                     source_ip,
                     target,
+                    prefix_len,
                     vlan,
                     timeout_ms: timeout.as_millis() as u32,
                 },
@@ -600,6 +606,7 @@ mod tests {
             let job = L2JobRequest::Ping {
                 source_ip: "10.0.0.1".parse().unwrap(),
                 target: "10.0.0.2".parse().unwrap(),
+                prefix_len: 24,
                 vlan: Some(5),
                 timeout: Duration::from_millis(250),
                 respond_to,
@@ -670,7 +677,7 @@ mod tests {
             (manager.ping().await, manager.ping().await, manager.check_duplicate().await);
         let mut ids = Vec::new();
         for _ in 0..2 {
-            let Some(L2Message::PingRequest { id, vlan: Some(5), timeout_ms: 250, .. }) =
+            let Some(L2Message::PingRequest { id, prefix_len: 24, vlan: Some(5), timeout_ms: 250, .. }) =
                 helper.receive().await
             else {
                 panic!("not the ping that was asked for")
@@ -810,13 +817,13 @@ mod tests {
         type Job = fn(IpAddr, IpAddr, Duration, oneshot::Sender<L2PingOutcomeWire>) -> L2JobRequest;
         let jobs: [Job; 3] = [
             |source_ip, target, timeout, respond_to| {
-                L2JobRequest::Ping { source_ip, target, vlan: None, timeout, respond_to }
+                L2JobRequest::Ping { source_ip, target, prefix_len: 24, vlan: None, timeout, respond_to }
             },
             |source_ip, target, timeout, respond_to| {
                 L2JobRequest::ArpPing { source_ip, target, vlan: None, timeout, respond_to }
             },
             |source_ip, target, timeout, respond_to| {
-                L2JobRequest::TimestampPing { source_ip, target, vlan: None, timeout, respond_to }
+                L2JobRequest::TimestampPing { source_ip, target, prefix_len: 24, vlan: None, timeout, respond_to }
             },
         ];
         for (n, job) in jobs.into_iter().enumerate() {

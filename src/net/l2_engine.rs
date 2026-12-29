@@ -16,7 +16,7 @@
 //! address-availability probes (RFC 5227 ARP Probe for V4, RFC 4862
 //! Duplicate Address Detection for V6) - both of which use an *unspecified*
 //! sender address, distinct from the normal "I'm already using this
-//! address" resolution request `resolve_mac` sends when actually routing a
+//! address" resolution request `resolve_mac_v4` sends when actually routing a
 //! ping.
 //!
 //! `L2Job` is the extension point for scan methods: each variant (e.g.
@@ -52,10 +52,13 @@ use super::l2_frame::{
 pub enum L2Job {
     /// Ping `target`, using `source_ip` as the packet's source address (the
     /// address the user intends to send *from* - not necessarily this
-    /// interface's own configured address).
+    /// interface's own configured address). `prefix_len` is the size of the
+    /// target's network, which decides whether `target` is asked directly or
+    /// through the gateway - see `next_hop_v4`.
     Ping {
         source_ip: IpAddr,
         target: IpAddr,
+        prefix_len: u8,
         vlan: Option<u16>,
         timeout: Duration,
         respond_to: oneshot::Sender<L2PingOutcome>,
@@ -77,6 +80,7 @@ pub enum L2Job {
     TimestampPing {
         source_ip: IpAddr,
         target: IpAddr,
+        prefix_len: u8,
         vlan: Option<u16>,
         timeout: Duration,
         respond_to: oneshot::Sender<L2PingOutcome>,
@@ -153,6 +157,7 @@ fn engine_loop(
             L2Job::Ping {
                 source_ip,
                 target,
+                prefix_len,
                 vlan,
                 timeout,
                 respond_to,
@@ -165,6 +170,7 @@ fn engine_loop(
                     &mut neighbor_cache,
                     source_ip,
                     target,
+                    prefix_len,
                     vlan,
                     ident,
                     timeout,
@@ -184,6 +190,7 @@ fn engine_loop(
             L2Job::TimestampPing {
                 source_ip,
                 target,
+                prefix_len,
                 vlan,
                 timeout,
                 respond_to,
@@ -196,6 +203,7 @@ fn engine_loop(
                     &mut neighbor_cache,
                     source_ip,
                     target,
+                    prefix_len,
                     vlan,
                     ident,
                     timeout,
@@ -280,45 +288,74 @@ fn read_until<T>(
     None
 }
 
-/// Resolve `target`'s MAC (checking the cache first), dispatching to ARP
-/// (V4) or NDP (V6). Takes the *first* reply - used for actually routing a
+/// Whose MAC address a packet from `source_ip` to `target` needs, and the
+/// address to ask for it with.
+///
+/// Sender and target reach each other directly if they are in the same network,
+/// which `prefix_len` gives the size of. That need not be the interface's own
+/// network, for example on another VLAN; the hosts there may only answer
+/// questions from it, so `source_ip` asks. Otherwise the interface's own
+/// configuration decides whether to go through the gateway.
+fn next_hop_v4(
+    ctx: &InterfaceContext,
+    source_ip: Ipv4Addr,
+    target: Ipv4Addr,
+    prefix_len: u8,
+) -> Result<(Ipv4Addr, Ipv4Addr), String> {
+    if ctx.is_on_link(target) {
+        Ok((target, ctx.ipv4))
+    } else if l2_frame::same_network_v4((source_ip, prefix_len), target) {
+        Ok((target, source_ip))
+    } else {
+        let gateway = ctx.gateway.ok_or("Target is off-link and no default IPv4 gateway is known")?;
+        Ok((gateway, ctx.ipv4))
+    }
+}
+
+/// `next_hop_v4` for IPv6.
+fn next_hop_v6(
+    ctx: &InterfaceContext,
+    source_ip: Ipv6Addr,
+    target: Ipv6Addr,
+    prefix_len: u8,
+) -> Result<(Ipv6Addr, Ipv6Addr), String> {
+    let hop = if ctx.is_on_link_v6(target) {
+        target
+    } else if l2_frame::same_network_v6((source_ip, prefix_len), target) {
+        return Ok((target, source_ip));
+    } else {
+        ctx.ipv6_gateway.ok_or("Target is off-link and no default IPv6 gateway is known")?
+    };
+    let asker = ctx.ipv6_towards(hop).ok_or("This interface has no IPv6 address configured")?;
+    Ok((hop, asker))
+}
+
+/// Resolve `target`'s MAC with ARP (checking the cache first), asking as
+/// `asker`. Takes the *first* reply - used for actually routing a
 /// ping (a genuine "I'm here, who are you" exchange), as opposed to
 /// `do_duplicate_check`, which uses an unspecified sender and deliberately
 /// keeps listening for more than one reply.
-fn resolve_mac(
-    cap: &mut crate::pcap::Capture<crate::pcap::Active>,
-    ctx: &InterfaceContext,
-    cache: &mut NeighborCache,
-    target: IpAddr,
-    vlan: Option<u16>,
-    timeout: Duration,
-) -> Result<MacAddr, String> {
-    if let Some(mac) = cache.get(&(vlan, target)) {
-        return Ok(*mac);
-    }
-
-    let mac = match target {
-        IpAddr::V4(target_v4) => resolve_mac_v4(cap, ctx, target_v4, vlan, timeout)?,
-        IpAddr::V6(target_v6) => resolve_mac_v6(cap, ctx, target_v6, vlan, timeout)?,
-    };
-    cache.insert((vlan, target), mac);
-    Ok(mac)
-}
-
 fn resolve_mac_v4(
     cap: &mut crate::pcap::Capture<crate::pcap::Active>,
     ctx: &InterfaceContext,
+    cache: &mut NeighborCache,
+    asker: Ipv4Addr,
     target: Ipv4Addr,
     vlan: Option<u16>,
     timeout: Duration,
 ) -> Result<MacAddr, String> {
-    let arp_payload = build_arp_request(ctx.mac, ctx.ipv4, target);
+    let key = (vlan, IpAddr::V4(target));
+    if let Some(mac) = cache.get(&key) {
+        return Ok(*mac);
+    }
+
+    let arp_payload = build_arp_request(ctx.mac, asker, target);
     let frame = build_ethernet_frame(BROADCAST_MAC, ctx.mac, vlan, 0x0806, &arp_payload);
     cap.sendpacket(frame)
         .map_err(|e| format!("Failed to send ARP request: {e}"))?;
 
     let deadline = Instant::now() + timeout;
-    read_until(cap, deadline, |data| {
+    let mac = read_until(cap, deadline, |data| {
         let link = parse_link(data)?;
         if link.vlan != vlan || !l2_frame::is_arp_ethertype(link.ethertype) {
             return None;
@@ -326,26 +363,32 @@ fn resolve_mac_v4(
         let (sender_ip, sender_mac) = parse_arp_reply(&data[link.payload_offset..])?;
         (sender_ip == target).then_some(sender_mac)
     })
-        .ok_or_else(|| format!("ARP resolution for {target} timed out"))
+        .ok_or_else(|| format!("ARP resolution for {target} timed out"))?;
+    cache.insert(key, mac);
+    Ok(mac)
 }
 
+/// `resolve_mac_v4` for IPv6, with NDP.
 fn resolve_mac_v6(
     cap: &mut crate::pcap::Capture<crate::pcap::Active>,
     ctx: &InterfaceContext,
+    cache: &mut NeighborCache,
+    asker: Ipv6Addr,
     target: Ipv6Addr,
     vlan: Option<u16>,
     timeout: Duration,
 ) -> Result<MacAddr, String> {
-    let Some(our_ipv6) = ctx.ipv6_towards(target) else {
-        return Err("This interface has no IPv6 address configured".to_owned());
-    };
+    let key = (vlan, IpAddr::V6(target));
+    if let Some(mac) = cache.get(&key) {
+        return Ok(*mac);
+    }
 
     let solicited_node = solicited_node_multicast(target);
     let dst_mac = multicast_mac_for_ipv6(solicited_node);
 
-    let ns_payload = build_neighbor_solicitation(ctx.mac, our_ipv6, target);
+    let ns_payload = build_neighbor_solicitation(ctx.mac, asker, target);
     let ip_packet = build_ipv6_packet(
-        our_ipv6,
+        asker,
         solicited_node,
         l2_frame::icmpv6_protocol(),
         l2_frame::ndp_hop_limit(),
@@ -356,7 +399,7 @@ fn resolve_mac_v6(
         .map_err(|e| format!("Failed to send Neighbor Solicitation: {e}"))?;
 
     let deadline = Instant::now() + timeout;
-    read_until(cap, deadline, |data| {
+    let mac = read_until(cap, deadline, |data| {
         let link = parse_link(data)?;
         if link.vlan != vlan || !l2_frame::is_ipv6_ethertype(link.ethertype) {
             return None;
@@ -372,7 +415,9 @@ fn resolve_mac_v6(
         }
         mac
     })
-        .ok_or_else(|| format!("Neighbor resolution for {target} timed out"))
+        .ok_or_else(|| format!("Neighbor resolution for {target} timed out"))?;
+    cache.insert(key, mac);
+    Ok(mac)
 }
 
 fn do_ping(
@@ -381,16 +426,17 @@ fn do_ping(
     neighbor_cache: &mut NeighborCache,
     source_ip: IpAddr,
     target: IpAddr,
+    prefix_len: u8,
     vlan: Option<u16>,
     identifier: u16,
     timeout: Duration,
 ) -> L2PingOutcome {
     match (source_ip, target) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            do_ping_v4(cap, ctx, neighbor_cache, src, dst, vlan, identifier, timeout)
+            do_ping_v4(cap, ctx, neighbor_cache, src, dst, prefix_len, vlan, identifier, timeout)
         }
         (IpAddr::V6(src), IpAddr::V6(dst)) => {
-            do_ping_v6(cap, ctx, neighbor_cache, src, dst, vlan, identifier, timeout)
+            do_ping_v6(cap, ctx, neighbor_cache, src, dst, prefix_len, vlan, identifier, timeout)
         }
         _ => L2PingOutcome::Error(
             "Source IP and target IP must be the same address family".to_owned(),
@@ -404,27 +450,16 @@ fn do_ping_v4(
     neighbor_cache: &mut NeighborCache,
     source_ip: Ipv4Addr,
     target: Ipv4Addr,
+    prefix_len: u8,
     vlan: Option<u16>,
     identifier: u16,
     timeout: Duration,
 ) -> L2PingOutcome {
-    // On-link-ness is about the interface's *actual* physical attachment to
-    // a subnet, so this stays based on `ctx`'s real configuration - not
-    // `source_ip`, which may be a candidate address that isn't really ours.
-    let resolve_target = if ctx.is_on_link(target) {
-        target
-    } else {
-        match ctx.gateway {
-            Some(gw) => gw,
-            None => {
-                return L2PingOutcome::Error(
-                    "Target is off-link and no default IPv4 gateway is known".to_owned(),
-                );
-            }
-        }
+    let (resolve_target, asker) = match next_hop_v4(ctx, source_ip, target, prefix_len) {
+        Ok(hop) => hop,
+        Err(e) => return L2PingOutcome::Error(e),
     };
-
-    let dst_mac = match resolve_mac(cap, ctx, neighbor_cache, IpAddr::V4(resolve_target), vlan, timeout) {
+    let dst_mac = match resolve_mac_v4(cap, ctx, neighbor_cache, asker, resolve_target, vlan, timeout) {
         Ok(mac) => mac,
         Err(e) => return L2PingOutcome::Error(e),
     };
@@ -510,28 +545,16 @@ fn do_ping_v6(
     neighbor_cache: &mut NeighborCache,
     source_ip: Ipv6Addr,
     target: Ipv6Addr,
+    prefix_len: u8,
     vlan: Option<u16>,
     identifier: u16,
     timeout: Duration,
 ) -> L2PingOutcome {
-    // Same reasoning as v4: on-link-ness is about `ctx`'s real attachment,
-    // not the (possibly-candidate) `source_ip`. If this interface has no
-    // IPv6 configured at all, the gateway-or-error path below or
-    // `resolve_mac_v6` says so - no separate check needed up front here.
-    let resolve_target = if ctx.is_on_link_v6(target) {
-        target
-    } else {
-        match ctx.ipv6_gateway {
-            Some(gw) => gw,
-            None => {
-                return L2PingOutcome::Error(
-                    "Target is off-link and no default IPv6 gateway is known".to_owned(),
-                );
-            }
-        }
+    let (resolve_target, asker) = match next_hop_v6(ctx, source_ip, target, prefix_len) {
+        Ok(hop) => hop,
+        Err(e) => return L2PingOutcome::Error(e),
     };
-
-    let dst_mac = match resolve_mac(cap, ctx, neighbor_cache, IpAddr::V6(resolve_target), vlan, timeout) {
+    let dst_mac = match resolve_mac_v6(cap, ctx, neighbor_cache, asker, resolve_target, vlan, timeout) {
         Ok(mac) => mac,
         Err(e) => return L2PingOutcome::Error(e),
     };
@@ -637,6 +660,7 @@ fn do_timestamp_ping(
     neighbor_cache: &mut NeighborCache,
     source_ip: IpAddr,
     target: IpAddr,
+    prefix_len: u8,
     vlan: Option<u16>,
     identifier: u16,
     timeout: Duration,
@@ -647,20 +671,11 @@ fn do_timestamp_ping(
         );
     };
 
-    let resolve_target = if ctx.is_on_link(target) {
-        target
-    } else {
-        match ctx.gateway {
-            Some(gw) => gw,
-            None => {
-                return L2PingOutcome::Error(
-                    "Target is off-link and no default IPv4 gateway is known".to_owned(),
-                );
-            }
-        }
+    let (resolve_target, asker) = match next_hop_v4(ctx, source_ip, target, prefix_len) {
+        Ok(hop) => hop,
+        Err(e) => return L2PingOutcome::Error(e),
     };
-
-    let dst_mac = match resolve_mac(cap, ctx, neighbor_cache, IpAddr::V4(resolve_target), vlan, timeout) {
+    let dst_mac = match resolve_mac_v4(cap, ctx, neighbor_cache, asker, resolve_target, vlan, timeout) {
         Ok(mac) => mac,
         Err(e) => return L2PingOutcome::Error(e),
     };
@@ -1043,11 +1058,12 @@ mod tests {
     #[test]
     fn a_mac_address_is_only_reused_within_its_vlan() {
         let Some((ctx, mut cap)) = loopback() else { return };
-        let target: IpAddr = "127.1.2.3".parse().unwrap();
+        let target = Ipv4Addr::new(127, 1, 2, 3);
         let mac = MacAddr::new(2, 0, 0, 0, 0, 9);
-        let mut cache = NeighborCache::from([((Some(10), target), mac)]);
+        let mut cache = NeighborCache::from([((Some(10), IpAddr::V4(target)), mac)]);
+        let us = ctx.ipv4;
         let mut resolve =
-            |vlan| resolve_mac(&mut cap, &ctx, &mut cache, target, vlan, Duration::from_millis(200));
+            |vlan| resolve_mac_v4(&mut cap, &ctx, &mut cache, us, target, vlan, Duration::from_millis(200));
         assert_eq!(resolve(Some(10)), Ok(mac));
         assert!(resolve(Some(20)).is_err());
         assert!(resolve(None).is_err());
@@ -1066,6 +1082,8 @@ pub(super) mod veth_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const TIMEOUT: Duration = Duration::from_millis(500);
+    /// The mask of the targets, which are in the interface's own network.
+    const PREFIX: u8 = 24;
     /// The MAC address of a device that is gone.
     const OLD_DEVICE: MacAddr = MacAddr(2, 0, 0, 0, 9, 9);
 
@@ -1165,29 +1183,29 @@ pub(super) mod veth_tests {
         let addr = |last: u8| format!("{net}.{last}").parse::<IpAddr>().unwrap();
         let (us, host, free) = (addr(1), addr(2), addr(99));
 
-        assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, None, 1, TIMEOUT)));
-        assert!(succeeded(do_timestamp_ping(&mut cap, &ctx, &mut cache, us, host, None, 2, TIMEOUT)));
+        assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, 1, TIMEOUT)));
+        assert!(succeeded(do_timestamp_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, 2, TIMEOUT)));
         assert!(succeeded(do_arp_ping(&mut cap, &ctx, us, host, None, TIMEOUT)));
         // The host has to find the way back to an address nobody has.
-        assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, free, host, None, 3, TIMEOUT)));
+        assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, free, host, PREFIX, None, 3, TIMEOUT)));
 
         assert!(matches!(do_arp_ping(&mut cap, &ctx, us, free, None, TIMEOUT), L2PingOutcome::Timeout));
         assert!(matches!(
-            do_ping(&mut cap, &ctx, &mut cache, us, free, None, 4, TIMEOUT),
+            do_ping(&mut cap, &ctx, &mut cache, us, free, PREFIX, None, 4, TIMEOUT),
             L2PingOutcome::Error(e) if e.contains("timed out")
         ));
         // The host isn't on this VLAN, although its MAC address is known.
-        assert!(!succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, Some(77), 5, TIMEOUT)));
+        assert!(!succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, Some(77), 5, TIMEOUT)));
 
         // Another device takes over the address: one ping is lost to the old
         // MAC address, the next one finds the new device.
         let (ns, far) = (cable.namespace.as_ref().unwrap(), &cable.far);
         assert!(ip(&format!("-n {ns} link set {far} address 02:00:00:00:03:01")));
-        let mut ping = |ident| do_ping(&mut cap, &ctx, &mut cache, us, host, None, ident, TIMEOUT);
+        let mut ping = |ident| do_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, ident, TIMEOUT);
         assert!(matches!(ping(6), L2PingOutcome::Timeout));
         assert!(succeeded(ping(7)));
         cache.insert((None, host), OLD_DEVICE);
-        let mut ping = |ident| do_timestamp_ping(&mut cap, &ctx, &mut cache, us, host, None, ident, TIMEOUT);
+        let mut ping = |ident| do_timestamp_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, ident, TIMEOUT);
         assert!(matches!(ping(8), L2PingOutcome::Timeout));
         assert!(succeeded(ping(9)));
 
@@ -1213,12 +1231,35 @@ pub(super) mod veth_tests {
         let mut cache = NeighborCache::new();
         let (v4, v6): (IpAddr, IpAddr) = (us.parse().unwrap(), "2001:db8::1".parse().unwrap());
         let far_away: IpAddr = "192.0.2.1".parse().unwrap();
-        let mut ping = |from, to| do_ping(&mut cap, &ctx, &mut cache, from, to, None, 1, TIMEOUT);
+        let mut ping = |from, to| do_ping(&mut cap, &ctx, &mut cache, from, to, PREFIX, None, 1, TIMEOUT);
         assert!(matches!(ping(v4, far_away), L2PingOutcome::Error(e) if e.contains("gateway")));
         assert!(matches!(ping(v4, v6), L2PingOutcome::Error(e) if e.contains("same address family")));
         assert!(matches!(
-            do_timestamp_ping(&mut cap, &ctx, &mut cache, v6, v6, None, 1, TIMEOUT),
+            do_timestamp_ping(&mut cap, &ctx, &mut cache, v6, v6, PREFIX, None, 1, TIMEOUT),
             L2PingOutcome::Error(e) if e.contains("IPv6")
+        ));
+    }
+
+    #[test]
+    fn hosts_of_another_network_on_the_same_cable_are_reached() {
+        let near = format!("{}.1", network(4));
+        let Some(cable) = Cable::new("d", &format!("{near}/24"), Some("10.232.0.2/24")) else { return };
+        let ns = cable.namespace.as_ref().unwrap();
+        // Refuses questions from addresses outside of its own network.
+        let strict = format!("net.ipv4.conf.{}.arp_ignore=2", cable.far);
+        assert!(ip(&format!("netns exec {ns} sysctl -qw {strict}")));
+        let ctx = cable.context(&near);
+        let mut cap = open_capture(&ctx).unwrap();
+        let mut cache = NeighborCache::new();
+        let (us, host): (IpAddr, IpAddr) = ("10.232.0.1".parse().unwrap(), "10.232.0.2".parse().unwrap());
+        assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, 24, None, 1, TIMEOUT)));
+        cache.clear();
+        assert!(succeeded(do_timestamp_ping(&mut cap, &ctx, &mut cache, us, host, 24, None, 2, TIMEOUT)));
+        // The mask says that they are in different networks.
+        cache.clear();
+        assert!(matches!(
+            do_ping(&mut cap, &ctx, &mut cache, us, host, 32, None, 3, TIMEOUT),
+            L2PingOutcome::Error(e) if e.contains("gateway")
         ));
     }
 
@@ -1318,11 +1359,11 @@ pub(super) mod veth_tests {
         let (us, free) = (addr("2001:db8::1"), addr("2001:db8::99"));
         for vlan in [None, Some(10)] {
             assert!(succeeded(do_arp_ping(&mut cap, &ctx, us, host, vlan, TIMEOUT)));
-            assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, vlan, 1, TIMEOUT)));
-            assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, free, host, vlan, 2, TIMEOUT)));
+            assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, 64, vlan, 1, TIMEOUT)));
+            assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, free, host, 64, vlan, 2, TIMEOUT)));
             // The address used to belong to another device.
             cache.insert((vlan, host), OLD_DEVICE);
-            let mut ping = |ident| do_ping(&mut cap, &ctx, &mut cache, us, host, vlan, ident, TIMEOUT);
+            let mut ping = |ident| do_ping(&mut cap, &ctx, &mut cache, us, host, 64, vlan, ident, TIMEOUT);
             assert!(matches!(ping(3), L2PingOutcome::Timeout));
             assert!(succeeded(ping(4)));
             match do_duplicate_check(&mut cap, &ctx, host, vlan, TIMEOUT) {
@@ -1335,12 +1376,12 @@ pub(super) mod veth_tests {
             ));
         }
         let (link_local_us, far_away) = (addr("fe80::1"), addr(BEHIND_ROUTER));
-        let ping = do_ping(&mut cap, &ctx, &mut cache, link_local_us, link_local_host, None, 5, TIMEOUT);
+        let ping = do_ping(&mut cap, &ctx, &mut cache, link_local_us, link_local_host, 64, None, 5, TIMEOUT);
         assert!(succeeded(ping));
-        let ping = do_ping(&mut cap, &ctx, &mut cache, us, far_away, None, 6, TIMEOUT);
+        let ping = do_ping(&mut cap, &ctx, &mut cache, us, far_away, 64, None, 6, TIMEOUT);
         assert!(matches!(ping, L2PingOutcome::Error(e) if e.contains("gateway")));
         ctx.ipv6_gateway = Some(HOST_IPV6[1].parse().unwrap());
-        assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, far_away, None, 7, TIMEOUT)));
+        assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, far_away, 64, None, 7, TIMEOUT)));
         stop.store(true, Ordering::Relaxed);
         far_host.join().unwrap();
     }

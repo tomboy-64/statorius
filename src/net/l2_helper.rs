@@ -127,6 +127,7 @@ async fn serve<R, W>(
                         id,
                         source_ip,
                         target,
+                        prefix_len,
                         vlan,
                         timeout_ms,
                     })) => {
@@ -134,6 +135,7 @@ async fn serve<R, W>(
                 let job = L2Job::Ping {
                     source_ip,
                     target,
+                    prefix_len,
                     vlan,
                     timeout: std::time::Duration::from_millis(timeout_ms as u64),
                     respond_to: tx,
@@ -195,6 +197,7 @@ async fn serve<R, W>(
                         id,
                         source_ip,
                         target,
+                        prefix_len,
                         vlan,
                         timeout_ms,
                     })) => {
@@ -202,6 +205,7 @@ async fn serve<R, W>(
                 let job = L2Job::TimestampPing {
                     source_ip,
                     target,
+                    prefix_len,
                     vlan,
                     timeout: std::time::Duration::from_millis(timeout_ms as u64),
                     respond_to: tx,

@@ -266,6 +266,7 @@ pub async fn l2_pinger_worker(
                     run_rounds(
                         source_ip,
                         target,
+                        prefix_len,
                         vlan,
                         timeout,
                         method,
@@ -299,6 +300,7 @@ pub async fn l2_pinger_worker(
 async fn run_rounds(
     source_ip: IpAddr,
     target: IpAddr,
+    prefix_len: u8,
     vlan: Option<u16>,
     timeout: Duration,
     method: L2PingMethod,
@@ -346,10 +348,10 @@ async fn run_rounds(
         // a bare ARP/NDP exchange, depending on `method`.
         state.set_phase(key, L2Phase::InFlight);
         let outcome = match method {
-            L2PingMethod::Icmp => do_ping(&job_tx, source_ip, target, vlan, timeout).await,
+            L2PingMethod::Icmp => do_ping(&job_tx, source_ip, target, prefix_len, vlan, timeout).await,
             L2PingMethod::ArpNdp => do_arp_ping(&job_tx, source_ip, target, vlan, timeout).await,
             L2PingMethod::Timestamp => {
-                do_timestamp_ping(&job_tx, source_ip, target, vlan, timeout).await
+                do_timestamp_ping(&job_tx, source_ip, target, prefix_len, vlan, timeout).await
             }
         };
 
@@ -408,6 +410,7 @@ async fn do_ping(
     job_tx: &mpsc::Sender<L2JobRequest>,
     source_ip: IpAddr,
     target: IpAddr,
+    prefix_len: u8,
     vlan: Option<u16>,
     timeout: Duration,
 ) -> L2PingOutcomeWire {
@@ -416,6 +419,7 @@ async fn do_ping(
         .send(L2JobRequest::Ping {
             source_ip,
             target,
+            prefix_len,
             vlan,
             timeout,
             respond_to: tx,
@@ -458,6 +462,7 @@ async fn do_timestamp_ping(
     job_tx: &mpsc::Sender<L2JobRequest>,
     source_ip: IpAddr,
     target: IpAddr,
+    prefix_len: u8,
     vlan: Option<u16>,
     timeout: Duration,
 ) -> L2PingOutcomeWire {
@@ -466,6 +471,7 @@ async fn do_timestamp_ping(
         .send(L2JobRequest::TimestampPing {
             source_ip,
             target,
+            prefix_len,
             vlan,
             timeout,
             respond_to: tx,
@@ -584,9 +590,9 @@ mod tests {
             // An inconclusive check doesn't hold up the ping.
             answer_check(&mut jobs, L2DuplicateOutcomeWire::Error(String::new())).await;
             let (asked, respond_to) = match jobs.recv().await {
-                Some(L2JobRequest::Ping { respond_to, .. }) => (L2PingMethod::Icmp, respond_to),
+                Some(L2JobRequest::Ping { prefix_len: 24, respond_to, .. }) => (L2PingMethod::Icmp, respond_to),
                 Some(L2JobRequest::ArpPing { respond_to, .. }) => (L2PingMethod::ArpNdp, respond_to),
-                Some(L2JobRequest::TimestampPing { respond_to, .. }) => (L2PingMethod::Timestamp, respond_to),
+                Some(L2JobRequest::TimestampPing { prefix_len: 24, respond_to, .. }) => (L2PingMethod::Timestamp, respond_to),
                 _ => panic!("no ping"),
             };
             assert_eq!(asked, method);

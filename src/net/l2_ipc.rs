@@ -31,11 +31,13 @@ pub enum L2Message {
 
     /// GUI -> Helper: perform one ICMP-over-L2 echo, from `source_ip` to
     /// `target` - `source_ip` is the address the user intends to send from,
-    /// not necessarily this interface's own configured address.
+    /// not necessarily this interface's own configured address, and
+    /// `prefix_len` the size of the target's network.
     PingRequest {
         id: u64,
         source_ip: IpAddr,
         target: IpAddr,
+        prefix_len: u8,
         vlan: Option<u16>,
         timeout_ms: u32,
     },
@@ -69,6 +71,7 @@ pub enum L2Message {
         id: u64,
         source_ip: IpAddr,
         target: IpAddr,
+        prefix_len: u8,
         vlan: Option<u16>,
         timeout_ms: u32,
     },
@@ -313,6 +316,7 @@ mod tests {
                 id: u64::MAX,
                 source_ip: ip("10.0.0.1"),
                 target: ip("10.0.0.2"),
+                prefix_len: 24,
                 vlan: Some(7),
                 timeout_ms: 1000,
             },
