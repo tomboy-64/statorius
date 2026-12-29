@@ -2,8 +2,10 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use eframe::egui;
 
-use crate::net::dns_history::{DnsHistory, Entry, Outcome, MAX_ENTRIES, MAX_OUTCOMES};
+use crate::net::dns_history::{DnsHistory, Outcome};
 use crate::net::dns_ping::{AnswerContent, DnsReply};
+use crate::net::history::{Entry, History, HttpHistory, HttpOutcome, MAX_ENTRIES, MAX_OUTCOMES};
+use crate::net::tls::{format_time, CertReport};
 use crate::state::PingResult;
 
 use super::dns_tab::render_dns_answer;
@@ -57,12 +59,19 @@ pub(super) fn render_last_indicator(ui: &mut egui::Ui, last_result: &Option<Ping
 
 /// Ping-tab variant of the "last" indicator for pingers that expect a code
 /// (HTTP, DNS): a failure's reason is followed by `none` in the place of the
-/// code, explained by `none_hover`.
+/// code, explained by `none_hover`. With `warning` set, a status code is amber
+/// instead of green: the server answered, but its certificate needs a look.
 pub(super) fn render_last_code_indicator(
     ui: &mut egui::Ui,
     last_result: &Option<PingResult>,
     none_hover: &str,
+    warning: Option<&CertReport>,
 ) {
+    if let (Some(PingResult::HttpStatus { rtt, code, line }), Some(cert)) = (last_result, warning) {
+        ui.colored_label(AMBER, format!("{rtt:.1?} \u{b7} {code}"))
+            .on_hover_text(format!("{line}\nSSL certificate: {}", cert.verdict()));
+        return;
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         render_last_indicator(ui, last_result);
@@ -184,8 +193,9 @@ fn rolling_average(history: &VecDeque<Option<Duration>>) -> Option<Duration> {
 /// apart: green with the average while anything in the window succeeded;
 /// red if nothing did - unless every attempt was a UDP "no reply", which is
 /// open-or-filtered rather than a failure and gets a neutral grey badge.
-/// Hovering lists the window newest first, each with its own reason.
-pub(super) fn render_ping_average_indicator(ui: &mut egui::Ui, samples: &VecDeque<PingResult>) {
+/// `warning` turns the green into amber, as in the "Last" column. Hovering
+/// lists the window newest first, each with its own reason.
+pub(super) fn render_ping_average_indicator(ui: &mut egui::Ui, samples: &VecDeque<PingResult>, warning: bool) {
     let durations: VecDeque<Option<Duration>> = samples
         .iter()
         .map(PingResult::rtt)
@@ -198,7 +208,8 @@ pub(super) fn render_ping_average_indicator(ui: &mut egui::Ui, samples: &VecDequ
     let (bg, text) = if samples.is_empty() {
         (egui::Color32::from_gray(70), "...".to_owned())
     } else if let Some(avg) = average {
-        (egui::Color32::from_rgb(35, 110, 35), format!("{avg:.1?}"))
+        let bg = if warning { egui::Color32::from_rgb(135, 100, 15) } else { egui::Color32::from_rgb(35, 110, 35) };
+        (bg, format!("{avg:.1?}"))
     } else if all_silent {
         (egui::Color32::from_gray(90), "no reply".to_owned())
     } else if any_rejected {
@@ -321,30 +332,196 @@ fn shorten(text: &str) -> String {
     }
 }
 
-/// Contents of a DNS pinger's history window: each different outcome with
-/// how often it occurred, then the timeline of changes.
+/// Contents of a DNS pinger's history window.
 pub(super) fn render_dns_history(ui: &mut egui::Ui, history: &DnsHistory, attempts: u32, successes: u32) {
     ui.label(format!(
         "{attempts} queries, {successes} answered, {} without a DNS response",
         attempts.saturating_sub(successes)
     ));
+    let hover = "The order of the records and their TTLs are ignored.";
+    render_history(ui, history, "Different results", hover, &["Time", "Code", "Result"], |ui, entry| {
+        rtt_cell(ui, entry.rtt);
+        match &entry.outcome {
+            Outcome::Answered(contents) => {
+                ui.vertical(|ui| {
+                    for content in contents {
+                        let code = egui::RichText::new(content.code_label()).color(GREEN);
+                        ui.add(egui::Label::new(code).extend())
+                            .on_hover_text(format!("Response code {}", content.code));
+                        // Keeps each code level with its first record.
+                        for _ in 1..content.records.len() {
+                            ui.label("");
+                        }
+                    }
+                });
+                ui.vertical(|ui| {
+                    for content in contents {
+                        render_records(ui, content);
+                    }
+                });
+            }
+            Outcome::None(reason) => {
+                ui.colored_label(RED, "none").on_hover_text("No DNS response was received");
+                ui.colored_label(RED, reason);
+            }
+        }
+    });
+}
+
+/// Contents of an HTTP pinger's history window: the status codes and, with
+/// SSL, the certificates as a second page.
+pub(super) fn render_http_history(
+    ui: &mut egui::Ui,
+    history: &HttpHistory,
+    tls: bool,
+    attempts: u32,
+    successes: u32,
+) {
+    ui.label(format!(
+        "{attempts} requests, {successes} answered, {} without a status code",
+        attempts.saturating_sub(successes)
+    ));
+    let page = ui.id().with("certificates_page");
+    let mut certificates = tls && ui.data(|d| d.get_temp(page)).unwrap_or(false);
+    if tls {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut certificates, false, format!("HTTP codes ({})", history.different_codes()));
+            ui.selectable_value(&mut certificates, true, format!("SSL certificates ({})", history.different_certs()));
+        });
+        ui.data_mut(|d| d.insert_temp(page, certificates));
+        ui.separator();
+    }
+
+    if !certificates {
+        let hover = "Every status code, and every reason for getting none.";
+        render_history(ui, &history.codes, "Different results", hover, &["Time", "Code", "Reason"], |ui, entry| {
+            rtt_cell(ui, entry.rtt);
+            match &entry.outcome {
+                HttpOutcome::Code(code) => {
+                    ui.colored_label(GREEN, code.to_string());
+                    ui.label("");
+                }
+                HttpOutcome::None(reason) => {
+                    ui.colored_label(RED, "none").on_hover_text("No HTTP status code was received");
+                    ui.colored_label(RED, reason);
+                }
+            }
+        });
+        return;
+    }
+
+    if history.certs.timeline.is_empty() {
+        ui.weak("No certificate received yet");
+    }
+    let hover = "A certificate appears again if the verdict on it changes, e.g. when it expires.";
+    let titles = ["Status", "Issued to", "Issued by", "Valid until", "SHA-256"];
+    render_history(ui, &history.certs, "Different certificates", hover, &titles, |ui, entry| {
+        let cert = &*entry.outcome;
+        let (color, status) = if cert.problems.is_empty() { (GREEN, "valid".to_owned()) } else { (AMBER, cert.verdict()) };
+        let start = &cert.fingerprint[..cert.fingerprint.len().min(11)];
+        let cells = [
+            egui::RichText::new(status).color(color),
+            egui::RichText::new(shorten(&cert.subject)),
+            egui::RichText::new(shorten(&cert.issuer)),
+            egui::RichText::new(format_time(cert.not_after)),
+            egui::RichText::new(format!("{start}\u{2026}")).monospace(),
+        ];
+        for cell in cells {
+            ui.add(egui::Label::new(cell).extend()).on_hover_ui(|ui| render_certificate(ui, cert));
+        }
+    });
+}
+
+/// The verdict on the certificate an HTTPS pinger was shown last, for the
+/// list: green if it is fine, amber if not. Details on hover.
+pub(super) fn render_cert_status(ui: &mut egui::Ui, cert: &CertReport) {
+    let color = if cert.is_fine() { GREEN } else { AMBER };
+    ui.colored_label(color, format!("SSL: {}", cert.verdict())).on_hover_ui(|ui| render_certificate(ui, cert));
+}
+
+fn render_certificate(ui: &mut egui::Ui, cert: &CertReport) {
+    if cert.problems.is_empty() {
+        ui.colored_label(GREEN, "Issued by an authority this computer trusts, for this host");
+        if cert.expires_soon() {
+            ui.colored_label(AMBER, "Expires soon");
+        }
+    }
+    for problem in &cert.problems {
+        ui.colored_label(AMBER, problem.detail());
+    }
+    let mut rows = vec![
+        ("Issued to", cert.subject.clone()),
+        ("Valid for", names_summary(&cert.names)),
+        ("Issued by", cert.issuer.clone()),
+        ("Valid from", format_time(cert.not_before)),
+        ("Valid until", format_time(cert.not_after)),
+        ("Key", cert.key.clone()),
+        ("Signature", cert.signature.clone()),
+        ("Serial", cert.serial.clone()),
+        ("SHA-256", cert.fingerprint.clone()),
+    ];
+    if cert.chain.is_empty() {
+        rows.push(("Sent along", "no intermediate certificates".to_owned()));
+    }
+    rows.extend(cert.chain.iter().map(|c| ("Sent along", c.clone())));
+    egui::Grid::new("certificate").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
+        for (title, value) in rows {
+            ui.strong(title);
+            ui.add(egui::Label::new(value).extend());
+            ui.end_row();
+        }
+    });
+    let revocation = if cfg!(windows) {
+        "Revocation is only checked against what Windows already knows."
+    } else {
+        "Revocation is not checked."
+    };
+    ui.weak(revocation);
+}
+
+/// A certificate can hold hundreds of names.
+fn names_summary(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    match names.len() {
+        0 => "no host names".to_owned(),
+        n if n <= SHOWN => names.join(", "),
+        n => format!("{} and {} more", names[..SHOWN].join(", "), n - SHOWN),
+    }
+}
+
+fn rtt_cell(ui: &mut egui::Ui, rtt: Option<(Duration, Duration)>) {
+    ui.label(match rtt {
+        Some((min, max)) if min == max => format!("{min:.1?}"),
+        Some((min, max)) => format!("{min:.1?} \u{2013} {max:.1?}"),
+        None => "-".to_owned(),
+    });
+}
+
+/// Each different outcome with how often it occurred, then the timeline of
+/// changes. `cells` fills the columns named by `titles`.
+fn render_history<O>(
+    ui: &mut egui::Ui,
+    history: &History<O>,
+    outcomes_title: &str,
+    outcomes_hover: &str,
+    titles: &[&str],
+    cells: impl Fn(&mut egui::Ui, &Entry<O>),
+) {
     if history.timeline.is_empty() {
         return;
     }
     egui::ScrollArea::both().show(ui, |ui| {
         ui.add_space(4.0);
-        ui.strong("Different results").on_hover_text(format!(
-            "The order of the records and their TTLs are ignored. Keeps the {MAX_OUTCOMES} most \
-             recently seen."
-        ));
-        history_grid(ui, "outcomes", "Last seen", history.outcomes.iter(), |e| {
+        ui.strong(outcomes_title)
+            .on_hover_text(format!("{outcomes_hover} Keeps the {MAX_OUTCOMES} most recently seen."));
+        history_grid(ui, "outcomes", "Last seen", titles, history.outcomes.iter(), &cells, |e| {
             format_elapsed(e.last.elapsed())
         });
         ui.add_space(8.0);
         ui.strong("Timeline, newest first").on_hover_text(format!(
-            "Consecutive equal answers are one line. Keeps the last {MAX_ENTRIES} lines."
+            "Consecutive equal results are one line. Keeps the last {MAX_ENTRIES} lines."
         ));
-        history_grid(ui, "timeline", "From \u{2013} to", history.timeline.iter().rev(), |e| {
+        history_grid(ui, "timeline", "From \u{2013} to", titles, history.timeline.iter().rev(), &cells, |e| {
             if e.attempts == 1 {
                 format_elapsed(e.first.elapsed())
             } else {
@@ -354,50 +531,24 @@ pub(super) fn render_dns_history(ui: &mut egui::Ui, history: &DnsHistory, attemp
     });
 }
 
-fn history_grid<'a>(
+fn history_grid<'a, O: 'a>(
     ui: &mut egui::Ui,
     id: &str,
     when_title: &str,
-    entries: impl Iterator<Item = &'a Entry>,
-    when: impl Fn(&Entry) -> String,
+    titles: &[&str],
+    entries: impl Iterator<Item = &'a Entry<O>>,
+    cells: impl Fn(&mut egui::Ui, &Entry<O>),
+    when: impl Fn(&Entry<O>) -> String,
 ) {
-    egui::Grid::new(id).num_columns(5).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-        for title in [when_title, "Count", "Time", "Code", "Result"] {
-            ui.strong(title);
+    egui::Grid::new(id).num_columns(2 + titles.len()).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+        for title in [when_title, "Count"].iter().chain(titles) {
+            ui.strong(*title);
         }
         ui.end_row();
         for entry in entries {
-            ui.label(when(entry));
+            ui.add(egui::Label::new(when(entry)).extend());
             ui.label(entry.attempts.to_string());
-            ui.label(match entry.rtt {
-                Some((min, max)) if min == max => format!("{min:.1?}"),
-                Some((min, max)) => format!("{min:.1?} \u{2013} {max:.1?}"),
-                None => "-".to_owned(),
-            });
-            match &entry.outcome {
-                Outcome::Answered(contents) => {
-                    ui.vertical(|ui| {
-                        for content in contents {
-                            let code = egui::RichText::new(content.code_label()).color(GREEN);
-                            ui.add(egui::Label::new(code).extend())
-                                .on_hover_text(format!("Response code {}", content.code));
-                            // Keeps each code level with its first record.
-                            for _ in 1..content.records.len() {
-                                ui.label("");
-                            }
-                        }
-                    });
-                    ui.vertical(|ui| {
-                        for content in contents {
-                            render_records(ui, content);
-                        }
-                    });
-                }
-                Outcome::None(reason) => {
-                    ui.colored_label(RED, "none").on_hover_text("No DNS response was received");
-                    ui.colored_label(RED, reason);
-                }
-            }
+            cells(ui, entry);
             ui.end_row();
         }
     });

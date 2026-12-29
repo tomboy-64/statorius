@@ -60,6 +60,8 @@ pub struct StatoriusApp {
     ping_port_input: String,
     /// Request path for an HTTP ping - empty means `/`.
     ping_http_path_input: String,
+    /// SSL button of an HTTP ping.
+    ping_http_tls: bool,
     /// `Host` name for an HTTP ping to an IP address - empty sends the
     /// address. Not used when the target is a hostname, which is its own
     /// `Host`.
@@ -69,8 +71,8 @@ pub struct StatoriusApp {
     ping_dns_name_input: String,
     ping_dns_type: RecordType,
     ping_dns_use_tcp: bool,
-    /// DNS pingers whose history window is open.
-    ping_dns_history_open: std::collections::BTreeSet<PingKey>,
+    /// HTTP and DNS pingers whose history window is open.
+    ping_history_open: std::collections::BTreeSet<PingKey>,
     /// ICMP payload size in bytes, when `ping_method_choice` is ICMP.
     /// Defaults to `state::DEFAULT_ICMP_PAYLOAD_SIZE` as text.
     ping_icmp_size_input: String,
@@ -285,11 +287,12 @@ impl StatoriusApp {
             ping_method_choice: PingMethodChoice::Icmp,
             ping_port_input: String::new(),
             ping_http_path_input: String::new(),
+            ping_http_tls: false,
             ping_http_host_input: String::new(),
             ping_dns_name_input: String::new(),
             ping_dns_type: RecordType::A,
             ping_dns_use_tcp: false,
-            ping_dns_history_open: std::collections::BTreeSet::new(),
+            ping_history_open: std::collections::BTreeSet::new(),
             ping_icmp_size_input: crate::state::DEFAULT_ICMP_PAYLOAD_SIZE.to_string(),
             ping_count_input: String::new(),
             tx,

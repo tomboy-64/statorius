@@ -9,6 +9,7 @@
 //! have to change.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -16,6 +17,7 @@ use surge_ping::{Client, IcmpPacket, PingIdentifier, PingSequence, Pinger, Surge
 use tokio::net::{TcpSocket, UdpSocket};
 use tokio::time::timeout;
 
+use super::tls::CertReport;
 use crate::state::PingResult;
 
 const ICMP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -30,6 +32,13 @@ pub trait PingBackend: Send {
     /// backends that need a wire-level sequence number (ICMP echo) don't
     /// have to track their own.
     async fn ping_once(&mut self, target: IpAddr, seq: u16) -> PingResult;
+
+    /// The TLS certificate the last attempt was shown, once per attempt -
+    /// for backends that use TLS. Separate from the result, because it can
+    /// come with a success as well as with a failure.
+    fn take_certificate(&mut self) -> Option<Arc<CertReport>> {
+        None
+    }
 }
 
 /// ICMP backend: a single long-lived `surge_ping::Pinger` per target -

@@ -7,6 +7,7 @@ pub(crate) mod dns;
 pub(crate) mod dns_history;
 pub(crate) mod dns_ping;
 pub(crate) mod dns_query;
+pub(crate) mod history;
 pub(crate) mod http_ping;
 mod l2_engine;
 mod l2_frame;
@@ -16,6 +17,7 @@ pub(crate) mod l2_manager;
 pub(crate) mod l2_pinger;
 pub(crate) mod l2;
 pub(crate) mod scope;
+pub(crate) mod tls;
 mod windows_elevate;
 
 use std::collections::HashMap;
@@ -201,6 +203,9 @@ async fn run_continuous_ping(
         // told to stop.
         if stop_flag.load(Ordering::Relaxed) {
             break;
+        }
+        if let Some(cert) = backend.take_certificate() {
+            state.record_certificate(&key, cert);
         }
         state.record_result(&key, result);
         completed += 1;

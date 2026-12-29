@@ -7,7 +7,9 @@ A desktop tool (Rust, egui) for probing and inspecting networks. Windows and Lin
 **Ping**
 - ICMP echo (configurable payload size), TCP SYN-style connect probes, UDP null probes, HTTP requests and DNS queries, per target and port. One target can run pingers of every kind side by side; the list shows protocol and port.
 - Every failure shows its reason: timeout, TCP RST, ICMP unreachable / admin-prohibited / TTL exceeded (with the sending router), UDP port unreachable. A UDP probe that gets no answer is shown as "no reply" (open or filtered), not as a failure.
-- HTTP shows the status code next to the time. Any code is an answer; only getting none is a failure. Path and port are configurable, and for an IP target the `Host` name too (a hostname target uses its own). Plain HTTP only, redirects are not followed.
+- HTTP shows the status code next to the time. Any code is an answer; only getting none is a failure. Path and port are configurable, and for an IP target the `Host` name too (a hostname target uses its own). Redirects are not followed.
+- HTTPS with the SSL button: the certificate is checked for validity period, host name, trusted issuer and outdated algorithms. Certificate problems are shown in yellow and don't stop the request; only a missing status code is an error (red). TLS 1.2 and 1.3.
+- Every HTTP pinger keeps a history of the status codes and, separately, of the certificates, showing when they changed.
 - DNS shows the response code and the returned records next to the time. Any DNS response is an answer (also NXDOMAIN or REFUSED); only getting none is a failure. Name, record type, port and UDP/TCP are configurable. Several different answers to one query are all shown, and a history per server lists every different answer and when it changed.
 - Targets can be literal IPs (link-local IPv6 with its interface: `fe80::1%eth0` or `fe80::1%3`), CIDR ranges (swept, up to 512 hosts) or hostnames (resolved once; TCP/UDP/HTTP/DNS probe a single address, ICMP every resolved address). Optional ping count; target lists save to and load from `.ips` files.
 
@@ -25,7 +27,6 @@ A desktop tool (Rust, egui) for probing and inspecting networks. Windows and Lin
 
 ## Planned features
 
-- HTTPS for HTTP pings
 - ICMP Address Mask (type 17), traceroute, ICMP Timestamp outside L2 mode
 - True half-open TCP SYN probes, TCP ACK probes
 - IP protocol ping

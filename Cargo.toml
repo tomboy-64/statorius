@@ -1,6 +1,6 @@
 [package]
 name = "statorius"
-version = "0.9.0-pre2"
+version = "0.9.0-pre3"
 edition = "2024"
 license = "AGPL-3.0-only"
 description = "Network probing toolbox: ICMP/TCP/UDP and L2 ping, DHCP monitoring, DNS queries"
@@ -26,9 +26,10 @@ extended-description = "Statorius is a desktop toolbox for probing and inspectin
 # used in a Wayland session), the Mesa drivers, and the L2 features' needs:
 # without libpcap only L2 Ping and DHCP are unavailable (src/pcap.rs), without
 # pkexec L2 mode can't elevate its helper. `libpcap0.8t64` is libpcap's name
-# since Ubuntu 24.04 / Debian 13.
+# since Ubuntu 24.04 / Debian 13. ca-certificates holds the authorities that
+# HTTPS pings check certificates against (src/net/tls.rs).
 depends = "$auto, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libvulkan1 | libegl1"
-recommends = "libpcap0.8t64 | libpcap0.8, pkexec | policykit-1, libwayland-client0, libwayland-cursor0, libwayland-egl1, mesa-vulkan-drivers, libgl1-mesa-dri"
+recommends = "ca-certificates, libpcap0.8t64 | libpcap0.8, pkexec | policykit-1, libwayland-client0, libwayland-cursor0, libwayland-egl1, mesa-vulkan-drivers, libgl1-mesa-dri"
 assets = [
     ["target/release/statorius", "usr/bin/", "755"],
     ["arch/statorius.desktop", "usr/share/applications/", "644"],
@@ -80,9 +81,22 @@ pnet_base = "0.35.0"
 # "tokio") are exactly what's needed here - no TLS/DoH/DNSSEC extras.
 hickory-resolver = "0.26.3"
 
+# HTTPS pings - see src/net/tls.rs. rustls does the handshake (`ring` rather
+# than the default aws-lc-rs, which needs CMake/NASM to build), the platform
+# verifier decides whether a chain is trusted using the operating system's
+# trust store, and x509-parser reads the certificate for display.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-platform-verifier = "0.7"
+x509-parser = "0.18"
+ring = "0.17" # Certificate fingerprints
+
 # Wire format for the GUI <-> elevated L2 helper IPC protocol
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+
+# Certificates for the tests in src/net/
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 
 # Windows-only: ShellExecuteW's "runas" verb, to UAC-elevate the L2 helper
 [target.'cfg(windows)'.dependencies]

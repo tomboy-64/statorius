@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0-pre3
+
+- HTTPS for HTTP pings: an SSL button next to the port (default port then 443). A pasted `https://` URL switches it on. The same target with and without SSL is two pingers (`HTTP/80`, `HTTPS/443`).
+- The server's certificate is checked on every attempt: validity period, whether it is for the requested host name or IP address, whether it leads to an authority the operating system trusts, and outdated signatures or keys. All problems are listed, not just the first; hovering shows the certificate.
+- A certificate problem never stops the request. Colors: green for a status code with a good certificate, yellow for a status code with a certificate problem or one that expires soon (less than 14 days, or the last third of a short-lived one), red only if there is no status code, e.g. because the SSL connection failed.
+- HTTP pingers keep a history like DNS pingers, with or without SSL: every different status code or failure, and a timeline of the changes. With SSL there is a separate one for the certificates, with a new entry when the certificate or the verdict on it changes.
+- TLS 1.2 and 1.3 are supported. Revocation is not checked on Linux; on Windows only against what the system already knows.
+
 ## 0.9.0-pre2
 
 - DNS pings in the Ping tab: each attempt sends one query to the target server and shows the response code next to the time (`12.3ms · NOERROR`) and the records it returned. Any DNS response counts as an answer, including NXDOMAIN, REFUSED and SERVFAIL; only getting none is a failure, shown as `none` with the reason (timeout, port unreachable, not DNS, ...).

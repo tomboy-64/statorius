@@ -1,4 +1,4 @@
-//! HTTP ping: one plain-text `GET` per round, success = an HTTP status code
+//! HTTP ping: one `GET` per round, in plain text or over TLS, success = an HTTP status code
 //! came back. Which code it is doesn't matter for that - a 404 or 503 is
 //! still an answer from a working HTTP server - so it is reported next to the
 //! round-trip time, and only "no code at all" is a failure.
@@ -7,21 +7,35 @@
 //! independent: a server addressed by IP usually needs a `Host` name to pick
 //! the right virtual host. `HttpRequest` holds what is asked for; the address
 //! and port come from the pinger itself.
+//!
+//! Over TLS the certificate is judged separately (`net::tls`): a bad one
+//! doesn't stop the request, and doesn't make an attempt with a status code a
+//! failure.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hickory_resolver::proto::rr::Name;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use tokio_rustls::rustls::pki_types::ServerName;
 
 use super::backend::{connect_failure, socket_addr, PingBackend};
+use super::tls::{tls_failure, CertReport, TlsClient};
 use crate::state::PingResult;
 
 /// Port an HTTP ping uses when none is given.
 pub const DEFAULT_HTTP_PORT: u16 = 80;
+
+/// The same with SSL.
+pub const DEFAULT_HTTPS_PORT: u16 = 443;
+
+pub fn default_port(tls: bool) -> u16 {
+    if tls { DEFAULT_HTTPS_PORT } else { DEFAULT_HTTP_PORT }
+}
 
 /// For the whole attempt, connect to status line. Longer than the other
 /// methods' timeouts because the answer comes from an application, not from
@@ -41,16 +55,43 @@ pub struct HttpRequest {
     host: Option<String>,
     /// Origin-form request target (path and query), always starting with `/`.
     path: String,
+    tls: bool,
 }
 
 impl HttpRequest {
     /// Validates both parts as typed by the user; empty means "not given".
-    pub fn new(host: &str, path: &str) -> Result<Self, String> {
+    pub fn new(host: &str, path: &str, tls: bool) -> Result<Self, String> {
         let host = host.trim();
-        Ok(Self {
+        let request = Self {
             host: if host.is_empty() { None } else { Some(normalize_host(host)?) },
             path: normalize_path(path),
+            tls,
+        };
+        if tls && request.host_name().is_some_and(|name| ServerName::try_from(name).is_err()) {
+            return Err(format!("'{host}' isn't a valid host name for SSL"));
+        }
+        Ok(request)
+    }
+
+    pub fn tls(&self) -> bool {
+        self.tls
+    }
+
+    /// The host as given, without a port or an IPv6 address's brackets.
+    fn host_name(&self) -> Option<&str> {
+        let host = self.host.as_deref()?;
+        Some(match host.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or(v6),
+            None => host.split(':').next().unwrap_or(host),
         })
+    }
+
+    /// Whom the certificate has to be for: the `Host` name, or the address
+    /// if there is none. Names are also sent in the handshake (SNI).
+    fn server_name(&self, target: IpAddr) -> ServerName<'static> {
+        self.host_name()
+            .and_then(|name| ServerName::try_from(name.to_owned()).ok())
+            .unwrap_or_else(|| ServerName::from(target))
     }
 
     /// Whether this is just `/` on the bare address, with nothing to tell the
@@ -59,7 +100,7 @@ impl HttpRequest {
         self.host.is_none() && self.path == "/"
     }
 
-    /// The `Host` header value. The port is added when it isn't HTTP's
+    /// The `Host` header value. The port is added when it isn't the
     /// default, unless the host was given with a port of its own.
     fn host_header(&self, target: IpAddr, port: u16) -> String {
         let host = match (&self.host, target) {
@@ -68,7 +109,7 @@ impl HttpRequest {
             // An interface zone is local to this machine and never sent.
             (None, IpAddr::V6(v6)) => format!("[{v6}]"),
         };
-        if port == DEFAULT_HTTP_PORT || has_port(&host) {
+        if port == default_port(self.tls) || has_port(&host) {
             host
         } else {
             format!("{host}:{port}")
@@ -76,7 +117,7 @@ impl HttpRequest {
     }
 
     pub fn url(&self, target: IpAddr, port: u16) -> String {
-        format!("http://{}{}", self.host_header(target, port), self.path)
+        format!("{}://{}{}", if self.tls { "https" } else { "http" }, self.host_header(target, port), self.path)
     }
 
     fn request_bytes(&self, target: IpAddr, port: u16) -> Vec<u8> {
@@ -154,9 +195,11 @@ fn normalize_path(text: &str) -> String {
     path
 }
 
-/// A pasted `http://` URL, split into what the Ping tab has fields for.
+/// A pasted `http://` or `https://` URL, split into what the Ping tab has fields for.
 #[derive(Debug, PartialEq, Eq)]
 pub struct UrlParts {
+    /// Whether it is `https://`.
+    pub tls: bool,
     /// Hostname or IP address, without brackets.
     pub host: String,
     pub port: Option<u16>,
@@ -172,11 +215,9 @@ pub fn parse_url(text: &str) -> Option<Result<UrlParts, String>> {
 }
 
 fn parse_after_scheme(scheme: &str, rest: &str) -> Result<UrlParts, String> {
-    if scheme.eq_ignore_ascii_case("https") {
-        return Err("HTTPS isn't supported yet - use http://, or a TCP ping on port 443".to_owned());
-    }
-    if !scheme.eq_ignore_ascii_case("http") {
-        return Err(format!("'{scheme}://' isn't supported, only http://"));
+    let tls = scheme.eq_ignore_ascii_case("https");
+    if !tls && !scheme.eq_ignore_ascii_case("http") {
+        return Err(format!("'{scheme}://' isn't supported, only http:// and https://"));
     }
 
     let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -201,7 +242,7 @@ fn parse_after_scheme(scheme: &str, rest: &str) -> Result<UrlParts, String> {
         None | Some("") => None,
         Some(p) => Some(p.parse().map_err(|_| format!("'{p}' isn't a valid port number"))?),
     };
-    Ok(UrlParts { host, port, path: path.to_owned() })
+    Ok(UrlParts { tls, host, port, path: path.to_owned() })
 }
 
 /// What the bytes received so far amount to.
@@ -256,31 +297,68 @@ pub struct HttpBackend {
     port: u16,
     scope: u32,
     request: HttpRequest,
+    /// Set up by the first attempt, which knows the target.
+    tls: Option<TlsClient>,
+    certificate: Option<Arc<CertReport>>,
 }
 
 impl HttpBackend {
     pub fn new(port: u16, scope: u32, request: HttpRequest) -> Self {
-        Self { port, scope, request }
+        Self { port, scope, request, tls: None, certificate: None }
     }
 
-    async fn exchange(&self, stream: &mut TcpStream, target: IpAddr, start: Instant) -> PingResult {
-        let lost = |e: std::io::Error| PingResult::Rejected {
+    fn lost(&self, e: std::io::Error) -> PingResult {
+        tls_failure(&e, self.port).unwrap_or_else(|| PingResult::Rejected {
             short: "connection lost".to_owned(),
             detail: format!("Port {} is open, but the connection broke before an HTTP response arrived ({e})", self.port),
+        })
+    }
+
+    /// Everything after the TCP connection is there.
+    async fn converse(
+        &self,
+        mut stream: TcpStream,
+        tls: Option<&TlsClient>,
+        target: IpAddr,
+        start: Instant,
+    ) -> PingResult {
+        let Some(tls) = tls else {
+            return self.exchange(&mut stream, target, start).await;
         };
+        match tls.connect(stream).await {
+            Ok(mut stream) => self.exchange(&mut stream, target, start).await,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => PingResult::Rejected {
+                short: "SSL closed".to_owned(),
+                detail: format!("Port {} is open, but the server closed the connection during the TLS handshake", self.port),
+            },
+            Err(e) => self.lost(e),
+        }
+    }
+
+    async fn exchange(
+        &self,
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        target: IpAddr,
+        start: Instant,
+    ) -> PingResult {
         let not_http = || PingResult::Rejected {
             short: "not HTTP".to_owned(),
             detail: format!("Port {} is open, but what answered isn't an HTTP response", self.port),
         };
 
         if let Err(e) = stream.write_all(&self.request.request_bytes(target, self.port)).await {
-            return lost(e);
+            return self.lost(e);
+        }
+        if let Err(e) = stream.flush().await {
+            return self.lost(e);
         }
         let mut data = Vec::with_capacity(4096);
         loop {
             let eof = match stream.read_buf(&mut data).await {
                 Ok(n) => n == 0,
-                Err(e) => return lost(e),
+                // Closed without TLS's own goodbye, which many servers skip.
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => true,
+                Err(e) => return self.lost(e),
             };
             if eof {
                 if data.is_empty() {
@@ -307,15 +385,35 @@ impl HttpBackend {
 #[async_trait]
 impl PingBackend for HttpBackend {
     async fn ping_once(&mut self, target: IpAddr, _seq: u16) -> PingResult {
+        if self.request.tls && self.tls.is_none() {
+            self.tls = Some(TlsClient::new(self.request.server_name(target)));
+        }
+        let mut tls = self.tls.take();
+        let result = self.attempt(target, tls.as_ref()).await;
+        self.certificate = match &mut tls {
+            Some(tls) => tls.take_report().await,
+            None => None,
+        };
+        self.tls = tls;
+        result
+    }
+
+    fn take_certificate(&mut self) -> Option<Arc<CertReport>> {
+        self.certificate.take()
+    }
+}
+
+impl HttpBackend {
+    async fn attempt(&self, target: IpAddr, tls: Option<&TlsClient>) -> PingResult {
         let start = Instant::now();
         let connect = TcpStream::connect(socket_addr(target, self.port, self.scope));
-        let mut stream = match timeout(HTTP_TIMEOUT, connect).await {
+        let stream = match timeout(HTTP_TIMEOUT, connect).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => return connect_failure(e, self.port),
             Err(_) => return PingResult::Timeout,
         };
         let remaining = HTTP_TIMEOUT.saturating_sub(start.elapsed());
-        match timeout(remaining, self.exchange(&mut stream, target, start)).await {
+        match timeout(remaining, self.converse(stream, tls, target, start)).await {
             Ok(result) => result,
             Err(_) => PingResult::Rejected {
                 short: "no answer".to_owned(),
@@ -338,7 +436,7 @@ mod tests {
     const LO: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     fn req(host: &str, path: &str) -> HttpRequest {
-        HttpRequest::new(host, path).unwrap()
+        HttpRequest::new(host, path, false).unwrap()
     }
 
     /// Serves one connection: reads the request, sends `reply` in the given
@@ -455,15 +553,93 @@ mod tests {
     #[test]
     fn urls_are_split() {
         let parts = |host: &str, port, path: &str| {
-            Some(Ok(UrlParts { host: host.to_owned(), port, path: path.to_owned() }))
+            Some(Ok(UrlParts { tls: false, host: host.to_owned(), port, path: path.to_owned() }))
         };
         assert_eq!(parse_url("http://example.com"), parts("example.com", None, ""));
         assert_eq!(parse_url("HTTP://10.0.0.1:8080/a?b"), parts("10.0.0.1", Some(8080), "/a?b"));
         assert_eq!(parse_url("http://[fe80::1%25eth0]:81/"), parts("fe80::1%eth0", Some(81), "/"));
         assert_eq!(parse_url("example.com"), None);
         assert_eq!(parse_url("10.0.0.0/24"), None);
-        for bad in ["https://example.com", "ftp://x", "http://", "http://u:p@x/", "http://x:99999/"] {
+        let https = parse_url("https://example.com/x").unwrap().unwrap();
+        assert_eq!((https.tls, https.port), (true, None));
+        for bad in ["ftp://x", "http://", "http://u:p@x/", "http://x:99999/"] {
             assert!(parse_url(bad).unwrap().is_err(), "{bad}");
         }
+    }
+
+    /// Serves one TLS connection with a self-signed certificate for
+    /// `a.example`, answering the request with `reply`.
+    async fn probe_tls(host: &str, reply: &'static str) -> (PingResult, Option<Arc<CertReport>>) {
+        use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+        use tokio_rustls::rustls::ServerConfig;
+        let (cert, key) = super::super::tls::tests::server_identity("a.example");
+        let config = ServerConfig::builder_with_provider(super::super::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], PrivateKeyDer::Pkcs8(key.into()))
+            .unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let mut s = tokio_rustls::TlsAcceptor::from(Arc::new(config)).accept(s).await.unwrap();
+            let mut got = Vec::new();
+            while !got.ends_with(b"\r\n\r\n") {
+                assert_ne!(s.read_buf(&mut got).await.unwrap(), 0);
+            }
+            s.write_all(reply.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
+        });
+        let mut backend = HttpBackend::new(port, 0, HttpRequest::new(host, "", true).unwrap());
+        let result = backend.ping_once(LO, 0).await;
+        server.await.unwrap();
+        (result, backend.take_certificate())
+    }
+
+    #[tokio::test]
+    async fn a_bad_certificate_does_not_hide_the_status_code() {
+        use super::super::tls::Problem;
+        let (r, cert) = probe_tls("a.example", "HTTP/1.1 404 Not Found\r\n\r\n").await;
+        assert_eq!(code(&r), Some(404), "{r:?}");
+        assert_eq!(cert.unwrap().problems, [Problem::SelfSigned]);
+        // Without a name the certificate has to be for the address.
+        let (r, cert) = probe_tls("", "HTTP/1.1 200 OK\r\n\r\n").await;
+        assert_eq!(code(&r), Some(200), "{r:?}");
+        assert_eq!(cert.unwrap().problems, [Problem::WrongName, Problem::SelfSigned]);
+    }
+
+    #[tokio::test]
+    async fn the_certificate_is_kept_if_no_status_code_follows() {
+        let (r, cert) = probe_tls("a.example", "").await;
+        assert_eq!(short(&r), "closed");
+        assert!(cert.is_some());
+    }
+
+    #[tokio::test]
+    async fn plain_http_on_an_ssl_port_is_a_failure() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut hello = [0; 64];
+            s.read_exact(&mut hello).await.unwrap();
+            s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let mut backend = HttpBackend::new(port, 0, HttpRequest::new("", "", true).unwrap());
+        assert_eq!(short(&backend.ping_once(LO, 0).await), "not SSL");
+        assert!(backend.take_certificate().is_none());
+    }
+
+    #[test]
+    fn ssl_has_its_own_default_port_and_server_name() {
+        let ssl = |host: &str| HttpRequest::new(host, "", true).unwrap();
+        assert_eq!(ssl("a.example").url(LO, 443), "https://a.example/");
+        assert_eq!(ssl("a.example").url(LO, 80), "https://a.example:80/");
+        assert_eq!(ssl("a.example:81").server_name(LO), ServerName::try_from("a.example").unwrap());
+        assert_eq!(ssl("[::1]:81").server_name(LO), ServerName::try_from("::1").unwrap());
+        assert_eq!(ssl("").server_name(LO), ServerName::from(LO));
+        assert!(HttpRequest::new("a..b", "", true).is_err());
     }
 }
