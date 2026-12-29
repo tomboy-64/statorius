@@ -138,8 +138,15 @@ impl L2PingerState {
         method: L2PingMethod,
     ) {
         let mut map = self.inner.lock().unwrap();
-        map.entry((source_ip, target))
+        // A restarted pairing keeps its history but takes over the settings
+        // it was started with.
+        let entry = map
+            .entry((source_ip, target))
             .or_insert_with(|| L2PingEntry::new(source_ip, target, prefix_len, vlan, timeout, method));
+        entry.prefix_len = prefix_len;
+        entry.vlan = vlan;
+        entry.timeout = timeout;
+        entry.method = method;
     }
 
     fn set_phase(&self, key: L2PingerKey, phase: L2Phase) {
@@ -481,5 +488,28 @@ async fn interruptible_sleep(duration: Duration, stop_flag: &AtomicBool) {
         let step = remaining.min(STOP_POLL_INTERVAL);
         tokio::time::sleep(step).await;
         remaining = remaining.saturating_sub(step);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restart_takes_over_the_new_settings_and_keeps_the_history() {
+        let state = L2PingerState::new();
+        let key: L2PingerKey = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        state.ensure_target(key.0, key.1, 24, None, Duration::from_secs(1), L2PingMethod::Icmp);
+        state.record_result(key, PingResult::Success(Duration::from_millis(3)));
+        state.ensure_target(key.0, key.1, 16, Some(5), Duration::from_secs(2), L2PingMethod::ArpNdp);
+
+        let entries = state.snapshot();
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(
+            (e.prefix_len, e.vlan, e.timeout, e.method),
+            (16, Some(5), Duration::from_secs(2), L2PingMethod::ArpNdp)
+        );
+        assert_eq!((e.attempts, e.history.len()), (1, 1));
     }
 }
