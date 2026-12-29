@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.0-pre9
+
+- Target lists (`.ips`) and DNS server lists (`.dns`) are saved in the config directory (`%APPDATA%\Statorius` or `~/.config/statorius`). Before, they were saved next to the program, which fails for an installed one. Lists that are already there are still found.
+- The L2 helper process ends when its network interface disappears, and the DHCP tab shows why the capture stopped. Before, the helper used a full processor core and kept running even after L2 mode was switched off. The same load occurred if the DHCP capture couldn't start.
+- The connection for the L2 helper is open before the helper starts, a DHCP message no longer cuts off a command that is just arriving, and no socket file stays behind in `/tmp`.
+- L2 mode, IPv6: link-local addresses, all networks of the interface and targets behind a router can be reached. Before, only the network of the first address worked.
+- L2 mode opens the selected interface even if another one has the same IPv4 address, and treats every target as local on a /0 network.
+- L2 mode says so if the timeout isn't usable (1 to 60000 ms). Before, it silently used 1000 ms.
+- The Round light of a stopped L2 pinger is off. Before, it kept its last color.
+- Ping tab: hostnames are also looked up on the DNS servers added by hand, lookups and lists go on while another tab is open, and a failed lookup is shown even if the name was typed with spaces around it.
+- An ICMP payload size that doesn't fit into a packet (more than 65507 bytes) is refused. Before, a huge number could end the program.
+- DNS tab: names with umlauts and other non-ASCII letters are accepted, and `+trace` says that a name has no record of the type asked for instead of reporting a referral without NS records.
+
 ## 0.9.0-pre8
 
 - DHCP tab: a long option value that exactly fills its last line is no longer followed by an empty one.
