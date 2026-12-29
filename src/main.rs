@@ -42,7 +42,9 @@ async fn main() -> eframe::Result<()> {
     }
 
     // Commands (Start/Stop/Delete) flow UI -> worker over this channel.
-    let (tx_req, rx_req) = mpsc::channel::<state::WorkerCommand>(100);
+    // Unbounded: a CIDR sweep or a loaded list queues hundreds of them within
+    // one frame, and the UI thread can't wait for the worker to catch up.
+    let (tx_req, rx_req) = mpsc::unbounded_channel::<state::WorkerCommand>();
 
     // Results flow worker -> UI through shared state instead of a channel:
     // the worker writes into it, the UI reads a snapshot every frame.

@@ -53,7 +53,7 @@ struct TargetHandle {
 /// maintains one continuous-ping task per target, writing every result
 /// straight into `state` - there is no results channel back to the UI;
 /// `SharedState` is the single source of truth.
-pub async fn ping_worker(rx: mpsc::Receiver<WorkerCommand>, state: SharedState) {
+pub async fn ping_worker(rx: mpsc::UnboundedReceiver<WorkerCommand>, state: SharedState) {
     run_worker(rx, state, IcmpClients::open()).await;
 }
 
@@ -82,7 +82,7 @@ impl IcmpClients {
 }
 
 async fn run_worker(
-    mut rx: mpsc::Receiver<WorkerCommand>,
+    mut rx: mpsc::UnboundedReceiver<WorkerCommand>,
     state: SharedState,
     icmp: IcmpClients,
 ) {
@@ -280,13 +280,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let state = SharedState::new();
-        let (tx, rx) = mpsc::channel(10);
+        let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(run_worker(rx, state.clone(), no_icmp()));
 
         let icmp = PingMethod::Icmp { payload_size: 56 };
-        tx.send(start("127.0.0.1".parse().unwrap(), icmp.clone())).await.unwrap();
-        tx.send(start("::1".parse().unwrap(), icmp)).await.unwrap();
-        tx.send(start("127.0.0.1".parse().unwrap(), PingMethod::Tcp { port })).await.unwrap();
+        tx.send(start("127.0.0.1".parse().unwrap(), icmp.clone())).unwrap();
+        tx.send(start("::1".parse().unwrap(), icmp)).unwrap();
+        tx.send(start("127.0.0.1".parse().unwrap(), PingMethod::Tcp { port })).unwrap();
 
         let rows = rows_when(&state, |r| r.len() == 3 && r.iter().all(|e| e.attempts == 1)).await;
         assert_eq!(rows.len(), 3);
@@ -301,5 +301,19 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    /// The largest sweep the Ping tab allows, queued before the worker gets
+    /// to run at all.
+    #[tokio::test]
+    async fn every_host_of_a_large_sweep_is_started() {
+        let state = SharedState::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        for i in 1..=510u32 {
+            let target = IpAddr::V4(std::net::Ipv4Addr::from(0x7f01_0000 + i));
+            tx.send(start(target, PingMethod::Icmp { payload_size: 56 })).unwrap();
+        }
+        tokio::spawn(run_worker(rx, state.clone(), no_icmp()));
+        assert_eq!(rows_when(&state, |r| r.len() == 510).await.len(), 510);
     }
 }

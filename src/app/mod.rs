@@ -79,7 +79,7 @@ pub struct StatoriusApp {
     /// Stop automatically after this many attempts - empty means
     /// unlimited (`PingRequest::count: None`).
     ping_count_input: String,
-    tx: mpsc::Sender<WorkerCommand>,
+    tx: mpsc::UnboundedSender<WorkerCommand>,
     state: SharedState,
     last_error: Option<String>,
 
@@ -268,7 +268,7 @@ pub struct StatoriusApp {
 impl StatoriusApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        tx: mpsc::Sender<WorkerCommand>,
+        tx: mpsc::UnboundedSender<WorkerCommand>,
         state: SharedState,
         l2_readiness: L2Readiness,
         l2_tx: mpsc::Sender<L2Command>,

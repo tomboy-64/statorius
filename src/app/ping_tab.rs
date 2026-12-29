@@ -224,7 +224,7 @@ impl StatoriusApp {
             for (target, scope) in targets {
                 let request =
                     PingRequest { target, scope, method: method.clone(), count, label: None };
-                if let Err(e) = self.tx.try_send(WorkerCommand::Start(request)) {
+                if let Err(e) = self.tx.send(WorkerCommand::Start(request)) {
                     failures.push(format!("{}: {e}", scope::format_target(target, scope)));
                 }
             }
@@ -329,7 +329,7 @@ impl StatoriusApp {
                         count,
                         label: Some(name.clone()),
                     };
-                    if let Err(e) = self.tx.try_send(WorkerCommand::Start(request)) {
+                    if let Err(e) = self.tx.send(WorkerCommand::Start(request)) {
                         failures.push(format!("{target}: {e}"));
                     }
                 }
@@ -531,7 +531,7 @@ impl StatoriusApp {
                     count: None,
                     label: label.clone(),
                 };
-                if let Err(e) = self.tx.try_send(WorkerCommand::Start(request)) {
+                if let Err(e) = self.tx.send(WorkerCommand::Start(request)) {
                     failures.push(format!("{}: {e}", scope::format_target(*target, *scope)));
                 }
             }
@@ -1002,7 +1002,7 @@ fn hostname_in(input: &str) -> Option<String> {
 fn render_controls(
     ui: &mut egui::Ui,
     entry: &PingEntry,
-    tx: &mpsc::Sender<WorkerCommand>,
+    tx: &mpsc::UnboundedSender<WorkerCommand>,
     history_open: &mut BTreeSet<PingKey>,
 ) {
     ui.horizontal(|ui| {
@@ -1014,7 +1014,7 @@ fn render_controls(
         };
         if ui.small_button(toggle_symbol).on_hover_text(toggle_hover).clicked() {
             if entry.running {
-                let _ = tx.try_send(WorkerCommand::Stop(entry.key.clone()));
+                let _ = tx.send(WorkerCommand::Stop(entry.key.clone()));
             } else {
                 let request = PingRequest {
                     target: entry.target,
@@ -1023,7 +1023,7 @@ fn render_controls(
                     count: entry.count,
                     label: entry.label.clone(),
                 };
-                let _ = tx.try_send(WorkerCommand::Start(request));
+                let _ = tx.send(WorkerCommand::Start(request));
             }
         }
 
@@ -1032,7 +1032,7 @@ fn render_controls(
             .on_hover_text("Delete this pinger")
             .clicked()
         {
-            let _ = tx.try_send(WorkerCommand::Delete(entry.key.clone()));
+            let _ = tx.send(WorkerCommand::Delete(entry.key.clone()));
         }
 
         // What an HTTP pinger asks for, unless that is just the address; for
