@@ -422,7 +422,7 @@ impl StatoriusApp {
 
         self.ping_list_load_input = None;
         self.ping_list_io_message = None;
-        self.ping_list_load_state = Some(PingListLoadState {
+        self.ping_list_loads.push_back(PingListLoadState {
             path,
             queue,
             in_flight: None,
@@ -431,7 +431,8 @@ impl StatoriusApp {
         });
     }
 
-    /// Drives an in-progress `.ips` load, one step per frame: checks the
+    /// Drives an in-progress `.ips` load, one step per frame (a list opened
+    /// meanwhile waits until this one is done): checks the
     /// current lookup (if any) for a reply, starts the next queued
     /// hostname's lookup once the previous one is done, and - once both the
     /// queue and any in-flight lookup are empty - finalizes the batch:
@@ -441,7 +442,7 @@ impl StatoriusApp {
     /// window renders with the specific reason for each.
     pub(super) fn poll_ping_list_load(&mut self) {
         // Step 1: check the current in-flight lookup, if any, for a reply.
-        if let Some(load) = &mut self.ping_list_load_state {
+        if let Some(load) = self.ping_list_loads.front_mut() {
             if let Some((name, rx)) = &mut load.in_flight {
                 match rx.try_recv() {
                     Ok(Ok(addrs)) => {
@@ -466,7 +467,7 @@ impl StatoriusApp {
         // Step 2: nothing in flight - start the next queued hostname, if
         // any. Kept as its own step (rather than nested in step 1's borrow)
         // since it needs `self.dns_shared`/`dns_selected`/`dns_tx` too.
-        let next_name = match &mut self.ping_list_load_state {
+        let next_name = match self.ping_list_loads.front_mut() {
             Some(load) if load.in_flight.is_none() => load.queue.pop_front(),
             _ => None,
         };
@@ -481,8 +482,8 @@ impl StatoriusApp {
             let send_ok = self.dns_tx.try_send(command).is_ok();
 
             let load = self
-                .ping_list_load_state
-                .as_mut()
+                .ping_list_loads
+                .front_mut()
                 .expect("just matched Some above");
             if send_ok {
                 load.in_flight = Some((name, rx));
@@ -495,11 +496,11 @@ impl StatoriusApp {
         // Step 3: queue drained and nothing in flight - finalize, if
         // there's actually a load in progress at all.
         let done = matches!(
-            &self.ping_list_load_state,
+            self.ping_list_loads.front(),
             Some(load) if load.in_flight.is_none() && load.queue.is_empty()
         );
         if done {
-            let load = self.ping_list_load_state.take().expect("checked Some above");
+            let load = self.ping_list_loads.pop_front().expect("checked Some above");
             let mut failures = Vec::new();
             for (target, scope, label) in &load.resolved {
                 let request = PingRequest {
@@ -526,7 +527,7 @@ impl StatoriusApp {
             let mut errors = load.errors;
             errors.extend(failures);
             if !errors.is_empty() {
-                self.ping_list_errors = Some(errors);
+                self.ping_list_errors.get_or_insert_default().extend(errors);
             }
         }
     }
@@ -736,8 +737,9 @@ impl StatoriusApp {
             self.load_ping_targets(&name);
         }
 
-        if let Some(load) = &self.ping_list_load_state {
-            let remaining = load.queue.len() + load.in_flight.is_some() as usize;
+        if !self.ping_list_loads.is_empty() {
+            let left = |load: &PingListLoadState| load.queue.len() + load.in_flight.is_some() as usize;
+            let remaining: usize = self.ping_list_loads.iter().map(left).sum();
             ui.weak(format!("loading target list\u{2026} ({remaining} left)"));
         }
 
@@ -1419,11 +1421,30 @@ mod tests {
     }
 
     #[test]
+    fn a_list_opened_while_another_one_loads_waits_for_it() {
+        let mut t = test_app();
+        let files = ["first.ips", "second.ips"].map(ListFile::new);
+        std::fs::write(&files[0].path, "good.example\n192.0.2.1\nfe80::1\n").unwrap();
+        std::fs::write(&files[1].path, "192.0.2.2\nfe80::2\n").unwrap();
+        t.app.load_ping_targets(&files[0].name);
+        t.app.poll_ping_list_load();
+        t.app.load_ping_targets(&files[1].name);
+        t.app.poll_ping_list_load();
+        let Ok(DnsCommand::Resolve { respond_to, .. }) = t.lookups.try_recv() else { panic!("no lookup") };
+        respond_to.send(Ok(vec![ip("192.0.2.9")])).unwrap();
+        for _ in 0..3 {
+            t.app.poll_ping_list_load();
+        }
+        assert_eq!(started(&mut t), ["192.0.2.1 ICMP", "192.0.2.9 ICMP", "192.0.2.2 ICMP"]);
+        assert_eq!(t.app.ping_list_errors.unwrap().len(), 2);
+    }
+
+    #[test]
     fn a_missing_list_is_an_error() {
         let mut t = test_app();
         t.app.load_ping_targets("test-there-is-no-such-list");
         assert!(t.app.ping_list_io_message.unwrap().0);
-        assert!(t.app.ping_list_load_state.is_none());
+        assert!(t.app.ping_list_loads.is_empty());
     }
 
     #[test]

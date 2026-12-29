@@ -247,9 +247,10 @@ pub struct StatoriusApp {
     /// Result of the last target-list save/load attempt, shown the same
     /// way `dns_io_message` is - `(is_error, message)`.
     ping_list_io_message: Option<(bool, String)>,
-    /// `Some` while a `.ips` file load is draining its queue of hostnames
-    /// still needing DNS resolution - see `ping_tab::poll_ping_list_load`.
-    ping_list_load_state: Option<PingListLoadState>,
+    /// The `.ips` files being loaded: the first one is draining its queue of
+    /// hostnames still needing DNS resolution, the others wait for it - see
+    /// `ping_tab::poll_ping_list_load`.
+    ping_list_loads: std::collections::VecDeque<PingListLoadState>,
     /// Set once a `.ips` load finishes with at least one entry that was
     /// neither a valid IP nor a resolvable hostname - each already
     /// formatted as `"<entry>: <reason>"`. Drives the error window; `None`
@@ -351,7 +352,7 @@ impl StatoriusApp {
             ping_list_save_input: None,
             ping_list_load_input: None,
             ping_list_io_message: None,
-            ping_list_load_state: None,
+            ping_list_loads: std::collections::VecDeque::new(),
             ping_list_errors: None,
             app_icon_texture,
             graphics,
