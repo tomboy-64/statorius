@@ -376,11 +376,16 @@ pub fn multicast_mac_for_ipv6(addr: Ipv6Addr) -> MacAddr {
     MacAddr::new(0x33, 0x33, o[12], o[13], o[14], o[15])
 }
 
-/// Build a Neighbor Solicitation payload asking "who has `target_ip`",
-/// including a Source Link-Layer Address option so the responder knows our
-/// MAC without needing a separate resolution round-trip of its own.
-pub fn build_neighbor_solicitation(src_mac: MacAddr, target_ip: Ipv6Addr) -> Vec<u8> {
-    let total_len = NDP_FIXED_LEN + NDP_LLADDR_OPTION_LEN;
+/// Build a Neighbor Solicitation payload (checksummed against the IPv6
+/// pseudo-header) asking "who has `target_ip`", to be sent from `src_ip` to
+/// `target_ip`'s solicited-node multicast address. It includes a Source
+/// Link-Layer Address option so the responder knows our MAC without needing
+/// a separate resolution round-trip of its own - except when `src_ip` is
+/// `::` (Duplicate Address Detection), where the option is forbidden and
+/// receivers discard a solicitation carrying it (RFC 4861 §4.3, §7.1.1).
+pub fn build_neighbor_solicitation(src_mac: MacAddr, src_ip: Ipv6Addr, target_ip: Ipv6Addr) -> Vec<u8> {
+    let with_lladdr = !src_ip.is_unspecified();
+    let total_len = NDP_FIXED_LEN + if with_lladdr { NDP_LLADDR_OPTION_LEN } else { 0 };
     let mut buf = vec![0u8; total_len];
     {
         let mut ns = MutableNeighborSolicitPacket::new(&mut buf)
@@ -391,7 +396,17 @@ pub fn build_neighbor_solicitation(src_mac: MacAddr, target_ip: Ipv6Addr) -> Vec
         ns.set_target_addr(target_ip);
         ns.set_checksum(0);
     }
-    write_lladdr_option(&mut buf[NDP_FIXED_LEN..], NdpOptionTypes::SourceLLAddr, src_mac);
+    if with_lladdr {
+        write_lladdr_option(&mut buf[NDP_FIXED_LEN..], NdpOptionTypes::SourceLLAddr, src_mac);
+    }
+    let checksum = pnet_packet::icmpv6::checksum(
+        &Icmpv6Packet::new(&buf).expect("just built this"),
+        &src_ip,
+        &solicited_node_multicast(target_ip),
+    );
+    let mut ns =
+        MutableNeighborSolicitPacket::new(&mut buf).expect("neighbor solicitation buffer sized correctly");
+    ns.set_checksum(checksum);
     buf
 }
 
@@ -825,4 +840,64 @@ pub fn parse_icmp_timestamp_reply(l4_payload: &[u8]) -> Option<(u16, u16)> {
     let identifier = u16::from_be_bytes([body[0], body[1]]);
     let sequence = u16::from_be_bytes([body[2], body[3]]);
     Some((identifier, sequence))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The receiver's check, written out independently of pnet (RFC 4443
+    /// §2.3): the one's complement sum over pseudo-header and message,
+    /// checksum included, is all ones.
+    fn icmpv6_checksum_is_valid(src: Ipv6Addr, dst: Ipv6Addr, message: &[u8]) -> bool {
+        let mut data = Vec::new();
+        data.extend_from_slice(&src.octets());
+        data.extend_from_slice(&dst.octets());
+        data.extend_from_slice(&(message.len() as u32).to_be_bytes());
+        data.extend_from_slice(&[0, 0, 0, 58]);
+        data.extend_from_slice(message);
+        let mut sum: u32 = data
+            .chunks(2)
+            .map(|c| u32::from(u16::from_be_bytes([c[0], c.get(1).copied().unwrap_or(0)])))
+            .sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum == 0xffff
+    }
+
+    #[test]
+    fn icmpv6_messages_have_valid_checksums() {
+        let mac = MacAddr::new(2, 0, 0, 0, 0, 1);
+        let us: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let them: Ipv6Addr = "2001:db8::abcd:ef12".parse().unwrap();
+        let group = solicited_node_multicast(them);
+        assert_eq!(group, "ff02::1:ffcd:ef12".parse::<Ipv6Addr>().unwrap());
+
+        let ns = build_neighbor_solicitation(mac, us, them);
+        assert!(icmpv6_checksum_is_valid(us, group, &ns));
+        assert_eq!(parse_neighbor_solicitation(&ns), Some((them, Some(mac))));
+
+        let na = build_neighbor_advertisement(mac, us, them);
+        assert!(icmpv6_checksum_is_valid(us, them, &na));
+        assert_eq!(parse_neighbor_advertisement(&na), Some((us, Some(mac))));
+
+        assert!(icmpv6_checksum_is_valid(us, them, &build_icmpv6_echo_request(us, them, 7, 1)));
+    }
+
+    /// Duplicate Address Detection asks from `::`, and must not carry our MAC
+    /// as an option then.
+    #[test]
+    fn duplicate_address_probe_has_no_link_layer_option() {
+        let candidate: Ipv6Addr = "2001:db8::5".parse().unwrap();
+        let probe =
+            build_neighbor_solicitation(MacAddr::new(2, 0, 0, 0, 0, 1), Ipv6Addr::UNSPECIFIED, candidate);
+        assert_eq!(probe.len(), 24);
+        assert!(icmpv6_checksum_is_valid(
+            Ipv6Addr::UNSPECIFIED,
+            solicited_node_multicast(candidate),
+            &probe
+        ));
+        assert_eq!(parse_neighbor_solicitation(&probe), Some((candidate, None)));
+    }
 }

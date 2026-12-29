@@ -331,7 +331,7 @@ fn resolve_mac_v6(
     let solicited_node = solicited_node_multicast(target);
     let dst_mac = multicast_mac_for_ipv6(solicited_node);
 
-    let ns_payload = build_neighbor_solicitation(ctx.mac, target);
+    let ns_payload = build_neighbor_solicitation(ctx.mac, our_ipv6, target);
     let ip_packet = build_ipv6_packet(
         our_ipv6,
         solicited_node,
@@ -796,7 +796,7 @@ fn do_arp_ping_v6(
     let solicited_node = solicited_node_multicast(target);
     let dst_mac = multicast_mac_for_ipv6(solicited_node);
 
-    let ns_payload = build_neighbor_solicitation(ctx.mac, target);
+    let ns_payload = build_neighbor_solicitation(ctx.mac, source_ip, target);
     let ip_packet = build_ipv6_packet(
         source_ip,
         solicited_node,
@@ -917,7 +917,7 @@ fn do_duplicate_check_v6(
     let solicited_node = solicited_node_multicast(candidate);
     let dst_mac = multicast_mac_for_ipv6(solicited_node);
 
-    let ns_payload = build_neighbor_solicitation(ctx.mac, candidate);
+    let ns_payload = build_neighbor_solicitation(ctx.mac, Ipv6Addr::UNSPECIFIED, candidate);
     let ip_packet = build_ipv6_packet(
         Ipv6Addr::UNSPECIFIED,
         solicited_node,
