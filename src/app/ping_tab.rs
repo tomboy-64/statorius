@@ -18,7 +18,8 @@ use super::widgets::{
 };
 use super::{PingMethodChoice, StatoriusApp, list_files};
 
-/// Sweeping a subnet larger than this via `a.b.c.d/n` in the target box is
+/// Entering more targets than this at once in the target box, by ranges
+/// (`a.b.c.d/n`) or one by one, is
 /// refused outright (with a specific error) rather than silently expanding
 /// into thousands of continuous pingers from a typo'd prefix length.
 const MAX_SWEEP_HOSTS: u64 = 512;
@@ -209,6 +210,13 @@ impl StatoriusApp {
                         return;
                     }
                 }
+            }
+            if targets.len() as u64 > MAX_SWEEP_HOSTS {
+                self.last_error = Some(format!(
+                    "These are {} addresses, too many to ping at once (limit: {MAX_SWEEP_HOSTS})",
+                    targets.len()
+                ));
+                return;
             }
 
             let method = match self.current_ping_method(None) {
@@ -1234,6 +1242,15 @@ mod tests {
         t.app.submit_ping_target();
         assert_eq!(t.app.last_error, None);
         assert_eq!(started(&mut t).len(), 511);
+    }
+
+    #[test]
+    fn the_sweep_limit_holds_for_all_ranges_together() {
+        let mut t = test_app();
+        t.app.target_input = "10.0.0.0/23, 10.0.2.0/23".to_owned();
+        t.app.submit_ping_target();
+        assert!(t.app.last_error.as_ref().unwrap().contains("1020 addresses"), "{:?}", t.app.last_error);
+        assert!(started(&mut t).is_empty());
     }
 
     #[test]
