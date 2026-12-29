@@ -25,6 +25,7 @@ impl StatoriusApp {
         }
 
         let transactions = self.dhcp_state.snapshot();
+        self.dhcp_open.retain(|key, _| transactions.iter().any(|t| (t.version, t.xid) == *key));
 
         if let Some(error) = self.dhcp_state.sniffer_error() {
             ui.colored_label(

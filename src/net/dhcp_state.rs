@@ -18,6 +18,10 @@ use std::sync::{Arc, Mutex};
 
 use super::dhcp::{DhcpMessageWire, DhcpVersion};
 
+/// How many messages are kept, so that weeks of capturing don't fill the
+/// memory. Beyond that, the exchange that was quiet for the longest time goes.
+const MAX_MESSAGES: usize = 2000;
+
 /// Every captured message sharing one DHCP transaction id, in the order
 /// they were captured.
 #[derive(Debug, Clone)]
@@ -52,6 +56,7 @@ impl DhcpState {
     /// for it.
     pub fn record(&self, msg: DhcpMessageWire) {
         let mut map = self.inner.lock().unwrap();
+        let current = (msg.version, msg.xid);
         let entry = map.entry((msg.version, msg.xid)).or_insert_with(|| DhcpTransaction {
             version: msg.version,
             xid: msg.xid,
@@ -59,6 +64,16 @@ impl DhcpState {
             messages: Vec::new(),
         });
         entry.messages.push(msg);
+
+        while map.values().map(|t| t.messages.len()).sum::<usize>() > MAX_MESSAGES {
+            let last_seen = |t: &DhcpTransaction| t.messages.last().map(|m| m.captured_at_unix_ms);
+            let others = map.iter().filter(|(key, _)| **key != current);
+            if let Some(oldest) = others.min_by_key(|(_, t)| last_seen(t)).map(|(key, _)| *key) {
+                map.remove(&oldest);
+            } else if let Some(transaction) = map.get_mut(&current) {
+                transaction.messages.remove(0);
+            }
+        }
     }
 
     /// Record the sniffer's startup outcome - `None` means it's genuinely
@@ -125,5 +140,25 @@ mod tests {
         // Oldest exchange first.
         assert_eq!(snapshot[0].version, DhcpVersion::V4);
         assert_eq!(snapshot[1].version, DhcpVersion::V6);
+    }
+
+    #[test]
+    fn only_so_many_messages_are_kept() {
+        let state = DhcpState::new();
+        let max = MAX_MESSAGES as u64;
+        state.record(msg(DhcpVersion::V4, 1, 0));
+        state.record(msg(DhcpVersion::V4, 2, 1));
+        state.record(msg(DhcpVersion::V4, 1, 2)); // still going on
+        for at in 3..=max {
+            state.record(msg(DhcpVersion::V4, 3, at));
+        }
+        let kept = || state.snapshot().iter().map(|t| (t.xid, t.messages.len())).collect::<Vec<_>>();
+        assert_eq!(kept(), [(1, 2), (3, MAX_MESSAGES - 2)]);
+        // A single client that never stops asking.
+        for at in 1..=5 {
+            state.record(msg(DhcpVersion::V4, 3, max + at));
+        }
+        assert_eq!(kept(), [(3, MAX_MESSAGES)]);
+        assert_eq!(state.snapshot()[0].messages.last().unwrap().captured_at_unix_ms, max + 5);
     }
 }
