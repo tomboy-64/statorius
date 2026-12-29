@@ -190,13 +190,13 @@ impl StatoriusApp {
                                 });
 
                                 // Speeds
-                                if let Some(tx) = iface.transmit_speed {
+                                if let Some(tx) = known_speed(iface.transmit_speed) {
                                     ui.horizontal(|ui| {
                                         ui.strong("TX Speed:");
                                         ui.label(format_bps(tx));
                                     });
                                 }
-                                if let Some(rx) = iface.receive_speed {
+                                if let Some(rx) = known_speed(iface.receive_speed) {
                                     ui.horizontal(|ui| {
                                         ui.strong("RX Speed:");
                                         ui.label(format_bps(rx));
@@ -235,6 +235,12 @@ fn interface_open_state(open: &mut Vec<(bool, bool, bool)>, index: usize) -> &mu
         open.resize(index + 1, (false, false, false));
     }
     &mut open[index]
+}
+
+/// Windows gives the highest possible number for an adapter whose speed it
+/// doesn't know, such as one without a cable.
+fn known_speed(bps: Option<u64>) -> Option<u64> {
+    bps.filter(|&bps| bps != u64::MAX)
 }
 
 /// Renders a bits-per-second speed as e.g. "1Gbps" instead of a raw bit
@@ -344,7 +350,6 @@ mod tests {
             (100_000_000, "100Mbps"),
             (2_500_000_000, "2.5Gbps"),
             (1_234_567_890, "1.23Gbps"),
-            (u64::MAX, "18446.74Pbps"),
         ] {
             assert_eq!(format_bps(bps), text);
         }
@@ -359,5 +364,14 @@ mod tests {
         });
         let screen = interfaces_tab(vec![iface]);
         assert!(screen.texts().iter().any(|(t, _)| t == "192.0.2.1"));
+    }
+
+    #[test]
+    fn an_unknown_speed_is_not_shown() {
+        let mut iface = interface(1, "eth0", Some([192, 0, 2, 7]));
+        iface.receive_speed = Some(u64::MAX);
+        let mut screen = interfaces_tab(vec![iface]);
+        screen.click("Advanced");
+        assert!(screen.shows("TX Speed:") && !screen.shows("RX Speed:"));
     }
 }
