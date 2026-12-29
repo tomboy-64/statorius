@@ -262,12 +262,7 @@ impl StatoriusApp {
         };
         self.last_error = None;
 
-        let servers: Vec<IpAddr> = self
-            .dns_shared
-            .get()
-            .into_iter()
-            .filter(|ip| *self.dns_selected.get(ip).unwrap_or(&true))
-            .collect();
+        let servers: Vec<IpAddr> = self.checked_dns_servers();
 
         let (respond_to, rx) = oneshot::channel();
         let command = DnsCommand::Resolve { name: trimmed.clone(), servers, respond_to };
@@ -488,12 +483,7 @@ impl StatoriusApp {
             _ => None,
         };
         if let Some(name) = next_name {
-            let servers: Vec<IpAddr> = self
-                .dns_shared
-                .get()
-                .into_iter()
-                .filter(|ip| *self.dns_selected.get(ip).unwrap_or(&true))
-                .collect();
+            let servers: Vec<IpAddr> = self.checked_dns_servers();
             let (respond_to, rx) = oneshot::channel();
             let command = DnsCommand::Resolve {
                 name: name.clone(),
@@ -1383,6 +1373,25 @@ mod tests {
         let errors = t.app.ping_list_errors.unwrap();
         assert_eq!(errors.len(), 2);
         assert!(errors[0].starts_with("fe80::1: ") && errors[1] == "bad.example: NXDOMAIN", "{errors:?}");
+    }
+
+    #[test]
+    fn names_are_looked_up_on_every_checked_server() {
+        let mut t = test_app();
+        let (system, unchecked, added) = (ip("192.0.2.1"), ip("192.0.2.2"), ip("192.0.2.3"));
+        t.app.dns_shared.set(vec![system, unchecked]);
+        t.app.dns_selected.insert(unchecked, false);
+        t.app.dns_manual_servers.push(added);
+        t.app.target_input = "example.com".to_owned();
+        t.app.submit_ping_target();
+        let file = ListFile::new("lookup.ips");
+        std::fs::write(&file.path, "example.org\n").unwrap();
+        t.app.load_ping_targets(&file.name);
+        t.app.poll_ping_list_load();
+        for expected in ["example.com", "example.org"] {
+            let Ok(DnsCommand::Resolve { name, servers, .. }) = t.lookups.try_recv() else { panic!("no lookup") };
+            assert_eq!((name.as_str(), servers), (expected, vec![system, added]));
+        }
     }
 
     #[test]

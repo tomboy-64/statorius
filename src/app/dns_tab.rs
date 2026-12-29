@@ -229,6 +229,13 @@ impl StatoriusApp {
         all
     }
 
+    /// The servers to ask: all of `combined_dns_servers` that aren't unchecked.
+    pub(super) fn checked_dns_servers(&self) -> Vec<IpAddr> {
+        let mut servers = self.combined_dns_servers();
+        servers.retain(|ip| *self.dns_selected.get(ip).unwrap_or(&true));
+        servers
+    }
+
     /// Parses `dns_add_input` as an IP and, if valid, adds it as a manually
     /// managed server (pre-checked). Leaves `dns_add_error` set - rendered
     /// in red below the add field - if it isn't a valid address.
@@ -265,11 +272,7 @@ impl StatoriusApp {
             return;
         };
 
-        let selected: Vec<IpAddr> = self
-            .combined_dns_servers()
-            .into_iter()
-            .filter(|ip| *self.dns_selected.get(ip).unwrap_or(&true))
-            .collect();
+        let selected: Vec<IpAddr> = self.checked_dns_servers();
         let contents = selected.iter().map(IpAddr::to_string).collect::<Vec<_>>().join("\n");
 
         match std::fs::write(&path, contents) {
@@ -480,11 +483,7 @@ impl StatoriusApp {
         self.dns_query_error = None;
 
         let record_type = self.dns_query_type;
-        let selected_servers: Vec<IpAddr> = self
-            .combined_dns_servers()
-            .into_iter()
-            .filter(|ip| *self.dns_selected.get(ip).unwrap_or(&true))
-            .collect();
+        let selected_servers: Vec<IpAddr> = self.checked_dns_servers();
 
         if self.dns_query_trace {
             let (respond_to, rx) = oneshot::channel();
