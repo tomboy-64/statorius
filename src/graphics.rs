@@ -840,6 +840,7 @@ fn restart(ctx: &egui::Context, after_fallback: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::test_support::Screen;
 
     const ALL: [BackendChoice; 4] = [
         BackendChoice::Auto,
@@ -899,7 +900,147 @@ mod tests {
             std::fs::write(&path, "dx12\n").unwrap();
             assert_eq!(BackendChoice::load(), BackendChoice::Auto);
         }
+
+        // Picked in the About tab, which offers a restart to apply it.
+        let mut screen = panel(&[Backend::Vulkan, Backend::Gl]);
+        assert!(!screen.shows("Restart now"));
+        screen.click("OpenGL");
+        assert!(screen.shows("Takes effect after a restart.") && screen.shows("Restart now"));
+        assert_eq!(BackendChoice::load(), BackendChoice::OpenGl);
+        screen.click("Auto (Vulkan, then OpenGL)");
+        assert!(!screen.shows("Restart now"));
+        assert_eq!(BackendChoice::load(), BackendChoice::Auto);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The section of the About tab on a computer with an adapter for each of
+    /// `backends`, running on the first.
+    fn panel(backends: &[Backend]) -> Screen<GraphicsPanel> {
+        let adapter = |backend| AdapterSummary {
+            backend,
+            name: "Test GPU".to_owned(),
+            device_type: DeviceType::Cpu,
+            driver: "driver 1.0".to_owned(),
+        };
+        let panel = GraphicsPanel {
+            info: Some(GraphicsInfo {
+                active: adapter(backends[0]),
+                all: backends.iter().map(|b| adapter(*b)).collect(),
+            }),
+            choice: BackendChoice::Auto,
+            choice_at_start: BackendChoice::Auto,
+            env_override: None,
+            restricted: false,
+            fallback_failed: None,
+            probes: vec![(BackendChoice::OpenGl, LibraryProbe::Missing(&["libtest.so"]))],
+            message: None,
+        };
+        Screen::of(panel, |ui, panel| panel.ui(ui))
+    }
+
+    #[test]
+    fn the_about_tab_shows_the_adapter_in_use() {
+        let mut screen = panel(&[Backend::Vulkan, Backend::Gl]);
+        for text in ["Vulkan", "Test GPU", "Software (CPU)", "driver 1.0"] {
+            assert!(screen.shows(text), "{text}");
+        }
+        screen.click("Detected adapters");
+        assert!(screen.shows("Vulkan - Test GPU (Software (CPU))  <- in use"));
+        assert!(screen.texts().iter().any(|(t, _)| t == "OpenGL - Test GPU (Software (CPU))"));
+        assert!(!screen.shows("fallback") && !screen.shows("instead."));
+    }
+
+    #[test]
+    fn a_backend_without_an_adapter_cannot_be_picked() {
+        if !BackendChoice::selectable().contains(&BackendChoice::OpenGl) {
+            return;
+        }
+        let mut screen = panel(&[Backend::Vulkan]);
+        assert!(screen.enabled("Vulkan") && !screen.enabled("OpenGL"));
+        assert!(screen.shows("OpenGL is not available here: libtest.so not found."));
+        screen.click("OpenGL");
+        assert_eq!(screen.choice, BackendChoice::Auto);
+        // Without its library missing, it is the driver.
+        screen.probes.clear();
+        screen.draw();
+        assert!(screen.shows(no_adapter_hint(BackendChoice::OpenGl)));
+        // With only one backend enabled, nothing is known about the others.
+        screen.restricted = true;
+        screen.draw();
+        assert!(screen.enabled("OpenGL") && !screen.shows("not available"));
+    }
+
+    #[test]
+    fn running_on_another_backend_than_wanted_is_explained() {
+        let mut screen = panel(&[Backend::Vulkan]);
+        (screen.choice, screen.choice_at_start) = (BackendChoice::OpenGl, BackendChoice::OpenGl);
+        screen.draw();
+        assert!(screen.shows("OpenGL was requested but is not available here - running on Vulkan instead."));
+
+        screen.fallback_failed = Some("gl".to_owned());
+        screen.draw();
+        assert!(screen.shows("Starting on the preferred backend failed (gl) - running on Vulkan"));
+        assert!(!screen.shows("was requested"));
+
+        (screen.fallback_failed, screen.env_override) = (None, Some("vulkan".to_owned()));
+        screen.draw();
+        assert!(screen.shows("WGPU_BACKEND=vulkan is set and overrides the setting below"));
+        assert!(!screen.shows("was requested"));
+        if !BackendChoice::selectable().is_empty() {
+            assert!(!screen.enabled("Vulkan"));
+        }
+    }
+
+    /// Set for the processes that play an app whose window can't be created,
+    /// to the directory they may write to.
+    #[cfg(target_os = "linux")]
+    const FAILING_START: &str = "STATORIUS_TEST_FAILING_START";
+
+    /// Real processes: this test starts itself, and `startup_failure` then
+    /// restarts that process on the next backend.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_backend_is_tried_once_before_giving_up() {
+        use std::io::Write;
+        if let Some(dir) = std::env::var_os(FAILING_START) {
+            let backend = std::env::var("WGPU_BACKEND").unwrap_or_else(|_| "first".to_owned());
+            let mut tried = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(PathBuf::from(dir).join("tried"))
+                .unwrap();
+            writeln!(tried, "{backend}").unwrap();
+            record_selected(if backend == "gl" { Backend::Gl } else { Backend::Vulkan });
+            let error = eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::NoSurfaceFormatsAvailable);
+            crate::startup_failure::handle(&error, BackendChoice::Auto);
+        }
+
+        let dir = std::env::temp_dir().join(format!("statorius-start-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["graphics::tests::each_backend_is_tried_once_before_giving_up", "--exact"])
+            .env(FAILING_START, &dir)
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("PATH", "") // no zenity, no dialog
+            .env_remove("WGPU_BACKEND")
+            .env_remove(FALLBACK_ENV)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "handed over to the next process");
+        let log = dir.join("statorius/startup-error.log");
+        for _ in 0..200 {
+            if std::fs::read_to_string(&log).is_ok_and(|text| !text.is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(log.contains("There was no valid format for the surface at all."), "{log}");
+        assert!(log.contains("No usable graphics backend was found.") && log.contains("libvulkan.so.1"), "{log}");
+        assert_eq!(std::fs::read_to_string(dir.join("tried")).unwrap(), "first\ngl\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     const ORDER: [GpuApi; 3] = [GpuApi::Vulkan, GpuApi::OpenGl, GpuApi::Dx12];
