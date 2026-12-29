@@ -1,5 +1,5 @@
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use eframe::egui;
 use tokio::sync::{mpsc, oneshot};
 
@@ -11,8 +11,12 @@ use crate::net::l2_pinger::{L2PingEntry, L2Phase, L2PingerCommand, L2PingerKey, 
 use super::widgets::{render_average_indicator, render_last_indicator, render_since_indicator};
 use super::StatoriusApp;
 
+/// How long after a duplicate check that failed the next one is made.
+const CHECK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Live validation state for the L2 pinger add-form's *source* IP field:
-/// black (invalid) / yellow (checking) / red (duplicate) / green (clear).
+/// black (invalid) / yellow (checking, or couldn't) / red (duplicate) / green
+/// (clear).
 /// Duplicate-checking is about the source address the user intends to send
 /// from, not the ping target - see the module-level notes in `l2_pinger`.
 #[derive(Clone, PartialEq)]
@@ -21,6 +25,8 @@ pub(super) enum L2InputValidation {
     /// The address is fine, but the VLAN field isn't; says why.
     InvalidVlan(String),
     Checking,
+    /// The check failed; says why and when.
+    Unchecked(String, Instant),
     Duplicate(Vec<String>),
     Clear,
 }
@@ -41,13 +47,16 @@ impl StatoriusApp {
                         }
                         // Inconclusive - the field itself parses fine, but we
                         // couldn't confirm it's clear, so don't claim green.
-                        L2DuplicateOutcomeWire::Error(_) => L2InputValidation::Checking,
+                        L2DuplicateOutcomeWire::Error(reason) => {
+                            L2InputValidation::Unchecked(reason, Instant::now())
+                        }
                     };
                 }
                 Err(oneshot::error::TryRecvError::Empty) => return, // still checking
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.l2_input_check_rx = None;
-                    self.l2_input_validation = L2InputValidation::Invalid;
+                    let reason = "the request was dropped".to_owned();
+                    self.l2_input_validation = L2InputValidation::Unchecked(reason, Instant::now());
                 }
             }
         }
@@ -57,7 +66,9 @@ impl StatoriusApp {
             self.l2_pinger_source_input.trim(),
             self.l2_pinger_vlan_input.trim()
         );
-        if key == self.l2_input_validated_for {
+        let retry = matches!(&self.l2_input_validation,
+            L2InputValidation::Unchecked(_, at) if at.elapsed() >= CHECK_RETRY_INTERVAL);
+        if key == self.l2_input_validated_for && !retry {
             return; // nothing changed since the last check
         }
         self.l2_input_validated_for = key;
@@ -85,7 +96,8 @@ impl StatoriusApp {
                 if self.l2_job_tx.try_send(job).is_ok() {
                     self.l2_input_check_rx = Some(rx);
                 } else {
-                    self.l2_input_validation = L2InputValidation::Invalid;
+                    let reason = "too many requests are waiting".to_owned();
+                    self.l2_input_validation = L2InputValidation::Unchecked(reason, Instant::now());
                 }
             }
         }
@@ -407,7 +419,7 @@ pub(super) fn render_l2_checkbox(
 }
 
 /// Live validation dot for the L2 pinger add-form's *source* IP field: black
-/// (invalid) / yellow (checking) / red (duplicate) / green (clear).
+/// (invalid) / yellow (checking, or couldn't) / red (duplicate) / green (clear).
 fn render_l2_input_indicator(ui: &mut egui::Ui, validation: &L2InputValidation) {
     let (color, hover_text) = match validation {
         L2InputValidation::Invalid => (
@@ -418,6 +430,10 @@ fn render_l2_input_indicator(ui: &mut egui::Ui, validation: &L2InputValidation) 
         L2InputValidation::Checking => (
             egui::Color32::from_rgb(210, 180, 20),
             "Checking whether this IP is already in use...".to_owned(),
+        ),
+        L2InputValidation::Unchecked(reason, _) => (
+            egui::Color32::from_rgb(210, 180, 20),
+            format!("Couldn't check whether this IP is already in use: {reason}. Trying again shortly."),
         ),
         L2InputValidation::Duplicate(macs) => (
             egui::Color32::from_rgb(210, 60, 60),
@@ -679,6 +695,26 @@ mod tests {
         screen.write(0, "10.0.0");
         assert!(matches!(screen.app.l2_input_validation, L2InputValidation::Invalid));
         assert!(screen.l2_jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_failed_check_of_the_source_address_is_repeated() {
+        let mut t = test_app();
+        t.app.l2_pinger_source_input = "10.0.0.1".to_owned();
+        let mut check = |app: &mut StatoriusApp| {
+            app.update_l2_input_validation();
+            t.l2_jobs.try_recv().ok()
+        };
+        let Some(L2JobRequest::CheckDuplicate { respond_to, .. }) = check(&mut t.app) else { panic!() };
+        respond_to.send(L2DuplicateOutcomeWire::Error("cable unplugged".to_owned())).unwrap();
+        assert!(check(&mut t.app).is_none());
+        let L2InputValidation::Unchecked(reason, at) = &mut t.app.l2_input_validation else { panic!() };
+        assert_eq!(reason, "cable unplugged");
+        *at -= CHECK_RETRY_INTERVAL;
+        // Dropped without an answer, which isn't the fault of the address.
+        assert!(check(&mut t.app).is_some());
+        assert!(check(&mut t.app).is_none());
+        assert!(matches!(t.app.l2_input_validation, L2InputValidation::Unchecked(..)));
     }
 
     #[test]
