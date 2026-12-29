@@ -17,6 +17,7 @@ mod dhcp_tab;
 mod dns_tab;
 mod interfaces_tab;
 mod l2_tab;
+mod list_files;
 mod ping_tab;
 mod widgets;
 

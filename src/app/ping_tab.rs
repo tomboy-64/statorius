@@ -16,7 +16,7 @@ use super::dns_tab::QUERY_TYPE_CHOICES;
 use super::widgets::{
     render_cert_status, render_dns_history, render_dns_result, render_http_history, render_last_code_indicator, render_last_indicator, render_ping_average_indicator, render_since_indicator_pending,
 };
-use super::{PingMethodChoice, StatoriusApp};
+use super::{PingMethodChoice, StatoriusApp, list_files};
 
 /// Sweeping a subnet larger than this via `a.b.c.d/n` in the target box is
 /// refused outright (with a specific error) rather than silently expanding
@@ -353,21 +353,13 @@ impl StatoriusApp {
 
     /// Writes every currently-known target (running or paused - everything
     /// `snapshot()` returns), one literal IP per line, to `filename`
-    /// (appending `.ips` if it doesn't already end in that) in the same
-    /// directory as the running executable. Always literal IPs, never
+    /// (appending `.ips` if it doesn't already end in that) in the
+    /// user's config directory (see `list_files`). Always literal IPs, never
     /// hostnames - resolving is strictly a *load*-time concern, so a saved
     /// file is exactly what a fresh load of it would reproduce with zero
     /// DNS activity.
     fn save_ping_targets(&mut self, filename: &str) {
         let filename = normalize_ping_list_filename(filename.trim());
-        let Some(path) = ping_list_file_path(&filename) else {
-            self.ping_list_io_message = Some((
-                true,
-                "Could not determine the program's directory".to_owned(),
-            ));
-            return;
-        };
-
         // One line per address (with its `%interface` if scoped), even if
         // it runs several pingers.
         let targets: Vec<String> = self
@@ -380,18 +372,15 @@ impl StatoriusApp {
             .collect();
         let contents = targets.join(NATIVE_NEWLINE);
 
-        match std::fs::write(&path, contents) {
-            Ok(()) => {
+        match list_files::save(&filename, &contents) {
+            Ok(path) => {
                 self.ping_list_io_message = Some((
                     false,
                     format!("Saved {} target(s) to {}", targets.len(), path.display()),
                 ));
                 self.ping_list_save_input = None;
             }
-            Err(e) => {
-                self.ping_list_io_message =
-                    Some((true, format!("Failed to save '{}': {e}", path.display())));
-            }
+            Err(e) => self.ping_list_io_message = Some((true, e)),
         }
     }
 
@@ -405,19 +394,10 @@ impl StatoriusApp {
     /// noticeably before others.
     fn load_ping_targets(&mut self, filename: &str) {
         let filename = normalize_ping_list_filename(filename.trim());
-        let Some(path) = ping_list_file_path(&filename) else {
-            self.ping_list_io_message = Some((
-                true,
-                "Could not determine the program's directory".to_owned(),
-            ));
-            return;
-        };
-
-        let contents = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
+        let (path, contents) = match list_files::load(&filename) {
+            Ok(list) => list,
             Err(e) => {
-                self.ping_list_io_message =
-                    Some((true, format!("Failed to open '{}': {e}", path.display())));
+                self.ping_list_io_message = Some((true, e));
                 return;
             }
         };
@@ -1085,14 +1065,6 @@ fn normalize_ping_list_filename(name: &str) -> String {
     } else {
         format!("{name}.ips")
     }
-}
-
-/// Resolves `filename` against the directory the running executable lives
-/// in - same convention `dns_tab` uses for `.dns` files.
-fn ping_list_file_path(filename: &str) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    Some(dir.join(filename))
 }
 
 /// One comma-separated part of the target box, expanded into its literal

@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::path::PathBuf;
 use eframe::egui;
 use hickory_resolver::proto::rr::RecordType;
 use tokio::sync::oneshot;
@@ -8,7 +7,7 @@ use tokio::sync::oneshot;
 use crate::net::dns::DnsCommand;
 use crate::net::dns_query::{DnsAnswer, QueryOptions, QueryOutcome, ResponseFlags, TraceHop, TraceOutcome};
 
-use super::StatoriusApp;
+use super::{StatoriusApp, list_files};
 
 /// Record types offered in the Query panel's dropdown - the common ones a
 /// network engineer would actually reach for, not every one of the ~35
@@ -260,32 +259,22 @@ impl StatoriusApp {
     }
 
     /// Writes every currently-checked server, one per line, to `filename`
-    /// (appending `.dns` if it doesn't already end in that) in the same
-    /// directory as the running executable.
+    /// (appending `.dns` if it doesn't already end in that) in the
+    /// user's config directory (see `list_files`).
     fn save_dns_servers(&mut self, filename: &str) {
         let filename = normalize_dns_filename(filename.trim());
-        let Some(path) = dns_file_path(&filename) else {
-            self.dns_io_message = Some((
-                true,
-                "Could not determine the program's directory".to_owned(),
-            ));
-            return;
-        };
-
         let selected: Vec<IpAddr> = self.checked_dns_servers();
         let contents = selected.iter().map(IpAddr::to_string).collect::<Vec<_>>().join("\n");
 
-        match std::fs::write(&path, contents) {
-            Ok(()) => {
+        match list_files::save(&filename, &contents) {
+            Ok(path) => {
                 self.dns_io_message = Some((
                     false,
                     format!("Saved {} server(s) to {}", selected.len(), path.display()),
                 ));
                 self.dns_save_input = None;
             }
-            Err(e) => {
-                self.dns_io_message = Some((true, format!("Failed to save '{}': {e}", path.display())));
-            }
+            Err(e) => self.dns_io_message = Some((true, e)),
         }
     }
 
@@ -297,19 +286,10 @@ impl StatoriusApp {
     /// whatever happened to already be checked.
     fn load_dns_servers(&mut self, filename: &str) {
         let filename = normalize_dns_filename(filename.trim());
-        let Some(path) = dns_file_path(&filename) else {
-            self.dns_io_message = Some((
-                true,
-                "Could not determine the program's directory".to_owned(),
-            ));
-            return;
-        };
-
-        let contents = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
+        let (path, contents) = match list_files::load(&filename) {
+            Ok(list) => list,
             Err(e) => {
-                self.dns_io_message =
-                    Some((true, format!("Failed to open '{}': {e}", path.display())));
+                self.dns_io_message = Some((true, e));
                 return;
             }
         };
@@ -678,15 +658,6 @@ fn normalize_dns_filename(name: &str) -> String {
     } else {
         format!("{name}.dns")
     }
-}
-
-/// Resolves `filename` against the directory the running executable lives
-/// in - `None` only if the OS can't tell us where our own binary is, which
-/// in practice never happens on Windows or Linux.
-fn dns_file_path(filename: &str) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    Some(dir.join(filename))
 }
 
 #[cfg(test)]
