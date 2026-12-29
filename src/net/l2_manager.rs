@@ -682,11 +682,11 @@ mod tests {
         helper.send(L2Message::PingResponse { id: 999, outcome: L2PingOutcomeWire::Timeout }).await;
         helper.send(L2Message::DuplicateCheckResponse { id, outcome: L2DuplicateOutcomeWire::Clear }).await;
         helper
-            .send(L2Message::PingResponse { id: ids[1], outcome: L2PingOutcomeWire::Success { rtt_ms: 2 } })
+            .send(L2Message::PingResponse { id: ids[1], outcome: L2PingOutcomeWire::Success { rtt_us: 2 } })
             .await;
         helper.send(L2Message::PingResponse { id: ids[0], outcome: L2PingOutcomeWire::Timeout }).await;
         assert!(matches!(check.await, Ok(L2DuplicateOutcomeWire::Clear)));
-        assert!(matches!(second.await, Ok(L2PingOutcomeWire::Success { rtt_ms: 2 })));
+        assert!(matches!(second.await, Ok(L2PingOutcomeWire::Success { rtt_us: 2 })));
         assert!(matches!(first.await, Ok(L2PingOutcomeWire::Timeout)));
     }
 

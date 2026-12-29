@@ -358,9 +358,9 @@ async fn run_rounds(
         }
 
         let result = match outcome {
-            L2PingOutcomeWire::Success { rtt_ms } => {
+            L2PingOutcomeWire::Success { rtt_us } => {
                 state.set_phase(key, L2Phase::Success);
-                PingResult::Success(Duration::from_millis(rtt_ms))
+                PingResult::Success(Duration::from_micros(rtt_us))
             }
             L2PingOutcomeWire::Timeout => {
                 state.set_phase(key, L2Phase::Failed);
@@ -569,9 +569,11 @@ mod tests {
         // The next request is the next round's check, not a ping.
         answer_check(&mut jobs, L2DuplicateOutcomeWire::Clear).await;
         let Some(L2JobRequest::Ping { respond_to, .. }) = jobs.recv().await else { panic!("no ping") };
-        respond_to.send(L2PingOutcomeWire::Success { rtt_ms: 4 }).unwrap();
+        respond_to.send(L2PingOutcomeWire::Success { rtt_us: 250 }).unwrap();
         let entry = entry_when(&state, |e| e.attempts == 2).await;
         assert_eq!((entry.successes, entry.duplicate_macs.len()), (1, 0));
+        // Local networks answer in less than a millisecond.
+        assert_eq!(entry.last_result.unwrap().rtt(), Some(Duration::from_micros(250)));
     }
 
     #[tokio::test]

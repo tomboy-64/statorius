@@ -132,14 +132,7 @@ pub async fn run_l2_helper(endpoint: String) {
                 // dedicated thread enforces "one ping in flight at a time".
                 let writer = writer.clone();
                 tokio::spawn(async move {
-                    let outcome = match rx.await {
-                        Ok(L2PingOutcome::Success { rtt }) => L2PingOutcomeWire::Success {
-                            rtt_ms: rtt.as_millis() as u64,
-                        },
-                        Ok(L2PingOutcome::Timeout) => L2PingOutcomeWire::Timeout,
-                        Ok(L2PingOutcome::Error(e)) => L2PingOutcomeWire::Error(e),
-                        Err(_) => L2PingOutcomeWire::Error("engine dropped the request".to_owned()),
-                    };
+                    let outcome = ping_outcome_to_wire(rx.await);
                     let _ = send(&writer, &L2Message::PingResponse { id, outcome }).await;
                 });
             }
@@ -171,14 +164,7 @@ pub async fn run_l2_helper(endpoint: String) {
                 }
                 let writer = writer.clone();
                 tokio::spawn(async move {
-                    let outcome = match rx.await {
-                        Ok(L2PingOutcome::Success { rtt }) => L2PingOutcomeWire::Success {
-                            rtt_ms: rtt.as_millis() as u64,
-                        },
-                        Ok(L2PingOutcome::Timeout) => L2PingOutcomeWire::Timeout,
-                        Ok(L2PingOutcome::Error(e)) => L2PingOutcomeWire::Error(e),
-                        Err(_) => L2PingOutcomeWire::Error("engine dropped the request".to_owned()),
-                    };
+                    let outcome = ping_outcome_to_wire(rx.await);
                     let _ = send(&writer, &L2Message::ArpPingResponse { id, outcome }).await;
                 });
             }
@@ -210,14 +196,7 @@ pub async fn run_l2_helper(endpoint: String) {
                 }
                 let writer = writer.clone();
                 tokio::spawn(async move {
-                    let outcome = match rx.await {
-                        Ok(L2PingOutcome::Success { rtt }) => L2PingOutcomeWire::Success {
-                            rtt_ms: rtt.as_millis() as u64,
-                        },
-                        Ok(L2PingOutcome::Timeout) => L2PingOutcomeWire::Timeout,
-                        Ok(L2PingOutcome::Error(e)) => L2PingOutcomeWire::Error(e),
-                        Err(_) => L2PingOutcomeWire::Error("engine dropped the request".to_owned()),
-                    };
+                    let outcome = ping_outcome_to_wire(rx.await);
                     let _ = send(&writer, &L2Message::TimestampPingResponse { id, outcome }).await;
                 });
             }
@@ -273,10 +252,34 @@ pub async fn run_l2_helper(endpoint: String) {
     }
 }
 
+/// The engine's answer to any kind of ping, as sent to the GUI.
+fn ping_outcome_to_wire(outcome: Result<L2PingOutcome, oneshot::error::RecvError>) -> L2PingOutcomeWire {
+    match outcome {
+        Ok(L2PingOutcome::Success { rtt }) => {
+            L2PingOutcomeWire::Success { rtt_us: rtt.as_micros() as u64 }
+        }
+        Ok(L2PingOutcome::Timeout) => L2PingOutcomeWire::Timeout,
+        Ok(L2PingOutcome::Error(e)) => L2PingOutcomeWire::Error(e),
+        Err(_) => L2PingOutcomeWire::Error("engine dropped the request".to_owned()),
+    }
+}
+
 async fn send<W>(writer: &Arc<Mutex<W>>, msg: &L2Message) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
     let mut guard = writer.lock().await;
     l2_ipc::send_message(&mut *guard, msg).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn round_trip_times_below_a_millisecond_reach_the_gui() {
+        let outcome = ping_outcome_to_wire(Ok(L2PingOutcome::Success { rtt: Duration::from_nanos(322_263) }));
+        assert!(matches!(outcome, L2PingOutcomeWire::Success { rtt_us: 322 }), "{outcome:?}");
+    }
 }

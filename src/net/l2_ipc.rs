@@ -108,11 +108,11 @@ pub enum L2Message {
     DhcpEvent(DhcpMessageWire),
 }
 
-/// Wire-friendly mirror of `l2_engine::L2PingOutcome` (millis instead of
-/// `Duration`, which isn't serde-friendly by default).
+/// Wire-friendly mirror of `l2_engine::L2PingOutcome` (microseconds
+/// instead of `Duration`, which isn't serde-friendly by default).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum L2PingOutcomeWire {
-    Success { rtt_ms: u64 },
+    Success { rtt_us: u64 },
     Timeout,
     Error(String),
 }
@@ -249,7 +249,7 @@ mod tests {
                 timeout_ms: 1000,
             },
             L2Message::DuplicateCheckRequest { id: 2, candidate: ip("2001:db8::1"), vlan: None, timeout_ms: 1 },
-            L2Message::PingResponse { id: 1, outcome: L2PingOutcomeWire::Success { rtt_ms: 3 } },
+            L2Message::PingResponse { id: 1, outcome: L2PingOutcomeWire::Success { rtt_us: 3 } },
             L2Message::DuplicateCheckResponse {
                 id: 2,
                 outcome: L2DuplicateOutcomeWire::Duplicate { macs: vec!["02:00:00:00:00:01".to_owned()] },
