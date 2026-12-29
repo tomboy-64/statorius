@@ -180,3 +180,23 @@ fn platform_requirements() -> &'static str {
 fn platform_requirements() -> &'static str {
     "This platform's raw-capture permission model isn't documented here yet."
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What it has to say depends on where the tests run.
+    #[test]
+    fn readiness_agrees_with_what_can_be_opened() {
+        let devices = Device::list().unwrap_or_default();
+        let loopback = devices.into_iter().find(|d| d.flags.is_loopback());
+        match (probe_l2_readiness(), loopback.map(try_open_promiscuous)) {
+            (L2Readiness::Ready { detail }, _) => assert!(detail.contains("Verified")),
+            (L2Readiness::NeedsElevation { detail }, opened) => {
+                assert!(!matches!(opened, Some(Ok(()))));
+                assert!(detail.ends_with(platform_requirements()), "{detail}");
+            }
+            (L2Readiness::Unavailable { detail }, opened) => assert!(opened.is_none(), "{detail}"),
+        }
+    }
+}

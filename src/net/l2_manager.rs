@@ -738,4 +738,105 @@ mod tests {
         let status = manager.status_when(|s| matches!(s, L2Status::Failed { .. })).await;
         assert!(matches!(status, L2Status::Failed { reason } if reason.contains("exited before connecting")));
     }
+
+    /// Set to the endpoint for the process that plays the elevated helper.
+    #[cfg(target_os = "linux")]
+    const HELPER_ENDPOINT: &str = "STATORIUS_TEST_HELPER_ENDPOINT";
+
+    /// Not a test by itself: `a_real_helper_does_every_job` runs it in another
+    /// process.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn helper_process() {
+        if let Ok(endpoint) = env::var(HELPER_ENDPOINT) {
+            super::super::l2_helper::run_l2_helper(endpoint).await;
+        }
+    }
+
+    /// The whole way from a request in the GUI to a frame on the wire and
+    /// back. The helper runs as a process of its own on another host, a
+    /// network namespace; this computer's kernel answers it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_real_helper_does_every_job() {
+        use crate::net::dhcp_sniffer::tests::v6_frame;
+        use crate::net::l2_engine::{open_capture, veth_tests::{Cable, ip, network}};
+
+        let _endpoint = ENDPOINT.lock().await;
+        let net = network(3);
+        let Some(cable) = Cable::new("m", &format!("{net}.1/24"), Some(&format!("{net}.2/24"))) else { return };
+        let ns = cable.namespace.as_ref().unwrap();
+        assert!(ip(&format!("-n {ns} route add default via {net}.1")));
+
+        let manager = start_manager(|_, endpoint| {
+            Command::new("ip")
+                .args(["netns", "exec", &format!("statoriusm{}", std::process::id())])
+                .arg(env::current_exe().unwrap())
+                .args(["net::l2_manager::tests::helper_process", "--exact"])
+                .env(HELPER_ENDPOINT, endpoint)
+                .stdout(Stdio::null())
+                .spawn()
+                .map(Some)
+                .map_err(|e| e.to_string())
+        });
+        manager.commands.send(L2Command::Activate).await.unwrap();
+        let status = manager.status_when(|s| !matches!(s, L2Status::Inactive | L2Status::Starting)).await;
+        assert!(matches!(&status, L2Status::Active { detail } if detail.contains(&cable.far)), "{status:?}");
+        assert_eq!(manager.dhcp.sniffer_error(), None);
+
+        let addr = |last: u8| format!("{net}.{last}").parse::<IpAddr>().unwrap();
+        let (us, helper, free) = (addr(1), addr(2), addr(99));
+        let timeout = Duration::from_millis(500);
+        type Job = fn(IpAddr, IpAddr, Duration, oneshot::Sender<L2PingOutcomeWire>) -> L2JobRequest;
+        let jobs: [Job; 3] = [
+            |source_ip, target, timeout, respond_to| {
+                L2JobRequest::Ping { source_ip, target, vlan: None, timeout, respond_to }
+            },
+            |source_ip, target, timeout, respond_to| {
+                L2JobRequest::ArpPing { source_ip, target, vlan: None, timeout, respond_to }
+            },
+            |source_ip, target, timeout, respond_to| {
+                L2JobRequest::TimestampPing { source_ip, target, vlan: None, timeout, respond_to }
+            },
+        ];
+        for (n, job) in jobs.into_iter().enumerate() {
+            let (respond_to, answer) = oneshot::channel();
+            assert!(manager.jobs.send(job(helper, us, timeout, respond_to)).await.is_ok());
+            let outcome = answer.await.unwrap();
+            assert!(matches!(outcome, L2PingOutcomeWire::Success { .. }), "job {n}: {outcome:?}");
+            let (respond_to, answer) = oneshot::channel();
+            assert!(manager.jobs.send(job(helper, free, timeout, respond_to)).await.is_ok());
+            let outcome = answer.await.unwrap();
+            assert!(!matches!(outcome, L2PingOutcomeWire::Success { .. }), "job {n}: {outcome:?}");
+        }
+        for (candidate, taken) in [(us, true), (free, false)] {
+            let (respond_to, answer) = oneshot::channel();
+            let job = L2JobRequest::CheckDuplicate { candidate, vlan: None, timeout, respond_to };
+            assert!(manager.jobs.send(job).await.is_ok());
+            match answer.await.unwrap() {
+                L2DuplicateOutcomeWire::Duplicate { macs } => assert!(taken && macs.len() == 1, "{macs:?}"),
+                L2DuplicateOutcomeWire::Clear => assert!(!taken),
+                L2DuplicateOutcomeWire::Error(e) => panic!("{e}"),
+            }
+        }
+
+        // DHCP traffic on the wire reaches the GUI without being asked for.
+        let mut wire = open_capture(&cable.context(&format!("{net}.1"))).unwrap();
+        let solicit = [1, 0xab, 0xcd, 0xef, 0, 8, 0, 2, 0, 0];
+        wire.sendpacket(v6_frame(None, 546, 547, &solicit)).unwrap();
+        for _ in 0..200 {
+            if !manager.dhcp.snapshot().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(manager.dhcp.snapshot()[0].messages[0].message_type, "SOLICIT");
+
+        // The helper ends by itself, before it would be killed.
+        let started = std::time::Instant::now();
+        manager.commands.send(L2Command::Deactivate).await.unwrap();
+        let status = manager.status_when(|s| matches!(s, L2Status::Inactive)).await;
+        assert!(matches!(status, L2Status::Inactive));
+        assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
+    }
 }

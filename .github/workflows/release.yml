@@ -97,7 +97,7 @@ jobs:
           TEST_BIN=$(cargo test --locked --no-run --message-format=json \
             | jq -r 'select(.profile.test == true and .executable != null) | .executable' | head -n1)
           echo "Test binary: $TEST_BIN"
-          sudo "$TEST_BIN" pcap:: dhcp_sniffer:: l2_engine::
+          sudo "$TEST_BIN" pcap:: dhcp_sniffer:: l2_engine:: l2_manager::
 
   build:
     name: Build on ${{ matrix.os }}

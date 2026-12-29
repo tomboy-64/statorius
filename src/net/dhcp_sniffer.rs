@@ -136,13 +136,13 @@ fn decode_frame(frame: &[u8]) -> Option<DhcpMessageWire> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const CLIENT_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
 
     /// Ethernet (optionally VLAN-tagged) + IPv6 + UDP + payload, built by hand.
-    fn v6_frame(vlan: Option<u16>, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    pub fn v6_frame(vlan: Option<u16>, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
         let mut f = vec![0x33, 0x33, 0, 1, 0, 2]; // IPv6 multicast MAC for ff02::1:2
         f.extend(CLIENT_MAC);
         if let Some(v) = vlan {

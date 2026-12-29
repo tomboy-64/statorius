@@ -1022,7 +1022,7 @@ mod tests {
 /// The jobs end to end over a veth pair, a virtual network cable. Needs Linux,
 /// root and the `ip` command; the tests skip themselves otherwise.
 #[cfg(all(test, target_os = "linux"))]
-mod veth_tests {
+pub(super) mod veth_tests {
     use super::*;
     use crate::net::l2_frame::tests::icmpv6_checksum_is_valid;
     use crate::pcap::{Active, Capture, Device};
@@ -1034,7 +1034,7 @@ mod veth_tests {
     /// The MAC address of a device that is gone.
     const OLD_DEVICE: MacAddr = MacAddr(2, 0, 0, 0, 9, 9);
 
-    fn ip(args: &str) -> bool {
+    pub fn ip(args: &str) -> bool {
         Command::new("ip")
             .args(args.split_whitespace())
             .output()
@@ -1043,22 +1043,22 @@ mod veth_tests {
 
     /// The first three octets of a network of this test alone, also among test
     /// processes running at the same time: captures are opened by address.
-    fn network(test: u32) -> String {
-        format!("10.231.{}", (std::process::id() * 3 + test) % 256)
+    pub fn network(test: u32) -> String {
+        format!("10.231.{}", (std::process::id() * 4 + test) % 256)
     }
 
     /// A veth pair named after the test process, removed when dropped.
-    struct Cable {
-        near: String,
-        far: String,
-        namespace: Option<String>,
+    pub struct Cable {
+        pub near: String,
+        pub far: String,
+        pub namespace: Option<String>,
     }
 
     impl Cable {
         /// `id` tells the cables of parallel tests apart. With `far_ipv4` the
         /// far end is a host of its own, a network namespace whose kernel
         /// answers; without, it is left to the test.
-        fn new(id: &str, near_ipv4: &str, far_ipv4: Option<&str>) -> Option<Self> {
+        pub fn new(id: &str, near_ipv4: &str, far_ipv4: Option<&str>) -> Option<Self> {
             let pid = std::process::id();
             let mut cable =
                 Self { near: format!("sn{id}{pid}"), far: format!("sf{id}{pid}"), namespace: None };
@@ -1088,7 +1088,7 @@ mod veth_tests {
             Some(cable)
         }
 
-        fn context(&self, ipv4: &str) -> InterfaceContext {
+        pub fn context(&self, ipv4: &str) -> InterfaceContext {
             InterfaceContext {
                 name: self.near.clone(),
                 mac: mac_of(&self.near),
