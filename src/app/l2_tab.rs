@@ -517,7 +517,10 @@ fn render_l2_pinger_controls(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::test_support::test_app;
+    use crate::app::ActiveTab;
+    use crate::app::test_support::{Screen, test_app};
+    use crate::net::l2_ipc::L2DuplicateOutcomeWire;
+    use crate::state::PingResult;
 
     #[test]
     fn addresses_with_prefix_are_parsed_and_checked() {
@@ -586,5 +589,78 @@ mod tests {
             (64, Some(12), Duration::from_millis(250), L2PingMethod::ArpNdp)
         );
         assert_eq!(t.app.known_vlans, [12]);
+    }
+
+    fn l2_tab() -> Screen {
+        let mut t = test_app();
+        t.app.l2_status.set(L2Status::Active { detail: String::new() });
+        t.app.active_tab = ActiveTab::L2Ping;
+        Screen::new(t)
+    }
+
+    #[test]
+    fn the_source_address_is_checked_while_typing() {
+        let mut screen = l2_tab();
+        for (address, outcome, clear) in [
+            ("10.0.0.1", L2DuplicateOutcomeWire::Clear, true),
+            ("10.0.0.2", L2DuplicateOutcomeWire::Duplicate { macs: vec!["02:00:00:00:00:09".to_owned()] }, false),
+        ] {
+            screen.write(0, address);
+            assert!(matches!(screen.app.l2_input_validation, L2InputValidation::Checking));
+            let Ok(L2JobRequest::CheckDuplicate { candidate, respond_to, .. }) = screen.l2_jobs.try_recv() else {
+                panic!("no check")
+            };
+            assert_eq!(candidate.to_string(), address);
+            assert!(respond_to.send(outcome).is_ok());
+            screen.draw();
+            match &screen.app.l2_input_validation {
+                L2InputValidation::Clear => assert!(clear),
+                L2InputValidation::Duplicate(macs) => assert!(!clear && macs[..] == ["02:00:00:00:00:09"]),
+                _ => panic!("{address} is still not judged"),
+            }
+        }
+        screen.write(0, "10.0.0");
+        assert!(matches!(screen.app.l2_input_validation, L2InputValidation::Invalid));
+        assert!(screen.l2_jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_l2_pinger_is_added_and_controlled_with_the_mouse() {
+        let mut screen = l2_tab();
+        screen.click("Add");
+        assert!(screen.shows("Enter a valid source IP address"));
+        screen.write(0, "10.0.0.1");
+        screen.write(1, "12");
+        screen.write(2, "10.0.0.2/24");
+        screen.choose(0, "Timestamp");
+        screen.click("Add");
+        let Ok(L2PingerCommand::Start { vlan: Some(12), method: L2PingMethod::Timestamp, .. }) =
+            screen.l2_pings.try_recv()
+        else {
+            panic!("not started")
+        };
+        // Used VLANs are offered again.
+        screen.write(1, "");
+        screen.click("12");
+        assert_eq!(screen.app.l2_pinger_vlan_input, "12");
+
+        let key: L2PingerKey = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let state = screen.app.l2_pinger_state.clone();
+        state.ensure_target(key.0, key.1, 24, Some(12), Duration::from_secs(1), L2PingMethod::ArpNdp);
+        state.record_result(key, PingResult::Success(Duration::from_micros(300)));
+        screen.draw();
+        assert!(screen.shows("10.0.0.2/24") && screen.shows("300.0\u{b5}s"), "{:?}", screen.texts());
+        screen.click("\u{23f9}");
+        assert!(matches!(screen.l2_pings.try_recv(), Ok(L2PingerCommand::Stop(k)) if k == key));
+        state.set_running(key, false);
+        screen.draw();
+        screen.click("\u{25b6}");
+        let Ok(L2PingerCommand::Start { prefix_len: 24, vlan: Some(12), method: L2PingMethod::ArpNdp, .. }) =
+            screen.l2_pings.try_recv()
+        else {
+            panic!("not resumed with its settings")
+        };
+        screen.click("X");
+        assert!(matches!(screen.l2_pings.try_recv(), Ok(L2PingerCommand::Delete(k)) if k == key));
     }
 }

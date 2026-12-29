@@ -128,7 +128,7 @@ impl L2PingerState {
         Self::default()
     }
 
-    fn ensure_target(
+    pub(crate) fn ensure_target(
         &self,
         source_ip: IpAddr,
         target: IpAddr,
@@ -149,21 +149,21 @@ impl L2PingerState {
         entry.method = method;
     }
 
-    fn set_phase(&self, key: L2PingerKey, phase: L2Phase) {
+    pub(crate) fn set_phase(&self, key: L2PingerKey, phase: L2Phase) {
         let mut map = self.inner.lock().unwrap();
         if let Some(e) = map.get_mut(&key) {
             e.phase = phase;
         }
     }
 
-    fn set_duplicate_macs(&self, key: L2PingerKey, macs: Vec<String>) {
+    pub(crate) fn set_duplicate_macs(&self, key: L2PingerKey, macs: Vec<String>) {
         let mut map = self.inner.lock().unwrap();
         if let Some(e) = map.get_mut(&key) {
             e.duplicate_macs = macs;
         }
     }
 
-    fn record_result(&self, key: L2PingerKey, result: PingResult) {
+    pub(crate) fn record_result(&self, key: L2PingerKey, result: PingResult) {
         let mut map = self.inner.lock().unwrap();
         let Some(entry) = map.get_mut(&key) else {
             return;
@@ -185,7 +185,7 @@ impl L2PingerState {
         entry.last_updated = Some(Instant::now());
     }
 
-    fn set_running(&self, key: L2PingerKey, running: bool) {
+    pub(crate) fn set_running(&self, key: L2PingerKey, running: bool) {
         let mut map = self.inner.lock().unwrap();
         if let Some(e) = map.get_mut(&key) {
             e.running = running;
