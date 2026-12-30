@@ -10,6 +10,16 @@ on:
     tags:
       - 'v*'
 
+# What a job may do to the repository; only create_release gets more.
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+
+# Actions are pinned to a commit, as a tag can be moved to other code later.
+# Dependabot updates the commit and the version in the comment behind it. Rust
+# comes from the runners' own rustup.
 jobs:
   # Nothing else in the pipeline can run without this having passed first, so
   # a version mismatch fails immediately rather than at release time.
@@ -20,7 +30,7 @@ jobs:
       version: ${{ steps.cargo_version.outputs.version }}
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # No lfs: true - this job only reads Cargo.toml and arch/PKGBUILD,
         # both plain text, not anything git-lfs-tracked.
 
@@ -64,16 +74,17 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # build.rs needs the real ico/statorius-master.png (see below).
           lfs: true
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+        shell: bash
 
       - name: Cache cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # Not needed to build (libpcap is loaded at runtime), but lets the
       # pcap binding test run against the real library instead of only
@@ -142,7 +153,7 @@ jobs:
 
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # build.rs decodes ico/statorius-master.png on every build to
           # generate the app icon - without this, actions/checkout leaves
@@ -151,13 +162,14 @@ jobs:
           lfs: true
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+        shell: bash
 
       # Npcap/libpcap are loaded at runtime (src/pcap.rs): neither the Npcap
       # SDK nor libpcap-dev is needed to build.
 
       - name: Build Release Binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       # Version, description, dependencies and file layout come from
       # [package.metadata.deb] in Cargo.toml (the version is Cargo.toml's
@@ -175,7 +187,7 @@ jobs:
         # but refuses 0.9.0-pre1, so a pre-release is reduced to its number.
         run: |
           set -euo pipefail
-          cargo install cargo-wix
+          cargo install cargo-wix --locked
           VERSION="${{ needs.determine_version.outputs.version }}"
           if [[ "$VERSION" == *-* ]]; then
             NUMBER="${VERSION##*[!0-9]}"
@@ -186,21 +198,21 @@ jobs:
 
       # Upload the finished pure .exe binary as an artifact
       - name: Upload Binary Artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact_name }}
           path: target/release/${{ matrix.binary_name }}
 
       - name: Upload .deb Artifact (Linux)
         if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: statorius-debian-package
           path: target/debian/*.deb
 
       - name: Upload MSI Artifact (Windows)
         if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: statorius-windows-installer
           path: target/wix/*.msi
@@ -218,10 +230,10 @@ jobs:
       contents: write
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
 
@@ -240,7 +252,7 @@ jobs:
           cat arch/PKGBUILD
 
       - name: Create Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           files: |
             artifacts/statorius-linux-amd64/*
