@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0-rc12
+
+- L2 Ping: this computer's own address as source IP is no longer taken for a duplicate, which also kept the ping from being sent. The computer answers for its own address, for example when the router asks for it, or at a second interface in the same network, and that counted as another device. If another device has the address, it is still a duplicate.
+- Ping: for HTTP, "SSL" is struck out while it is off.
+
 ## 0.9.0-rc11
 
 - Ping: Enter starts the ping from every input field: port, count, payload size, path, host, and the name for DNS. Before, only the target field did that.
