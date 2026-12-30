@@ -529,6 +529,11 @@ async fn start_session(
     ))
 }
 
+/// Why L2 mode doesn't work without a network interface.
+pub(super) fn no_interface(reason: String) -> String {
+    format!("No usable network interface: {reason}")
+}
+
 fn launch_helper(readiness: &L2Readiness, endpoint: &str) -> Result<Option<Child>, String> {
     let exe =
         env::current_exe().map_err(|e| format!("Couldn't locate our own executable: {e}"))?;
@@ -536,7 +541,12 @@ fn launch_helper(readiness: &L2Readiness, endpoint: &str) -> Result<Option<Child
         L2Readiness::Ready { .. } => spawn_unprivileged(&exe, endpoint)
             .map(Some)
             .map_err(|e| format!("Failed to start the L2 helper: {e}")),
-        L2Readiness::NeedsElevation { .. } => spawn_elevated(&exe, endpoint),
+        L2Readiness::NeedsElevation { .. } => {
+            // The helper needs an interface too, and only finds out that there
+            // is none once it has been elevated. No reason to ask for that.
+            super::l2_frame::resolve_default_interface().map_err(no_interface)?;
+            spawn_elevated(&exe, endpoint)
+        }
         L2Readiness::Unavailable { .. } => Err("L2 is unavailable on this system.".to_owned()),
     }
 }
@@ -857,6 +867,25 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(matches!(manager.status.get(), L2Status::Off));
         assert_eq!(prompts(), 2);
+    }
+
+    /// Offline, the helper could do nothing, so there is no elevation prompt.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_a_network_there_is_no_prompt() {
+        // This thread gets a network of its own, without any interface that is up.
+        let offline = std::thread::spawn(|| {
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                return None; // takes root
+            }
+            let readiness = L2Readiness::NeedsElevation { detail: String::new() };
+            Some(launch_helper(&readiness, "nowhere").map(|_| "asked"))
+        });
+        let Some(result) = offline.join().unwrap() else {
+            eprintln!("skipped: needs root");
+            return;
+        };
+        assert!(matches!(&result, Err(e) if e.starts_with("No usable network interface")), "{result:?}");
     }
 
     #[tokio::test]

@@ -72,7 +72,7 @@ async fn work_for_gui(endpoint: String) {
             let _ = send(
                 &writer,
                 &L2Message::Failed {
-                    reason: format!("No usable network interface: {e}"),
+                    reason: super::l2_manager::no_interface(e),
                 },
             )
                 .await;
