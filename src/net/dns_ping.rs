@@ -370,6 +370,7 @@ impl PingBackend for DnsBackend {
 
 #[cfg(test)]
 mod tests {
+    use super::super::dns_query::tests::bind_both;
     use super::*;
     use hickory_resolver::proto::op::ResponseCode;
     use hickory_resolver::proto::rr::rdata::{A, CNAME};
@@ -550,9 +551,8 @@ mod tests {
     async fn a_truncated_response_is_completed_over_tcp() {
         // Cut between records, and inside one.
         for missing in [0, 3] {
-            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = l.local_addr().unwrap();
-            let udp = UdpSocket::bind(addr).await.unwrap();
+            let (udp, l) = bind_both("127.0.0.1:0".parse().unwrap()).await;
+            let port = udp.local_addr().unwrap().port();
             tokio::spawn(async move {
                 let mut buf = [0u8; 1500];
                 let (n, from) = udp.recv_from(&mut buf).await.unwrap();
@@ -563,7 +563,7 @@ mod tests {
                 udp.send_to(&data[..data.len() - missing], from).await.unwrap();
                 serve_tcp(l, |q| response(q, ResponseCode::NoError, &[[10, 0, 0, 1]]).to_vec().unwrap()).await;
             });
-            let r = replies(DnsBackend::new(addr.port(), 0, query(false)).ping_once(LO, 0).await);
+            let r = replies(DnsBackend::new(port, 0, query(false)).ping_once(LO, 0).await);
             assert_eq!(r[0].content.records, ["10.0.0.1"], "{missing}");
             assert!(r[0].details.as_ref().unwrap().retried_over_tcp);
         }

@@ -754,15 +754,24 @@ pub(super) mod tests {
         serve_at((ip, port).into(), answer).await
     }
 
-    pub async fn serve_at(address: std::net::SocketAddr, answer: fn(Message, bool) -> Message) -> u16 {
-        // The TCP port of the same number may be taken by another program.
-        let (udp, tcp) = loop {
+    /// A UDP and a TCP socket with the same port number. If any will do (0),
+    /// this goes on until one is free for both: the other protocol's may be
+    /// taken by another program, or reserved by Windows.
+    pub async fn bind_both(address: std::net::SocketAddr) -> (UdpSocket, TcpListener) {
+        // Kept until the end, or the system could offer the same port again.
+        let mut unusable = Vec::new();
+        loop {
             let udp = UdpSocket::bind(address).await.unwrap();
             match TcpListener::bind(udp.local_addr().unwrap()).await {
-                Ok(tcp) => break (udp, tcp),
-                Err(e) => assert_eq!(address.port(), 0, "{e}"),
+                Ok(tcp) => return (udp, tcp),
+                Err(e) => assert!(address.port() == 0 && unusable.len() < 2000, "{e}"),
             }
-        };
+            unusable.push(udp);
+        }
+    }
+
+    pub async fn serve_at(address: std::net::SocketAddr, answer: fn(Message, bool) -> Message) -> u16 {
+        let (udp, tcp) = bind_both(address).await;
         let port = udp.local_addr().unwrap().port();
         tokio::spawn(async move {
             let mut buf = [0u8; 1500];
@@ -1062,9 +1071,8 @@ pub(super) mod tests {
     /// Some servers cut the message anywhere instead of between records.
     #[tokio::test]
     async fn an_answer_cut_inside_a_record_is_fetched_over_tcp() {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (udp, tcp) = bind_both("127.0.0.1:0".parse().unwrap()).await;
         let port = udp.local_addr().unwrap().port();
-        let tcp = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         tokio::spawn(async move {
             let mut buf = [0u8; 1500];
             let (n, from) = udp.recv_from(&mut buf).await.unwrap();
