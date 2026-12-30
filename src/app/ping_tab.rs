@@ -51,8 +51,8 @@ const NATIVE_NEWLINE: &str = "\n";
 /// literal IPs are resolved immediately - no DNS round trip needed at all -
 /// while anything else is queued here and resolved one hostname at a time
 /// against the same DNS servers the Ping tab's own single-hostname lookups
-/// use. There's only ever one `dns_worker` request in flight per
-/// `StatoriusApp`, so a whole file of hostnames drains sequentially rather
+/// use. There's only ever one request in flight per
+/// load, so a whole file of hostnames drains sequentially rather
 /// than fanning out in parallel.
 pub(super) struct PingListLoadState {
     /// For the final summary message and the error window's title.
@@ -72,6 +72,15 @@ pub(super) struct PingListLoadState {
     /// queue) - never invented here, per the request that these be
     /// accurate rather than generic.
     errors: Vec<String>,
+}
+
+/// A hostname from the target box that is being looked up, with the method and
+/// count selected when it was submitted.
+pub(super) struct PingLookup {
+    name: String,
+    method: PingMethod,
+    count: Option<u32>,
+    rx: oneshot::Receiver<Result<Vec<IpAddr>, String>>,
 }
 
 impl StatoriusApp {
@@ -237,6 +246,7 @@ impl StatoriusApp {
 
             self.last_error = None;
             self.dns_failed_for = None;
+            self.ping_lookup_errors.clear();
             let mut failures = Vec::new();
             for (target, scope) in targets {
                 let request =
@@ -252,13 +262,6 @@ impl StatoriusApp {
         }
 
         // Not (all) literal IPs/CIDRs - try the whole input as a hostname.
-        // A lookup already in flight for a previous entry gets to finish
-        // first; re-pressing Enter/Ping while waiting is a no-op rather
-        // than firing off a second, overlapping request.
-        if self.dns_resolve_rx.is_some() {
-            return;
-        }
-
         // Validate Method/port/size/Count now (not after the lookup), so a
         // bad field is reported immediately instead of after a DNS round
         // trip - and so the lookup's result is pinged with what was
@@ -278,89 +281,87 @@ impl StatoriusApp {
             }
         };
         self.last_error = None;
+        self.dns_failed_for = None;
+        self.ping_lookup_errors.clear();
+        // Pressing Enter again while waiting asks nothing new.
+        if self.ping_lookups.iter().any(|l| (&l.name, &l.method, l.count) == (&trimmed, &method, count)) {
+            return;
+        }
 
         let servers = self.checked_dns_servers();
 
         let (respond_to, rx) = oneshot::channel();
         let command = DnsCommand::Resolve { name: trimmed.clone(), servers, respond_to };
         if self.dns_tx.try_send(command).is_ok() {
-            self.dns_resolve_rx = Some(rx);
-            self.dns_resolve_target = trimmed;
-            self.dns_resolve_pending = Some((method, count));
+            self.ping_lookups.push(PingLookup { name: trimmed, method, count, rx });
         } else {
             self.dns_failed_for = Some((trimmed, "The lookup could not be started".to_owned()));
         }
     }
 
-    /// Checks whether the in-flight hostname lookup (if any) has finished,
-    /// and applies its result: on success, every resolved A/AAAA address (ICMP)
-    /// or just one of them (TCP/UDP/HTTP/DNS) is started as a ping target immediately (labelled with the hostname,
-    /// `target_input` is left untouched); on failure, `dns_failed_for` is
-    /// set so the input renders in red, with the reason below, until the user edits it. Called once per frame from `ui_ping_tab`, the same way the
-    /// L2 tab polls its own duplicate-check oneshot.
+    /// Checks which hostname lookups have finished and applies their results: on
+    /// success, every resolved A/AAAA address (ICMP) or just one of them
+    /// (TCP/UDP/HTTP/DNS) is started as a ping target immediately (labelled
+    /// with the hostname, `target_input` is left untouched). On failure,
+    /// `dns_failed_for` is set so the input renders in red, with the reason
+    /// below, until the user edits it; if something else has been typed
+    /// meanwhile, the reason goes to `ping_lookup_errors`. Called once per
+    /// frame, with any tab open.
     pub(super) fn poll_dns_resolution(&mut self) {
-        let Some(rx) = &mut self.dns_resolve_rx else {
-            return;
+        let mut finished = Vec::new();
+        self.ping_lookups = std::mem::take(&mut self.ping_lookups)
+            .into_iter()
+            .filter_map(|mut lookup| {
+                let outcome = match lookup.rx.try_recv() {
+                    Err(oneshot::error::TryRecvError::Empty) => return Some(lookup),
+                    Ok(outcome) => outcome,
+                    Err(oneshot::error::TryRecvError::Closed) => Err("The lookup was given up".to_owned()),
+                };
+                finished.push((lookup, outcome));
+                None
+            })
+            .collect();
+        for (lookup, outcome) in finished {
+            match outcome {
+                Ok(addrs) => self.start_resolved(lookup, addrs),
+                Err(reason) if lookup.name == self.target_input.trim() => {
+                    self.dns_failed_for = Some((lookup.name, reason));
+                }
+                Err(reason) if reason.contains(&lookup.name) => self.ping_lookup_errors.push(reason),
+                Err(reason) => self.ping_lookup_errors.push(format!("{}: {reason}", lookup.name)),
+            }
+        }
+    }
+
+    fn start_resolved(&mut self, lookup: PingLookup, addrs: Vec<IpAddr>) {
+        // A TCP/UDP/HTTP/DNS ping against a hostname probes one endpoint, not
+        // every A/AAAA record behind it (a name with several
+        // records would otherwise start several pingers for the one
+        // port the user typed): the first IPv4 address, or the first
+        // address if there's no IPv4 one. ICMP keeps pinging every
+        // resolved address.
+        let addrs = if matches!(lookup.method, PingMethod::Icmp { .. }) {
+            addrs
+        } else {
+            let one = addrs.iter().find(|ip| ip.is_ipv4()).or_else(|| addrs.first());
+            one.copied().into_iter().collect()
         };
-        match rx.try_recv() {
-            Ok(Ok(addrs)) => {
-                self.dns_resolve_rx = None;
-                self.dns_failed_for = None;
 
-                let name = self.dns_resolve_target.clone();
-                let Some((method, count)) = self.dns_resolve_pending.take() else {
-                    // Can't happen (set together with `dns_resolve_rx`), but
-                    // never start pings with a method nobody chose.
-                    return;
-                };
-
-                // A TCP/UDP/HTTP/DNS ping against a hostname probes one endpoint, not
-                // every A/AAAA record behind it (a name with several
-                // records would otherwise start several pingers for the one
-                // port the user typed): the first IPv4 address, or the first
-                // address if there's no IPv4 one. ICMP keeps pinging every
-                // resolved address.
-                let addrs = if matches!(method, PingMethod::Icmp { .. }) {
-                    addrs
-                } else {
-                    addrs
-                        .iter()
-                        .find(|ip| ip.is_ipv4())
-                        .or_else(|| addrs.first())
-                        .copied()
-                        .into_iter()
-                        .collect()
-                };
-
-                let mut failures = Vec::new();
-                for target in addrs {
-                    let request = PingRequest {
-                        target,
-                        scope: 0,
-                        method: method.clone(),
-                        count,
-                        label: Some(name.clone()),
-                    };
-                    if let Err(e) = self.tx.send(WorkerCommand::Start(request)) {
-                        failures.push(format!("{target}: {e}"));
-                    }
-                }
-                if !failures.is_empty() {
-                    self.last_error = Some(format!("Failed to queue: {}", failures.join("; ")));
-                }
+        let mut failures = Vec::new();
+        for target in addrs {
+            let request = PingRequest {
+                target,
+                scope: 0,
+                method: lookup.method.clone(),
+                count: lookup.count,
+                label: Some(lookup.name.clone()),
+            };
+            if let Err(e) = self.tx.send(WorkerCommand::Start(request)) {
+                failures.push(format!("{target}: {e}"));
             }
-            Ok(Err(reason)) => {
-                self.dns_resolve_rx = None;
-                self.dns_resolve_pending = None;
-                self.dns_failed_for = Some((self.dns_resolve_target.clone(), reason));
-            }
-            Err(oneshot::error::TryRecvError::Empty) => {}
-            Err(oneshot::error::TryRecvError::Closed) => {
-                self.dns_resolve_rx = None;
-                self.dns_resolve_pending = None;
-                let reason = "The lookup was given up".to_owned();
-                self.dns_failed_for = Some((self.dns_resolve_target.clone(), reason));
-            }
+        }
+        if !failures.is_empty() {
+            self.last_error = Some(format!("Failed to queue: {}", failures.join("; ")));
         }
     }
 
@@ -573,17 +574,18 @@ impl StatoriusApp {
         ui.horizontal(|ui| {
             ui.label("Target IP or hostname:");
 
-            let is_resolving = self.dns_resolve_rx.is_some();
             let is_failed = self.dns_failed_for.is_some();
             let text_edit = egui::TextEdit::singleline(&mut self.target_input)
                 .text_color_opt(is_failed.then_some(egui::Color32::RED));
-            let response = ui.add_enabled(!is_resolving, text_edit);
+            let response = ui.add(text_edit);
 
             submit |= enter_pressed_in(&response);
-            submit |= ui.add_enabled(!is_resolving, egui::Button::new("Ping")).clicked();
+            submit |= ui.button("Ping").clicked();
 
-            if is_resolving {
-                ui.weak("resolving\u{2026}");
+            if !self.ping_lookups.is_empty() {
+                let names: Vec<&str> = self.ping_lookups.iter().map(|l| l.name.as_str()).collect();
+                let hover = format!("Looking up {}", names.join(", "));
+                ui.weak("resolving\u{2026}").on_hover_text(hover);
             }
 
             // Save/load icons for the target list, right-aligned in the
@@ -708,7 +710,7 @@ impl StatoriusApp {
         if self.ping_method_choice == PingMethodChoice::Dns {
             submit |= self.ui_dns_fields(ui);
         }
-        if submit && self.dns_resolve_rx.is_none() {
+        if submit {
             if self.target_input.trim().is_empty() {
                 self.last_error = Some("Enter a target, e.g. 192.168.1.1 or example.com".to_owned());
             } else {
@@ -718,6 +720,9 @@ impl StatoriusApp {
 
         if let Some((_, reason)) = &self.dns_failed_for {
             ui.colored_label(egui::Color32::RED, reason);
+        }
+        for error in &self.ping_lookup_errors {
+            ui.colored_label(egui::Color32::RED, error);
         }
         if let Some(err) = &self.last_error {
             ui.colored_label(egui::Color32::RED, err);
@@ -1417,6 +1422,36 @@ mod tests {
         }
         screen.draw();
         assert_eq!(started(&mut screen), ["192.0.2.1 ICMP", "192.0.2.2 ICMP"]);
+    }
+
+    #[test]
+    fn a_slow_lookup_holds_up_nothing() {
+        let mut screen = Screen::new(test_app());
+        for name in ["slow.example", "slow.example", "other.example"] {
+            screen.write(0, name);
+            screen.press_enter();
+        }
+        screen.write(0, "192.0.2.1");
+        screen.press_enter();
+        assert_eq!(started(&mut screen), ["192.0.2.1 ICMP"]);
+        let mut lookups = Vec::new();
+        while let Ok(DnsCommand::Resolve { name, respond_to, .. }) = screen.lookups.try_recv() {
+            lookups.push((name, respond_to));
+        }
+        assert_eq!(lookups.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["slow.example", "other.example"]);
+        assert!(screen.shows("resolving"));
+        let (_, other) = lookups.pop().unwrap();
+        other.send(Ok(vec![ip("192.0.2.2")])).unwrap();
+        screen.draw();
+        assert_eq!(started(&mut screen), ["192.0.2.2 ICMP"]);
+        // The failure is shown although something else has been typed.
+        let (_, slow) = lookups.pop().unwrap();
+        slow.send(Err("request timed out".to_owned())).unwrap();
+        screen.draw();
+        assert!(screen.shows("slow.example: request timed out") && !screen.shows("resolving"));
+        assert_ne!(screen.color("192.0.2.1"), egui::Color32::RED);
+        screen.press_enter();
+        assert!(!screen.shows("request timed out"));
     }
 
     #[test]
