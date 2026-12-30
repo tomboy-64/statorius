@@ -305,7 +305,7 @@ async fn resolve_on(
     // The completed names are gone through here, for both families together:
     // `hickory_resolver` would go on to the next name for each on its own, and
     // so mix the addresses of different hosts.
-    let mut failure = without_address(name);
+    let mut failure: Option<NetError> = None;
     for candidate in names {
         let lookup = async |resolver: &Resolver<ScopedProvider>| {
             let found = resolver.lookup_ip(candidate.clone()).await?;
@@ -313,11 +313,15 @@ async fn resolve_on(
         };
         match both_families(lookup(&ipv4), lookup(&ipv6)).await {
             Ok(addresses) if !addresses.is_empty() => return Ok(addresses),
-            Ok(_) => failure = without_address(name),
-            Err(e) => failure = describe_failure(name, &e),
+            Ok(_) => {}
+            Err(e) => {
+                if failure.as_ref().is_none_or(|known| weight(&e) > weight(known)) {
+                    failure = Some(e);
+                }
+            }
         }
     }
-    Err(failure)
+    Err(failure.map_or_else(|| without_address(name), |e| describe_failure(name, &e)))
 }
 
 /// `name` as it is and with the search domains, fully qualified, in the order
@@ -388,6 +392,17 @@ fn no_records(error: &NetError) -> Option<ResponseCode> {
     match error {
         NetError::Dns(DnsError::NoRecordsFound(none)) => Some(none.response_code),
         _ => None,
+    }
+}
+
+/// How much a failure says if the names tried fail for different reasons. That
+/// one of them doesn't exist is to be expected, and says nothing about the
+/// others.
+fn weight(error: &NetError) -> u8 {
+    match no_records(error) {
+        Some(ResponseCode::NXDomain) => 0,
+        Some(ResponseCode::NoError) => 1,
+        _ => 2,
     }
 }
 
@@ -723,6 +738,31 @@ pub(super) mod tests {
             let mut found = resolve_on(port, name, &[LO], system).await.unwrap();
             found.sort();
             assert_eq!(found, want.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<IpAddr>>(), "{name}");
+        }
+    }
+
+    /// That the name completed with the search domain doesn't exist says
+    /// nothing about the name itself.
+    #[tokio::test]
+    async fn the_reason_is_about_the_name_that_exists() {
+        let port = serve([127, 0, 0, 1], 0, |q, _| {
+            let name = q.queries[0].name().to_ascii();
+            let mut m = reply(q, Vec::new());
+            m.metadata.response_code = match name.as_str() {
+                "mail.example.com." => ResponseCode::NoError,
+                "broken.example.com." => ResponseCode::ServFail,
+                _ => ResponseCode::NXDomain,
+            };
+            m
+        })
+        .await;
+        for (name, want) in [
+            ("mail.example.com", "the name has no address"),
+            ("broken.example.com", "Server Failure"),
+            ("nowhere.example.com", "the name does not exist"),
+        ] {
+            let reason = resolve_on(port, name, &[LO], corp_search()).await.unwrap_err();
+            assert!(reason.contains(want), "{reason}");
         }
     }
 }
