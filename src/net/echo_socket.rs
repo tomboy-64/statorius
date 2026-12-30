@@ -531,7 +531,7 @@ mod tests {
     async fn a_late_reply_is_not_the_answer_to_the_next_run() {
         // Every number of `network` is taken.
         let net = format!("10.233.{}", std::process::id() % 256);
-        let Some(cable) = Cable::new("q", &format!("{net}.1/24"), None) else { return };
+        let Some(cable) = Cable::new("h", &format!("{net}.1/24"), None) else { return };
         let Some(socket) = open(false) else { return };
         // The far end is played by this test.
         let far = InterfaceContext { name: cable.far.clone(), ..cable.context(&format!("{net}.1")) };

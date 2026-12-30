@@ -206,7 +206,7 @@ pub(super) mod tests {
         use crate::net::l2_helper::tests::cpu_time;
 
         let net = network(4);
-        let Some(cable) = Cable::new("d", &format!("{net}.1/24"), None) else { return };
+        let Some(cable) = Cable::new("f", &format!("{net}.1/24"), None) else { return };
         let ctx = cable.context(&format!("{net}.1"));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();

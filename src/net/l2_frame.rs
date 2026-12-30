@@ -133,6 +133,24 @@ pub fn resolve_interface(name: &str) -> Result<InterfaceContext, String> {
     context_of(interfaces.find(|iface| iface.name == name).ok_or_else(|| format!("No interface '{name}'"))?)
 }
 
+/// The MAC addresses of all interfaces of this computer.
+#[cfg(target_os = "linux")]
+pub fn own_macs() -> Vec<MacAddr> {
+    // Not with `default_net`, which sends packets to find the gateways.
+    let Ok(interfaces) = std::fs::read_dir("/sys/class/net") else { return Vec::new() };
+    interfaces
+        .filter_map(|interface| std::fs::read_to_string(interface.ok()?.path().join("address")).ok())
+        .filter_map(|address| address.trim().parse().ok())
+        .collect()
+}
+
+/// The MAC addresses of all interfaces of this computer.
+#[cfg(not(target_os = "linux"))]
+pub fn own_macs() -> Vec<MacAddr> {
+    let macs = default_net::get_interfaces().into_iter().filter_map(|interface| interface.mac_addr);
+    macs.map(|mac| mac.octets().into()).collect()
+}
+
 fn context_of(iface: default_net::Interface) -> Result<InterfaceContext, String> {
     let mac_bytes = iface
         .mac_addr

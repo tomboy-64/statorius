@@ -968,10 +968,26 @@ fn do_duplicate_check(
     }
 }
 
+/// The verdict on the MAC addresses that answered. Those of this computer don't
+/// count: it answers for its own address when somebody else asks, and if a
+/// second interface is in the same network, also there. The capture sees both.
+fn duplicate_outcome(ctx: &InterfaceContext, mut seen: Vec<MacAddr>) -> L2DuplicateOutcome {
+    seen.retain(|mac| *mac != ctx.mac);
+    if !seen.is_empty() {
+        let own = l2_frame::own_macs();
+        seen.retain(|mac| !own.contains(mac));
+    }
+    if seen.is_empty() {
+        L2DuplicateOutcome::Clear
+    } else {
+        L2DuplicateOutcome::Duplicate { macs: seen.iter().map(|m| m.to_string()).collect() }
+    }
+}
+
 /// ARP-Probe for `candidate` (RFC 5227 §2.1.1: sender protocol address
 /// 0.0.0.0) and keep listening for the *whole* window rather than stopping
 /// at the first reply, collecting every distinct MAC that answers. Any
-/// reply at all means someone already claims `candidate` - a single
+/// reply from another device means it already claims `candidate` - a single
 /// answering MAC is already `Duplicate`; listening the full window instead
 /// of returning on the first reply exists to also catch every other MAC if
 /// more than one host answers (worth showing all of them), not to require
@@ -1015,13 +1031,7 @@ fn do_duplicate_check_v4(
         }
     }
 
-    if seen.is_empty() {
-        L2DuplicateOutcome::Clear
-    } else {
-        L2DuplicateOutcome::Duplicate {
-            macs: seen.iter().map(|m| m.to_string()).collect(),
-        }
-    }
+    duplicate_outcome(ctx, seen)
 }
 
 /// Same idea as `do_duplicate_check_v4`, using IPv6 Duplicate Address
@@ -1083,13 +1093,7 @@ fn do_duplicate_check_v6(
         }
     }
 
-    if seen.is_empty() {
-        L2DuplicateOutcome::Clear
-    } else {
-        L2DuplicateOutcome::Duplicate {
-            macs: seen.iter().map(|m| m.to_string()).collect(),
-        }
-    }
+    duplicate_outcome(ctx, seen)
 }
 
 #[cfg(test)]
@@ -1199,10 +1203,12 @@ pub(super) mod veth_tests {
                 Self { near: format!("sn{id}{pid}"), far: format!("sf{id}{pid}"), namespace: None };
             let (near, far) = (cable.near.clone(), cable.far.clone());
             // Fixed MAC addresses, as udev may replace random ones a moment later.
-            let last = pid % 256;
+            // Different for each cable: one of this computer's own is no other
+            // device's, see `duplicate_outcome`.
+            let (cable_id, last) = (id.bytes().fold(0, u8::wrapping_add), pid % 256);
             let add = format!(
-                "link add {near} address 02:00:00:00:01:{last:02x} type veth \
-                 peer name {far} address 02:00:00:00:02:{last:02x}"
+                "link add {near} address 02:00:00:{cable_id:02x}:01:{last:02x} type veth \
+                 peer name {far} address 02:00:00:{cable_id:02x}:02:{last:02x}"
             );
             if Device::list().is_err() || !ip(&add) {
                 eprintln!("skipped: needs libpcap, root and the ip command");
@@ -1429,6 +1435,64 @@ pub(super) mod veth_tests {
         assert!(succeeded(ping().await));
     }
 
+    /// Both ends of the cable belong to this computer, so it answers a question
+    /// for its own address itself: at the other interface, and when somebody
+    /// else asks, both of which the capture sees.
+    #[test]
+    fn the_own_address_is_no_duplicate() {
+        let net = network(20);
+        let Some(cable) = Cable::new("o", &format!("{net}.1/24"), None) else { return };
+        let ctx = cable.context(&format!("{net}.1"));
+        let us = ctx.ipv4;
+        let mut cap = open_capture(&ctx).unwrap();
+        let far = InterfaceContext { name: cable.far.clone(), ..ctx.clone() };
+        let mut check_during = |frame: Vec<u8>| {
+            let mut far_cap = open_capture(&far).unwrap();
+            let sending = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                far_cap.sendpacket(frame).unwrap();
+            });
+            let outcome = do_duplicate_check(&mut cap, &ctx, us.into(), None, TIMEOUT);
+            sending.join().unwrap();
+            outcome
+        };
+        let neighbor: Ipv4Addr = format!("{net}.50").parse().unwrap();
+        let question = build_arp_request(OLD_DEVICE, neighbor, us);
+        let outcome = check_during(build_ethernet_frame(BROADCAST_MAC, OLD_DEVICE, None, 0x0806, &question));
+        assert!(matches!(outcome, L2DuplicateOutcome::Clear), "{outcome:?}");
+
+        // Another device that has the address is still one, and only that one.
+        let claim = build_arp_reply(OLD_DEVICE, us, ctx.mac, Ipv4Addr::UNSPECIFIED);
+        let outcome = check_during(build_ethernet_frame(ctx.mac, OLD_DEVICE, None, 0x0806, &claim));
+        let L2DuplicateOutcome::Duplicate { macs } = outcome else { panic!("{outcome:?}") };
+        assert_eq!(macs, [OLD_DEVICE.to_string()]);
+    }
+
+    /// The same for IPv6, with the answers sent by the test.
+    #[test]
+    fn the_own_ipv6_address_is_no_duplicate() {
+        let near = format!("{}.1", network(21));
+        let Some(cable) = Cable::new("e", &format!("{near}/24"), None) else { return };
+        let ctx = cable.context(&near);
+        let mut cap = open_capture(&ctx).unwrap();
+        let far = InterfaceContext { name: cable.far.clone(), ..ctx.clone() };
+        let us = ctx.ipv6[0].0;
+        let nodes = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+        for (mac, own) in [(ctx.mac, true), (mac_of(&cable.far), true), (OLD_DEVICE, false)] {
+            let mut far_cap = open_capture(&far).unwrap();
+            let claim = build_neighbor_advertisement(mac, us, nodes);
+            let packet = build_ipv6_packet(us, nodes, l2_frame::icmpv6_protocol(), l2_frame::ndp_hop_limit(), &claim);
+            let frame = build_ethernet_frame(multicast_mac_for_ipv6(nodes), mac, None, 0x86DD, &packet);
+            let sending = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                far_cap.sendpacket(frame).unwrap();
+            });
+            let outcome = do_duplicate_check(&mut cap, &ctx, us.into(), None, TIMEOUT);
+            sending.join().unwrap();
+            assert_eq!(matches!(outcome, L2DuplicateOutcome::Clear), own, "{mac}: {outcome:?}");
+        }
+    }
+
     #[test]
     fn a_reply_with_just_a_priority_tag_counts() {
         let near = format!("{}.1", network(5));
@@ -1534,7 +1598,7 @@ pub(super) mod veth_tests {
             .open()
             .unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let far_mac = mac_of(&cable.far);
+        let far_mac = MacAddr::new(2, 0, 0, 0, 8, 8); // none of this computer's
         let far_stop = stop.clone();
         let far_host = std::thread::spawn(move || run_ipv6_host(far_cap, far_mac, far_stop));
 

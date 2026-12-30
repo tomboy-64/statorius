@@ -426,7 +426,7 @@ mod tests {
     async fn an_icmp_pinger_can_be_stopped_and_started_again_at_once() {
         use l2_engine::veth_tests::{Cable, ip, network};
         let net = network(8);
-        let Some(cable) = Cable::new("w", &format!("{net}.1/24"), None) else { return };
+        let Some(cable) = Cable::new("j", &format!("{net}.1/24"), None) else { return };
         assert!(ip(&format!("neigh add {net}.77 lladdr 02:00:00:00:09:99 dev {}", cable.near)));
         let state = SharedState::new();
         let (tx, rx) = mpsc::unbounded_channel();
