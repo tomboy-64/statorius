@@ -578,16 +578,26 @@ fn spawn_unprivileged(exe: &Path, endpoint: &str) -> std::io::Result<Child> {
 
 #[cfg(target_os = "linux")]
 fn spawn_elevated(exe: &Path, endpoint: &str) -> Result<Option<Child>, String> {
-    let child = Command::new("pkexec")
+    let child = elevated_command("pkexec", exe, endpoint)
+        .spawn()
+        .map_err(|e| format!("Failed to launch pkexec (is polkit installed?): {e}"))?;
+    Ok(Some(child))
+}
+
+#[cfg(target_os = "linux")]
+fn elevated_command(pkexec: &str, exe: &Path, endpoint: &str) -> Command {
+    let mut command = Command::new(pkexec);
+    command
         .arg(exe)
         .arg("--l2-helper")
         .arg(endpoint)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to launch pkexec (is polkit installed?): {e}"))?;
-    Ok(Some(child))
+        // If the window is closed while the password prompt is open, the prompt
+        // goes as well.
+        .kill_on_drop(true);
+    command
 }
 
 #[cfg(target_os = "windows")]
@@ -886,6 +896,40 @@ mod tests {
             return;
         };
         assert!(matches!(&result, Err(e) if e.starts_with("No usable network interface")), "{result:?}");
+    }
+
+    /// Closing the window ends the manager, and that the password prompt.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_open_prompt_ends_with_the_program() {
+        static PROMPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _endpoint = runtime.block_on(ENDPOINT.lock());
+        runtime.block_on(async {
+            let manager = start_manager(|_, endpoint| {
+                // Stands in for pkexec, and waits for a password for a minute.
+                let script = env::temp_dir().join(format!("statorius-prompt-{}", std::process::id()));
+                std::fs::write(&script, "exec sleep 60").unwrap();
+                let child = elevated_command("sh", &script, endpoint).spawn().unwrap();
+                PROMPT.store(child.id().unwrap(), std::sync::atomic::Ordering::SeqCst);
+                Ok(Some(child))
+            });
+            manager.commands.send(L2Command::Start).await.unwrap();
+            manager.status_when(|s| matches!(s, L2Status::Starting)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+        let prompt = format!("/proc/{}/status", PROMPT.load(std::sync::atomic::Ordering::SeqCst));
+        let running = || std::fs::read_to_string(&prompt).is_ok_and(|s| !s.contains("State:\tZ"));
+        assert!(running());
+        drop(runtime);
+        let _ = std::fs::remove_file(env::temp_dir().join(format!("statorius-prompt-{}", std::process::id())));
+        for _ in 0..50 {
+            if !running() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the prompt is still open");
     }
 
     #[tokio::test]
