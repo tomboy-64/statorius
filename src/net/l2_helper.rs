@@ -43,7 +43,7 @@ async fn work_for_gui(endpoint: String) {
     // each other (the engine still only ever runs one at a time; this split
     // just means the IPC connection itself isn't blocked while it does).
     let (read_half, write_half) = tokio::io::split(stream);
-    let reader = l2_ipc::receiver(read_half);
+    let reader = l2_ipc::request_receiver(read_half);
     let writer = Arc::new(Mutex::new(write_half));
 
     let ctx = match l2_frame::resolve_default_interface() {
@@ -331,7 +331,7 @@ pub(super) mod tests {
         let (job_tx, _jobs) = mpsc::unbounded_channel();
         let (_, dhcp_rx) = mpsc::unbounded_channel(); // closed, as if it never started
         let serving = tokio::spawn(serve(
-            l2_ipc::receiver(read_half),
+            l2_ipc::request_receiver(read_half),
             Arc::new(Mutex::new(write_half)),
             job_tx,
             dhcp_rx,

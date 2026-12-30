@@ -643,7 +643,7 @@ mod tests {
         }
 
         async fn send(&mut self, message: L2Message) {
-            l2_ipc::send_message(self.0.get_mut().get_mut(), &message).await.unwrap();
+            l2_ipc::send_message(self.0.stream.get_mut(), &message).await.unwrap();
         }
 
         async fn receive(&mut self) -> Option<L2Message> {

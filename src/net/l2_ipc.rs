@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use super::dhcp::DhcpMessageWire;
 
@@ -291,11 +291,27 @@ where
     stream.write_all(line.as_bytes()).await
 }
 
-/// The receiving end of a connection.
-pub type Receiver<S> = Lines<BufReader<S>>;
+/// The longest message the helper accepts. Its requests have a few hundred
+/// bytes. What the helper sends has no such limit, as a captured DHCP message
+/// with many options gets long.
+const MAX_REQUEST_LEN: usize = 64 * 1024;
 
+/// The receiving end of a connection.
+pub struct Receiver<S> {
+    pub(super) stream: BufReader<S>,
+    /// What has arrived of the next message.
+    line: Vec<u8>,
+    max_len: usize,
+}
+
+/// For the GUI, which trusts the helper.
 pub fn receiver<S: AsyncRead>(stream: S) -> Receiver<S> {
-    BufReader::new(stream).lines()
+    Receiver { stream: BufReader::new(stream), line: Vec::new(), max_len: usize::MAX }
+}
+
+/// For the helper: a message that never ends mustn't use up the memory.
+pub fn request_receiver<S: AsyncRead>(stream: S) -> Receiver<S> {
+    Receiver { max_len: MAX_REQUEST_LEN, ..receiver(stream) }
 }
 
 /// Receive one message. `Ok(None)` means the peer disconnected (EOF).
@@ -306,12 +322,28 @@ pub async fn recv_message<S>(receiver: &mut Receiver<S>) -> io::Result<Option<L2
 where
     S: AsyncRead + Unpin,
 {
-    let Some(line) = receiver.next_line().await? else {
-        return Ok(None);
-    };
-    serde_json::from_str(&line)
-        .map(Some)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    loop {
+        let arrived = receiver.stream.fill_buf().await?;
+        if arrived.is_empty() && receiver.line.is_empty() {
+            return Ok(None);
+        }
+        let end = arrived.iter().position(|&b| b == b'\n');
+        let part = &arrived[..end.unwrap_or(arrived.len())];
+        if part.len() > receiver.max_len - receiver.line.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "message too long"));
+        }
+        receiver.line.extend_from_slice(part);
+        // Without anything new, the connection ended in the middle of a message.
+        let complete = end.is_some() || arrived.is_empty();
+        let used = part.len() + usize::from(end.is_some());
+        receiver.stream.consume(used);
+        if complete {
+            let line = std::mem::take(&mut receiver.line);
+            return serde_json::from_slice(&line)
+                .map(Some)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -387,6 +419,26 @@ mod tests {
         }
         sender.await.unwrap();
         assert!(recv_message(&mut reader).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_helper_refuses_a_message_without_an_end() {
+        let shutdown = |len: usize| [&vec![b' '; len - 10][..], b"\"Shutdown\"\n"].concat();
+        let longest = [shutdown(MAX_REQUEST_LEN), shutdown(MAX_REQUEST_LEN)].concat();
+        let mut reader = request_receiver(&longest[..]);
+        for _ in 0..2 {
+            assert!(matches!(recv_message(&mut reader).await, Ok(Some(L2Message::Shutdown))));
+        }
+        assert!(recv_message(&mut reader).await.unwrap().is_none());
+        let too_long = shutdown(MAX_REQUEST_LEN + 1);
+        assert!(recv_message(&mut request_receiver(&too_long[..])).await.is_err());
+
+        // Refused before all of it has arrived.
+        let error = recv_message(&mut request_receiver(tokio::io::repeat(b'x'))).await.unwrap_err();
+        assert_eq!(error.to_string(), "message too long");
+
+        // The GUI takes long messages.
+        assert!(matches!(through_the_wire(&too_long).await, Ok(Some(L2Message::Shutdown))));
     }
 
     #[cfg(unix)]
