@@ -31,7 +31,13 @@ const SEND_ATTEMPTS: usize = 16;
 /// What tells the pings in flight apart: address, interface of a link-local
 /// address, and sequence number. The kernel assigns the identifier, the same
 /// one for the whole socket.
+///
+/// The members of a multicast group answer from their own addresses. Pings to
+/// groups therefore have a socket of their own, on which the sequence number
+/// alone tells them apart.
 type Key = (IpAddr, u32, u16);
+
+const ANY_GROUP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
 fn key(address: IpAddr, scope: u32, seq: u16) -> Key {
     (address, if scope::needs_scope(address) { scope } else { 0 }, seq)
@@ -39,13 +45,20 @@ fn key(address: IpAddr, scope: u32, seq: u16) -> Key {
 
 type Waiting = Arc<Mutex<HashMap<Key, oneshot::Sender<(Answer, Instant)>>>>;
 
-/// One socket for every ping of an address family.
+/// The sockets for every ping of an address family.
 #[derive(Clone)]
-pub struct EchoSocket(Arc<Shared>);
+pub struct EchoSocket {
+    hosts: Arc<Shared>,
+    groups: Arc<Shared>,
+}
 
 struct Shared {
     socket: Arc<AsyncFd<OwnedFd>>,
     waiting: Waiting,
+    /// Whether this is the socket for multicast groups.
+    for_groups: bool,
+    /// Held while sending to a group, see `set_group_loop`.
+    group: tokio::sync::Mutex<()>,
     /// The next sequence number of every target, by address and interface. It
     /// goes on when a pinger is restarted, so that a late reply to the old one
     /// isn't taken for an answer to the new one.
@@ -62,6 +75,26 @@ impl Drop for Shared {
 impl EchoSocket {
     /// Fails if the system doesn't allow such sockets. Needs a tokio runtime.
     pub fn open(ipv6: bool) -> io::Result<Self> {
+        let open = |for_groups| Shared::open(ipv6, for_groups).map(Arc::new);
+        Ok(Self { hosts: open(false)?, groups: open(true)? })
+    }
+
+    /// Sends one echo request and waits for what comes back; `None` if nothing
+    /// does.
+    pub async fn ping(
+        &self,
+        target: IpAddr,
+        scope: u32,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> io::Result<Option<(Answer, Duration)>> {
+        let socket = if target.is_multicast() { &self.groups } else { &self.hosts };
+        socket.ping(target, scope, payload, timeout).await
+    }
+}
+
+impl Shared {
+    fn open(ipv6: bool, for_groups: bool) -> io::Result<Self> {
         let (domain, protocol, level, option) = if ipv6 {
             (libc::AF_INET6, libc::IPPROTO_ICMPV6, libc::SOL_IPV6, libc::IPV6_RECVERR)
         } else {
@@ -83,13 +116,12 @@ impl EchoSocket {
 
         let socket = Arc::new(AsyncFd::new(socket)?);
         let waiting = Waiting::default();
-        let reader = tokio::spawn(read_answers(socket.clone(), waiting.clone()));
-        Ok(Self(Arc::new(Shared { socket, waiting, next_seq: Mutex::default(), reader })))
+        let reader = tokio::spawn(read_answers(socket.clone(), waiting.clone(), for_groups));
+        let (group, next_seq) = Default::default();
+        Ok(Self { socket, waiting, for_groups, group, next_seq, reader })
     }
 
-    /// Sends one echo request and waits for what comes back; `None` if nothing
-    /// does.
-    pub async fn ping(
+    async fn ping(
         &self,
         target: IpAddr,
         scope: u32,
@@ -98,9 +130,9 @@ impl EchoSocket {
     ) -> io::Result<Option<(Answer, Duration)>> {
         let key = self.next_key(target, scope);
         // Dropped after `rx`, which tells it that this ping is over.
-        let _registration = Registration { waiting: &self.0.waiting, key };
+        let _registration = Registration { waiting: &self.waiting, key };
         let (tx, mut rx) = oneshot::channel();
-        self.0.waiting.lock().unwrap().insert(key, tx);
+        self.waiting.lock().unwrap().insert(key, tx);
 
         // The kernel fills in the checksum and the identifier.
         let mut request = vec![0; ICMP_HEADER_LEN + payload.len()];
@@ -108,8 +140,16 @@ impl EchoSocket {
         request[6..8].copy_from_slice(&key.2.to_be_bytes());
         request[ICMP_HEADER_LEN..].copy_from_slice(payload);
 
+        let group = if self.for_groups {
+            let group = self.group.lock().await;
+            set_group_loop(self.socket.get_ref().as_raw_fd(), target)?;
+            Some(group)
+        } else {
+            None
+        };
         let sent_at = Instant::now();
         self.send(&request, socket_addr(target, 0, scope)).await?;
+        drop(group);
         match tokio::time::timeout(timeout, &mut rx).await {
             Ok(Ok((answer, at))) => Ok(Some((answer, at.saturating_duration_since(sent_at)))),
             Ok(Err(_)) | Err(_) => Ok(None),
@@ -117,8 +157,8 @@ impl EchoSocket {
     }
 
     fn next_key(&self, target: IpAddr, scope: u32) -> Key {
-        let (address, scope, _) = key(target, scope, 0);
-        let mut next_seq = self.0.next_seq.lock().unwrap();
+        let (address, scope, _) = if self.for_groups { (ANY_GROUP, 0, 0) } else { key(target, scope, 0) };
+        let mut next_seq = self.next_seq.lock().unwrap();
         let next = next_seq.entry((address, scope)).or_default();
         let seq = *next;
         *next = next.wrapping_add(1);
@@ -130,7 +170,6 @@ impl EchoSocket {
         let mut attempt = 1;
         loop {
             let sent = self
-                .0
                 .socket
                 .async_io(Interest::WRITABLE, |socket| {
                     // SAFETY: the pointers and sizes are those of `request` and
@@ -156,10 +195,27 @@ impl EchoSocket {
     }
 }
 
+/// Whether this computer gets the next request to `group`, too: it would answer
+/// before anybody else, as if there was someone. Only a group that doesn't
+/// leave the computer (`ff01::`) has no other members.
+pub fn set_group_loop(socket: libc::c_int, group: IpAddr) -> io::Result<()> {
+    let (level, option, on) = match group {
+        IpAddr::V4(_) => (libc::SOL_IP, libc::IP_MULTICAST_LOOP, 0),
+        IpAddr::V6(ip) => {
+            (libc::SOL_IPV6, libc::IPV6_MULTICAST_LOOP, i32::from(ip.segments()[0] & 0xf == 1))
+        }
+    };
+    set_raw_option(socket, level, option, on)
+}
+
 fn set_option(socket: &OwnedFd, level: libc::c_int, option: libc::c_int, value: libc::c_int) -> io::Result<()> {
+    set_raw_option(socket.as_raw_fd(), level, option, value)
+}
+
+fn set_raw_option(socket: libc::c_int, level: libc::c_int, option: libc::c_int, value: libc::c_int) -> io::Result<()> {
     let size = size_of_val(&value) as _;
     // SAFETY: the pointer and the size are those of `value`.
-    match unsafe { libc::setsockopt(socket.as_raw_fd(), level, option, (&raw const value).cast(), size) } {
+    match unsafe { libc::setsockopt(socket, level, option, (&raw const value).cast(), size) } {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
     }
@@ -183,7 +239,7 @@ impl Drop for Registration<'_> {
 
 /// Hands every answer to the ping waiting for it, for as long as the socket
 /// exists.
-async fn read_answers(socket: Arc<AsyncFd<OwnedFd>>, waiting: Waiting) {
+async fn read_answers(socket: Arc<AsyncFd<OwnedFd>>, waiting: Waiting, for_groups: bool) {
     loop {
         let Ok(mut ready) = socket.ready(Interest::READABLE | Interest::ERROR).await else { return };
         let fd = ready.get_inner().as_raw_fd();
@@ -192,6 +248,7 @@ async fn read_answers(socket: Arc<AsyncFd<OwnedFd>>, waiting: Waiting) {
             loop {
                 match receive(fd, flags) {
                     Ok(Some((key, answer))) => {
+                        let key = if for_groups { (ANY_GROUP, 0, key.2) } else { key };
                         if let Some(tx) = waiting.lock().unwrap().remove(&key) {
                             let _ = tx.send((answer, Instant::now()));
                         }
@@ -366,7 +423,7 @@ mod tests {
             let answer = socket.ping(Ipv4Addr::LOCALHOST.into(), 0, &vec![0; size], TIMEOUT).await;
             assert!(matches!(answer, Ok(Some((Answer::Reply, _)))), "{size}: {answer:?}");
         }
-        assert!(socket.0.waiting.lock().unwrap().is_empty());
+        assert!(socket.hosts.waiting.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -399,7 +456,7 @@ mod tests {
         assert_eq!(ping(&socket, "198.51.100.7").await, unreachable);
         assert_eq!(ping(&socket, "198.51.100.200").await, None);
 
-        set_option(socket.0.socket.get_ref(), libc::SOL_IP, libc::IP_TTL, 1).unwrap();
+        set_option(socket.hosts.socket.get_ref(), libc::SOL_IP, libc::IP_TTL, 1).unwrap();
         let expired = Some(Answer::Error { kind: 11, code: 0, from: router });
         assert_eq!(ping(&socket, "203.0.113.7").await, expired);
         // Many errors at once don't get in the way of each other, nor of pings
@@ -416,7 +473,7 @@ mod tests {
         for ping in pings {
             assert_eq!(ping.await.unwrap(), (expired, Some(Answer::Reply)));
         }
-        assert!(socket.0.waiting.lock().unwrap().is_empty());
+        assert!(socket.hosts.waiting.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -461,7 +518,7 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
         // As after 65536 pings.
-        socket.0.next_seq.lock().unwrap().clear();
+        socket.hosts.next_seq.lock().unwrap().clear();
         let second = tokio::spawn(async move { ping(&socket, &target).await });
         assert_eq!(first.await.unwrap(), None);
         assert!(started.elapsed() < TIMEOUT);
@@ -520,5 +577,50 @@ mod tests {
         let (sum, carry) = u16::from_be_bytes([frame[36], frame[37]]).overflowing_add(0x0800);
         frame[36..38].copy_from_slice(&(sum + u16::from(carry)).to_be_bytes());
         frame
+    }
+
+    /// A host answers a ping to a group from its own address.
+    #[tokio::test]
+    async fn a_multicast_ping_is_answered() {
+        let net = network(16);
+        let Some(cable) = Cable::new("w", &format!("{net}.1/24"), Some(&format!("{net}.2/24"))) else { return };
+        let Some(socket) = open(false) else { return };
+        let ns = cable.namespace.as_ref().unwrap();
+        assert!(ip(&format!("netns exec {ns} sysctl -qw net.ipv4.icmp_echo_ignore_broadcasts=0")));
+        assert!(ip(&format!("route add 224.0.0.1/32 dev {}", cable.near)));
+        let direct = socket.ping(format!("{net}.2").parse().unwrap(), 0, &[0; 56], TIMEOUT).await;
+        assert!(matches!(direct, Ok(Some((Answer::Reply, _)))), "{direct:?}");
+        let group = socket.ping("224.0.0.1".parse().unwrap(), 0, &[0; 56], TIMEOUT).await;
+        assert!(matches!(group, Ok(Some((Answer::Reply, _)))), "{group:?}");
+    }
+
+    /// A group answers only if it has other members; `ff01::1` is the computer
+    /// itself.
+    #[tokio::test]
+    async fn this_computer_does_not_answer_for_an_ipv6_group() {
+        let net = network(19);
+        let Some(cable) = Cable::new("y", &format!("{net}.1/24"), Some(&format!("{net}.2/24"))) else { return };
+        let Some(socket) = open(true) else { return };
+        let (ns, near, far) = (cable.namespace.as_ref().unwrap(), &cable.near, &cable.far);
+        if !ip(&format!("addr add fe80::1/64 dev {near} nodad")) {
+            eprintln!("skipped: no IPv6");
+            return;
+        }
+        assert!(ip(&format!("-n {ns} addr add fe80::2/64 dev {far} nodad")));
+        let index = std::fs::read_to_string(format!("/sys/class/net/{near}/ifindex")).unwrap();
+        let scope = index.trim().parse().unwrap();
+        let raw = crate::net::raw_echo::RawEchoSocket::open(true).unwrap();
+        let ping = async |group: &str| {
+            let group = group.parse().unwrap();
+            let answer = socket.ping(group, scope, &[0; 56], TIMEOUT).await.unwrap();
+            let raw_answer = raw.ping(group, scope, 9, 1, &[0; 56], TIMEOUT).await.unwrap();
+            let answers = [answer, raw_answer].map(|answer| answer.map(|(answer, _)| answer));
+            assert_eq!(answers[0], answers[1], "{group}");
+            answers[0]
+        };
+        assert_eq!(ping("ff02::1").await, Some(Answer::Reply));
+        assert_eq!(ping("ff01::1").await, Some(Answer::Reply));
+        assert!(ip(&format!("netns exec {ns} sysctl -qw net.ipv6.icmp.echo_ignore_multicast=1")));
+        assert_eq!(ping("ff02::1").await, None);
     }
 }

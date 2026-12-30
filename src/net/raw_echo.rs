@@ -48,6 +48,9 @@ struct Shared {
     socket: AsyncSocket,
     waiting: Waiting,
     sent: Arc<Notify>,
+    /// Held while sending to a group, see `set_group_loop`.
+    #[cfg(target_os = "linux")]
+    group: tokio::sync::Mutex<()>,
     reader: JoinHandle<()>,
 }
 
@@ -69,7 +72,14 @@ impl RawEchoSocket {
         let waiting = Waiting::default();
         let sent = Arc::new(Notify::new());
         let reader = tokio::spawn(read_answers(socket.clone(), waiting.clone(), sent.clone()));
-        Ok(Self(Arc::new(Shared { socket, waiting, sent, reader })))
+        Ok(Self(Arc::new(Shared {
+            socket,
+            waiting,
+            sent,
+            #[cfg(target_os = "linux")]
+            group: Default::default(),
+            reader,
+        })))
     }
 
     /// Sends one echo request and waits for what comes back; `None` if nothing
@@ -90,8 +100,18 @@ impl RawEchoSocket {
         self.0.waiting.lock().unwrap().insert(key, tx);
 
         let mut request = echo_request(target.is_ipv6(), ident, seq, payload);
+        #[cfg(target_os = "linux")]
+        let group = if target.is_multicast() {
+            let group = self.0.group.lock().await;
+            super::echo_socket::set_group_loop(self.0.socket.get_native_sock(), target)?;
+            Some(group)
+        } else {
+            None
+        };
         let sent_at = Instant::now();
         self.0.socket.send_to(&mut request, &socket_addr(target, 0, scope)).await?;
+        #[cfg(target_os = "linux")]
+        drop(group);
         self.0.sent.notify_one();
         match tokio::time::timeout(timeout, &mut rx).await {
             Ok(Ok((answer, at))) => Ok(Some((answer, at.saturating_duration_since(sent_at)))),
@@ -146,7 +166,9 @@ async fn read_answers(socket: AsyncSocket, waiting: Waiting, sent: Arc<Notify>) 
             Ok((length, from)) => {
                 let at = Instant::now();
                 let Some((key, answer)) = decode(&buf[..length], from.ip(), &socket) else { continue };
-                if let Some(tx) = waiting.lock().unwrap().remove(&key) {
+                let mut waiting = waiting.lock().unwrap();
+                let key = if waiting.contains_key(&key) { Some(key) } else { group_ping(&waiting, key) };
+                if let Some(tx) = key.and_then(|key| waiting.remove(&key)) {
                     let _ = tx.send((answer, at));
                 }
             }
@@ -154,6 +176,15 @@ async fn read_answers(socket: AsyncSocket, waiting: Waiting, sent: Arc<Notify>) 
             Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
         }
     }
+}
+
+/// The ping to a multicast group that a reply with this key belongs to. Its
+/// members answer from their own addresses.
+fn group_ping(waiting: &HashMap<Key, oneshot::Sender<(Answer, Instant)>>, (from, ident, seq): Key) -> Option<Key> {
+    let is_it = |key: &&Key| {
+        key.0.is_multicast() && key.0.is_ipv6() == from.is_ipv6() && (key.1, key.2) == (ident, seq)
+    };
+    waiting.keys().find(is_it).copied()
 }
 
 /// `None` for anything that doesn't end a ping.
@@ -284,5 +315,22 @@ mod tests {
         assert!(matches!(answer, Ok(Some((Answer::Reply, _)))), "{answer:?}");
         let answer = socket.ping(target.into(), 0, 9, 2, &[0; 56], TIMEOUT).await.unwrap().unwrap().0;
         assert_eq!(answer, Answer::Error { kind: 3, code: 1, from: Some(router.into()) });
+    }
+
+    /// A host answers a ping to a group from its own address.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_multicast_ping_is_answered() {
+        use crate::net::l2_engine::veth_tests::{Cable, ip, network};
+        let net = network(17);
+        let Some(cable) = Cable::new("x", &format!("{net}.1/24"), Some(&format!("{net}.2/24"))) else { return };
+        let Some(socket) = open(false) else { return };
+        let ns = cable.namespace.as_ref().unwrap();
+        assert!(ip(&format!("netns exec {ns} sysctl -qw net.ipv4.icmp_echo_ignore_broadcasts=0")));
+        assert!(ip(&format!("route add 224.0.0.1/32 dev {}", cable.near)));
+        let direct = socket.ping(format!("{net}.2").parse().unwrap(), 0, 9, 1, &[0; 56], TIMEOUT).await;
+        assert!(matches!(direct, Ok(Some((Answer::Reply, _)))), "{direct:?}");
+        let group = socket.ping("224.0.0.1".parse().unwrap(), 0, 9, 2, &[0; 56], TIMEOUT).await;
+        assert!(matches!(group, Ok(Some((Answer::Reply, _)))), "{group:?}");
     }
 }
