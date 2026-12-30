@@ -99,6 +99,31 @@ jobs:
           echo "Test binary: $TEST_BIN"
           sudo "$TEST_BIN" pcap:: dhcp_sniffer:: l2_engine:: l2_manager:: echo_socket:: net::tests:: net::dns
 
+      # The runners have no IPv6 router, so the gateway test above only sees
+      # IPv4 ones. The route leads nowhere and is gone after the step. A runner
+      # that can't have it only gets a warning, a failing test stops the release.
+      - name: Run gateway test with an IPv6 default route (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $index = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1).InterfaceIndex
+          $route = @{ DestinationPrefix = '::/0'; InterfaceIndex = $index; NextHop = 'fe80::1' }
+          try {
+            New-NetRoute @route -PolicyStore ActiveStore | Out-Null
+          } catch {
+            Write-Output "::warning::IPv6 gateway not tested, the runner refused the route: $_"
+            exit 0
+          }
+          $env:STATORIUS_TEST_IPV6_GATEWAY = '1'
+          try {
+            cargo test --locked the_gateways_are_those_windows_reports -- --nocapture
+            $result = $LASTEXITCODE
+          } finally {
+            Remove-NetRoute @route -Confirm:$false
+          }
+          exit $result
+
   build:
     name: Build on ${{ matrix.os }}
     needs: [determine_version, test]
