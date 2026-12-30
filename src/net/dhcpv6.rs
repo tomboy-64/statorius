@@ -412,8 +412,8 @@ fn format_value(format: &str, raw: &[u8]) -> String {
         "vendor-class" => format_vendor_class(raw),
         "vendor-opts" => format_vendor_opts(raw),
         "fqdn" => match raw.split_first() {
-            Some((flags, rest)) => match decode_domains(rest) {
-                Some(names) => format!("{} (flags 0x{flags:02x})", names.join(", ")),
+            Some((flags, rest)) => match decode_fqdn(rest) {
+                Some(name) => format!("{name} (flags 0x{flags:02x})"),
                 None => dhcp::format_hex(raw),
             },
             None => dhcp::format_hex(raw),
@@ -568,6 +568,22 @@ pub(super) fn decode_domains(raw: &[u8]) -> Option<Vec<String>> {
         names.push(if labels.is_empty() { ".".to_owned() } else { labels.join(".") });
     }
     if names.is_empty() { None } else { Some(names) }
+}
+
+/// The one name in the Client FQDN option (RFC 4704, section 4.2). A partial
+/// name lacks the zero-length label at the end; a client without a name sends
+/// none at all.
+fn decode_fqdn(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() {
+        return Some("no name".to_owned());
+    }
+    if let Some(names) = decode_domains(raw) {
+        return Some(names.join(", "));
+    }
+    match decode_domains(&[raw, &[0]].concat())?.as_slice() {
+        [name] => Some(name.clone()),
+        _ => None,
+    }
 }
 
 /// A list of `(2-byte length, data)` entries, as used by User Class and
@@ -843,5 +859,15 @@ mod tests {
         }
         assert_eq!(message_type_name(1), "SOLICIT");
         assert_eq!(message_type_name(13), "RELAY-REPL");
+    }
+
+    #[test]
+    fn a_partial_fqdn_is_readable() {
+        assert_eq!(format_value("fqdn", b"\x01\x06laptop"), "laptop (flags 0x01)");
+        assert_eq!(format_value("fqdn", b"\x00\x06laptop\x04home"), "laptop.home (flags 0x00)");
+        assert_eq!(format_value("fqdn", b"\x01"), "no name (flags 0x01)");
+        for cut_off in [&b"\x01\x07laptop"[..], b"\x01\x08laptop"] {
+            assert_eq!(format_value("fqdn", cut_off), dhcp::format_hex(cut_off));
+        }
     }
 }
