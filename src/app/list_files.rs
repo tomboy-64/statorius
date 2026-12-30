@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
+use super::widgets::enter_pressed_in;
+
 /// The directories to look in, the one to save to first.
 fn directories() -> Vec<PathBuf> {
     let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
@@ -35,6 +37,35 @@ pub fn filename(typed: &str, extension: &str) -> Result<String, String> {
     let name = typed.trim();
     let name = name.strip_suffix(extension).unwrap_or(name);
     if name.is_empty() { Err("Enter a filename".to_owned()) } else { Ok(format!("{name}{extension}")) }
+}
+
+/// The row that asks for the name of a list to save or open, while `name` is
+/// `Some`. Returns the name once the user confirms it with `button` or Enter;
+/// "Cancel" closes the row. If it was `just_opened`, it gets the keyboard.
+pub fn ask_name(
+    ui: &mut egui::Ui,
+    label: &str,
+    button: &str,
+    name: &mut Option<String>,
+    just_opened: bool,
+) -> Option<String> {
+    let typed = name.as_mut()?;
+    let (confirmed, cancelled) = ui
+        .horizontal(|ui| {
+            ui.label(label);
+            let field = ui.add(egui::TextEdit::singleline(typed).desired_width(200.0).hint_text("filename"));
+            if just_opened {
+                field.request_focus();
+            }
+            let enter = enter_pressed_in(&field);
+            (ui.button(button).clicked() || enter, ui.small_button("Cancel").clicked())
+        })
+        .inner;
+    let confirmed = confirmed.then(|| typed.clone());
+    if cancelled {
+        *name = None;
+    }
+    confirmed
 }
 
 /// Asks whether to replace the list named `existing`; true if the user wants

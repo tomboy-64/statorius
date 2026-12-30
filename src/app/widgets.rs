@@ -15,9 +15,14 @@ const RED: egui::Color32 = egui::Color32::from_rgb(210, 60, 60);
 const AMBER: egui::Color32 = egui::Color32::from_rgb(200, 160, 40);
 
 /// Whether the user has just finished this input field with Enter, which does
-/// the same as the button of its form.
+/// the same as the button of its form. The field keeps the keyboard, for a
+/// correction or the next entry.
 pub(super) fn enter_pressed_in(field: &egui::Response) -> bool {
-    field.lost_focus() && field.ctx.input(|i| i.key_pressed(egui::Key::Enter))
+    let pressed = field.lost_focus() && field.ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    if pressed {
+        field.request_focus();
+    }
+    pressed
 }
 
 /// Indicator 1: the single most recent ping - green text on success, red on

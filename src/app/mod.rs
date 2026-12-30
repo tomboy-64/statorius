@@ -599,6 +599,11 @@ pub mod test_support {
             self.0.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
             self.0.key_press(egui::Key::Delete);
             self.draw();
+            self.type_text(text);
+        }
+
+        /// Types into whatever has the keyboard.
+        pub fn type_text(&mut self, text: &str) {
             self.0.event(egui::Event::Text(text.to_owned()));
             self.draw();
         }

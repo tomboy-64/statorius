@@ -569,6 +569,7 @@ impl StatoriusApp {
 
         // The button, or Enter in any of the fields below.
         let mut submit = false;
+        let (mut open_save, mut open_load) = (false, false);
         ui.horizontal(|ui| {
             ui.label("Target IP or hostname:");
 
@@ -590,11 +591,11 @@ impl StatoriusApp {
             // against `.ips` files (one literal IP per line) instead of
             // `.dns` files.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let open_load = ui
+                open_load = ui
                     .button(egui::RichText::new("\u{1F4C1}").size(26.0)) // 📁
                     .on_hover_text("Load a target list from a .ips file")
                     .clicked();
-                let open_save = ui
+                open_save = ui
                     .button(egui::RichText::new("\u{1F4BE}").size(26.0)) // 💾
                     .on_hover_text("Save the current target list to a .ips file")
                     .clicked();
@@ -722,29 +723,7 @@ impl StatoriusApp {
             ui.colored_label(egui::Color32::RED, err);
         }
 
-        let mut save_now: Option<String> = None;
-        let mut cancel_save = false;
-        if let Some(name) = &mut self.ping_list_save_input {
-            ui.horizontal(|ui| {
-                ui.label("Save as:");
-                let response = ui.add(
-                    egui::TextEdit::singleline(name)
-                        .desired_width(200.0)
-                        .hint_text("filename"),
-                );
-                let enter_pressed =
-                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("Save").clicked() || enter_pressed {
-                    save_now = Some(name.clone());
-                }
-                if ui.small_button("Cancel").clicked() {
-                    cancel_save = true;
-                }
-            });
-        }
-        if cancel_save {
-            self.ping_list_save_input = None;
-        }
+        let save_now = list_files::ask_name(ui, "Save as:", "Save", &mut self.ping_list_save_input, open_save);
         if let Some(name) = save_now {
             self.save_ping_targets(&name, false);
         }
@@ -757,29 +736,7 @@ impl StatoriusApp {
             }
         }
 
-        let mut load_now: Option<String> = None;
-        let mut cancel_load = false;
-        if let Some(name) = &mut self.ping_list_load_input {
-            ui.horizontal(|ui| {
-                ui.label("Open:");
-                let response = ui.add(
-                    egui::TextEdit::singleline(name)
-                        .desired_width(200.0)
-                        .hint_text("filename"),
-                );
-                let enter_pressed =
-                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("Open").clicked() || enter_pressed {
-                    load_now = Some(name.clone());
-                }
-                if ui.small_button("Cancel").clicked() {
-                    cancel_load = true;
-                }
-            });
-        }
-        if cancel_load {
-            self.ping_list_load_input = None;
-        }
+        let load_now = list_files::ask_name(ui, "Open:", "Open", &mut self.ping_list_load_input, open_load);
         if let Some(name) = load_now {
             self.load_ping_targets(&name);
         }
@@ -1531,6 +1488,16 @@ mod tests {
         screen.draw();
         screen.click("History");
         assert!(screen.app.ping_history_open.contains(&key));
+    }
+
+    #[test]
+    fn the_field_keeps_the_keyboard_after_enter() {
+        let mut screen = Screen::new(test_app());
+        screen.write(0, "192.0.2.1");
+        screen.press_enter();
+        screen.type_text("0");
+        screen.press_enter();
+        assert_eq!(started(&mut screen), ["192.0.2.1 ICMP", "192.0.2.10 ICMP"]);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use crate::net::dns::DnsCommand;
 use crate::net::dns_server::DnsServer;
 use crate::net::dns_query::{DnsAnswer, QueryOptions, QueryOutcome, ResponseFlags, TraceHop, TraceOutcome};
 
+use super::widgets::enter_pressed_in;
 use super::{StatoriusApp, list_files};
 
 /// Record types offered in the Query panel's dropdown - the common ones a
@@ -70,9 +71,7 @@ impl StatoriusApp {
                     .desired_width(140.0)
                     .hint_text("Add server IP"),
             );
-            let enter_pressed =
-                response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            add_now = add_clicked || enter_pressed;
+            add_now = enter_pressed_in(&response) || add_clicked;
 
             // Claims the rest of this row from the right edge inward - see
             // the identical pattern (and reasoning) on the L2 checkbox in
@@ -105,29 +104,7 @@ impl StatoriusApp {
             ui.colored_label(egui::Color32::RED, err);
         }
 
-        let mut save_now: Option<String> = None;
-        let mut cancel_save = false;
-        if let Some(name) = &mut self.dns_save_input {
-            ui.horizontal(|ui| {
-                ui.label("Save as:");
-                let response = ui.add(
-                    egui::TextEdit::singleline(name)
-                        .desired_width(200.0)
-                        .hint_text("filename"),
-                );
-                let enter_pressed =
-                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("Save").clicked() || enter_pressed {
-                    save_now = Some(name.clone());
-                }
-                if ui.small_button("Cancel").clicked() {
-                    cancel_save = true;
-                }
-            });
-        }
-        if cancel_save {
-            self.dns_save_input = None;
-        }
+        let save_now = list_files::ask_name(ui, "Save as:", "Save", &mut self.dns_save_input, open_save);
         if let Some(name) = save_now {
             self.save_dns_servers(&name, false);
         }
@@ -140,29 +117,7 @@ impl StatoriusApp {
             }
         }
 
-        let mut load_now: Option<String> = None;
-        let mut cancel_load = false;
-        if let Some(name) = &mut self.dns_load_input {
-            ui.horizontal(|ui| {
-                ui.label("Open:");
-                let response = ui.add(
-                    egui::TextEdit::singleline(name)
-                        .desired_width(200.0)
-                        .hint_text("filename"),
-                );
-                let enter_pressed =
-                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("Open").clicked() || enter_pressed {
-                    load_now = Some(name.clone());
-                }
-                if ui.small_button("Cancel").clicked() {
-                    cancel_load = true;
-                }
-            });
-        }
-        if cancel_load {
-            self.dns_load_input = None;
-        }
+        let load_now = list_files::ask_name(ui, "Open:", "Open", &mut self.dns_load_input, open_load);
         if let Some(name) = load_now {
             self.load_dns_servers(&name);
         }
@@ -385,14 +340,13 @@ impl StatoriusApp {
             } else {
                 "example.com"
             };
-            let response = ui.add_enabled(
-                !busy,
+            // Stays enabled while busy, as it would lose the keyboard otherwise.
+            let response = ui.add(
                 egui::TextEdit::singleline(&mut self.dns_query_input)
                     .desired_width(200.0)
                     .hint_text(hint),
             );
-            let enter_pressed =
-                response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let enter_pressed = enter_pressed_in(&response);
 
             egui::ComboBox::from_id_salt("dns_query_type")
                 .selected_text(self.dns_query_type.to_string())
@@ -475,8 +429,8 @@ impl StatoriusApp {
     /// set) a single `+trace` job that starts at the root hints instead -
     /// see `dns_query::trace` for why that ignores the checked servers
     /// entirely. A no-op while a previous job is still in flight - see
-    /// `busy` in `ui_dns_query_panel`, which already disables the field
-    /// and button for exactly that case, so this is a backstop more than
+    /// `busy` in `ui_dns_query_panel`, which already disables the button and
+    /// ignores Enter for exactly that case, so this is a backstop more than
     /// something normally reachable.
     fn submit_dns_query(&mut self) {
         if self.dns_query_rx.is_some() || self.dns_trace_rx.is_some() {
@@ -830,6 +784,23 @@ mod tests {
             screen.click(icon);
             screen.click("Cancel");
             assert!(!screen.shows("Save as:") && !screen.shows("Open:"));
+        }
+    }
+
+    #[test]
+    fn a_name_can_be_typed_right_after_opening_its_field() {
+        let file = ListFile::new("typed.dns");
+        let mut screen = dns_tab();
+        screen.write(0, "192.0.2.5");
+        screen.press_enter();
+        screen.type_text("192.0.2.6"); // and right after Enter
+        screen.press_enter();
+        for icon in ["\u{1F4BE}", "\u{1F4C1}"] {
+            screen.click(icon);
+            screen.type_text(&file.name);
+            screen.press_enter();
+            let (is_error, message) = screen.app.dns_io_message.take().unwrap();
+            assert!(!is_error && message.contains("2 server(s)"), "{message}");
         }
     }
 
