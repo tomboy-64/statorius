@@ -275,8 +275,7 @@ async fn resolve_on(
 /// `name` as it is and with the search domains, fully qualified, in the order
 /// of resolv.conf(5).
 fn names_to_try(name: &str, search: &SearchList) -> Result<Vec<Name>, String> {
-    let mut as_it_is =
-        Name::from_utf8(name).map_err(|e| format!("Could not resolve '{name}': {e}"))?;
+    let mut as_it_is = dns_query::parse_query_name(name, RecordType::A)?;
     if as_it_is.is_fqdn() {
         return Ok(vec![as_it_is]);
     }
@@ -631,5 +630,18 @@ pub(super) mod tests {
             let found = resolve_on(1, ip, &[LO], SearchList::default()).await;
             assert_eq!(found, Ok(vec![ip.parse().unwrap()]));
         }
+    }
+
+    /// Many Windows computers and some devices have such names.
+    #[tokio::test]
+    async fn a_name_with_an_underscore_is_looked_up() {
+        let port = serve([127, 0, 0, 1], 0, |q, _| {
+            let name = q.queries[0].name().to_ascii();
+            let is_it = name == "my_nas.home.example." && q.queries[0].query_type() == RecordType::A;
+            reply(q, if is_it { vec![a(&name, [192, 0, 2, 1])] } else { Vec::new() })
+        })
+        .await;
+        let found = resolve_on(port, "my_nas.home.example", &[LO], SearchList::default()).await;
+        assert_eq!(found, Ok(vec!["192.0.2.1".parse().unwrap()]));
     }
 }
