@@ -190,6 +190,7 @@ mod tests {
     fn open(ipv6: bool) -> Option<RawEchoSocket> {
         let socket = RawEchoSocket::open(ipv6);
         if let Err(e) = &socket {
+            assert!(!crate::net::on_windows_runner(), "no raw ICMP socket: {e}");
             eprintln!("skipped: no raw ICMP socket ({e})");
         }
         socket.ok()
