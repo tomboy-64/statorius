@@ -41,13 +41,15 @@ pub fn filename(typed: &str, extension: &str) -> Result<String, String> {
 
 /// The row that asks for the name of a list to save or open, while `name` is
 /// `Some`. Returns the name once the user confirms it with `button` or Enter;
-/// "Cancel" closes the row. If it was `just_opened`, it gets the keyboard.
+/// "Cancel" closes the row. If it was `just_opened`, it gets the keyboard. Both
+/// clear the `message` about the last attempt.
 pub fn ask_name(
     ui: &mut egui::Ui,
     label: &str,
     button: &str,
     name: &mut Option<String>,
     just_opened: bool,
+    message: &mut Option<(bool, String)>,
 ) -> Option<String> {
     let typed = name.as_mut()?;
     let (confirmed, cancelled) = ui
@@ -64,6 +66,9 @@ pub fn ask_name(
     let confirmed = confirmed.then(|| typed.clone());
     if cancelled {
         *name = None;
+    }
+    if cancelled || just_opened {
+        *message = None;
     }
     confirmed
 }

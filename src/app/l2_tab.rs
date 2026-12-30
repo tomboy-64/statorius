@@ -259,6 +259,7 @@ impl StatoriusApp {
             ui.weak("The first L2 ping asks for administrator rights once.");
         }
 
+        let method = self.l2_pinger_method;
         let mut fields = Vec::new();
         ui.horizontal(|ui| {
             ui.label("Source IP:");
@@ -293,6 +294,10 @@ impl StatoriusApp {
             ));
 
             let enter_pressed = fields.iter().any(enter_pressed_in);
+            // An error is about what was entered when it occurred.
+            if fields.iter().any(egui::Response::changed) {
+                self.l2_pinger_error = None;
+            }
             if ui.button("Add").clicked() || enter_pressed {
                 self.submit_l2_pinger();
             }
@@ -332,6 +337,10 @@ impl StatoriusApp {
             });
         });
 
+        if self.l2_pinger_method != method {
+            self.l2_pinger_error = None;
+        }
+
         // Quick-select for VLANs used earlier this run - a row of buttons
         // rather than a native dropdown, since a plain button avoids
         // depending on any particular combo-box widget API.
@@ -341,6 +350,7 @@ impl StatoriusApp {
                 for v in self.known_vlans.clone() {
                     if ui.small_button(v.to_string()).clicked() {
                         self.l2_pinger_vlan_input = v.to_string();
+                        self.l2_pinger_error = None;
                     }
                 }
             });
@@ -705,6 +715,18 @@ mod tests {
         assert!(phase_light(&state.snapshot()[0]).1.contains("Checking"));
         state.set_running(key, false);
         assert_eq!(phase_light(&state.snapshot()[0]).1, "Stopped.");
+    }
+
+    #[test]
+    fn an_error_goes_away_with_its_cause() {
+        let mut t = test_app();
+        t.app.active_tab = super::super::ActiveTab::L2Ping;
+        let mut screen = Screen::new(t);
+        screen.write(0, "10.0.0.1");
+        screen.press_enter();
+        assert!(screen.shows("Enter a valid target"));
+        screen.write(2, "10.0.0.2/24");
+        assert!(!screen.shows("Enter a valid target"));
     }
 
     #[test]

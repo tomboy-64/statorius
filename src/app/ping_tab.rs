@@ -105,6 +105,9 @@ impl StatoriusApp {
             }
             PingMethodChoice::Tcp => {
                 let text = self.ping_port_input.trim();
+                if text.is_empty() {
+                    return Err("Enter a port, e.g. 443".to_owned());
+                }
                 let port: u16 = text
                     .parse()
                     .map_err(|_| format!("'{text}' isn't a valid port number"))?;
@@ -262,6 +265,18 @@ impl StatoriusApp {
         }
 
         // Not (all) literal IPs/CIDRs - try the whole input as a hostname.
+        if parts.len() > 1 {
+            let name = parts.iter().zip(&expanded).find(|(_, e)| e.is_none()).map_or("", |(part, _)| part);
+            self.last_error = Some(format!(
+                "Several targets at once have to be IP addresses or ranges. Enter '{name}' on its own."
+            ));
+            return;
+        }
+        if trimmed.contains(char::is_whitespace) {
+            self.last_error =
+                Some(format!("'{trimmed}' isn't a hostname. Separate several IP addresses with commas."));
+            return;
+        }
         // Validate Method/port/size/Count now (not after the lookup), so a
         // bad field is reported immediately instead of after a DNS round
         // trip - and so the lookup's result is pinged with what was
@@ -560,6 +575,21 @@ impl StatoriusApp {
         }
     }
 
+    /// Everything entered above the list.
+    fn ping_form(&self) -> impl PartialEq + use<> {
+        let texts = [
+            &self.target_input,
+            &self.ping_port_input,
+            &self.ping_icmp_size_input,
+            &self.ping_count_input,
+            &self.ping_http_path_input,
+            &self.ping_http_host_input,
+            &self.ping_dns_name_input,
+        ];
+        let choices = (self.ping_method_choice, self.ping_http_tls, self.ping_dns_type, self.ping_dns_use_tcp);
+        (texts.map(String::clone), choices)
+    }
+
     pub(super) fn ui_ping_tab(&mut self, ui: &mut egui::Ui) {
         // The failed-lookup highlight only applies to the exact text that
         // failed - the moment the user types anything else, this clears on
@@ -568,6 +598,7 @@ impl StatoriusApp {
             self.dns_failed_for = None;
         }
 
+        let form = self.ping_form();
         // The button, or Enter in any of the fields below.
         let mut submit = false;
         let (mut open_save, mut open_load) = (false, false);
@@ -710,6 +741,10 @@ impl StatoriusApp {
         if self.ping_method_choice == PingMethodChoice::Dns {
             submit |= self.ui_dns_fields(ui);
         }
+        // An error is about what was entered when it occurred.
+        if self.ping_form() != form {
+            self.last_error = None;
+        }
         if submit {
             if self.target_input.trim().is_empty() {
                 self.last_error = Some("Enter a target, e.g. 192.168.1.1 or example.com".to_owned());
@@ -728,7 +763,7 @@ impl StatoriusApp {
             ui.colored_label(egui::Color32::RED, err);
         }
 
-        let save_now = list_files::ask_name(ui, "Save as:", "Save", &mut self.ping_list_save_input, open_save);
+        let save_now = list_files::ask_name(ui, "Save as:", "Save", &mut self.ping_list_save_input, open_save, &mut self.ping_list_io_message);
         if let Some(name) = save_now {
             self.save_ping_targets(&name, false);
         }
@@ -741,7 +776,7 @@ impl StatoriusApp {
             }
         }
 
-        let load_now = list_files::ask_name(ui, "Open:", "Open", &mut self.ping_list_load_input, open_load);
+        let load_now = list_files::ask_name(ui, "Open:", "Open", &mut self.ping_list_load_input, open_load, &mut self.ping_list_io_message);
         if let Some(name) = load_now {
             self.load_ping_targets(&name);
         }
@@ -1240,7 +1275,7 @@ mod tests {
         t.app.target_input = "192.0.2.1".to_owned();
         for (choice, port, expected) in [
             (Icmp, "ignored", Ok("ICMP")),
-            (Tcp, "", Err("port")),
+            (Tcp, "", Err("Enter a port")),
             (Tcp, " 443 ", Ok("TCP/443")),
             (Tcp, "65536", Err("port")),
             (Udp, "5000", Ok("UDP/5000")),
@@ -1422,6 +1457,39 @@ mod tests {
         }
         screen.draw();
         assert_eq!(started(&mut screen), ["192.0.2.1 ICMP", "192.0.2.2 ICMP"]);
+    }
+
+    #[test]
+    fn several_targets_that_are_not_all_addresses_say_what_is_wrong() {
+        let mut t = test_app();
+        for (text, expected) in [
+            ("192.0.2.1, web.example", "Enter 'web.example' on its own"),
+            ("192.0.2.1 192.0.2.2", "commas"),
+        ] {
+            t.app.target_input = text.to_owned();
+            t.app.submit_ping_target();
+            assert!(t.app.last_error.as_ref().unwrap().contains(expected), "{:?}", t.app.last_error);
+            assert!(started(&mut t).is_empty() && t.lookups.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn errors_go_away_with_their_cause() {
+        let mut screen = Screen::new(test_app());
+        screen.write(0, "192.0.2.1");
+        screen.choose(0, "TCP");
+        screen.press_enter();
+        screen.write(0, "192.0.2.1");
+        screen.press_enter();
+        assert!(screen.shows("Enter a port"));
+        screen.choose(0, "UDP");
+        assert!(!screen.shows("Enter a port"));
+        screen.click("\u{1F4C1}");
+        screen.type_text("test-there-is-no-such-list");
+        screen.press_enter();
+        assert!(screen.shows("Failed to open"));
+        screen.click("Cancel");
+        assert!(!screen.shows("Failed to open"));
     }
 
     #[test]

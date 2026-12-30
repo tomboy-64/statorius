@@ -184,7 +184,7 @@ pub struct StatoriusApp {
     /// Live text of the DNS tab's "add a server" field.
     dns_add_input: String,
     /// Set when `dns_add_input` didn't parse as an IP address; rendered in
-    /// red under the add field, cleared on the next successful add.
+    /// red under the add field until that is edited.
     dns_add_error: Option<String>,
     /// `Some(filename-in-progress)` while the "save as" field is open;
     /// `None` otherwise. Only one of this and `dns_load_input` is open at a
@@ -197,7 +197,7 @@ pub struct StatoriusApp {
     /// otherwise.
     dns_load_input: Option<String>,
     /// Result of the last save/load attempt, shown under the 💾/📁 row
-    /// until the next one replaces it - `(is_error, message)`.
+    /// until the next one begins or is cancelled - `(is_error, message)`.
     dns_io_message: Option<(bool, String)>,
 
     // --- DNS tab: Query panel ---

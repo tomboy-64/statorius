@@ -42,6 +42,7 @@ impl StatoriusApp {
     /// raw response shown back. See `ui_dns_query_panel` for the latter.
     pub(super) fn ui_dns_tab(&mut self, ui: &mut egui::Ui) {
         let servers = self.combined_dns_servers();
+        let checked = self.checked_dns_servers();
 
         // A server that is gone (e.g. when switching networks) may come back,
         // so it is remembered if it was unchecked. Checked is the default.
@@ -72,6 +73,9 @@ impl StatoriusApp {
                     .hint_text("Add server IP"),
             );
             add_now = enter_pressed_in(&response) || add_clicked;
+            if response.changed() {
+                self.dns_add_error = None;
+            }
 
             // Claims the rest of this row from the right edge inward - see
             // the identical pattern (and reasoning) on the L2 checkbox in
@@ -104,7 +108,7 @@ impl StatoriusApp {
             ui.colored_label(egui::Color32::RED, err);
         }
 
-        let save_now = list_files::ask_name(ui, "Save as:", "Save", &mut self.dns_save_input, open_save);
+        let save_now = list_files::ask_name(ui, "Save as:", "Save", &mut self.dns_save_input, open_save, &mut self.dns_io_message);
         if let Some(name) = save_now {
             self.save_dns_servers(&name, false);
         }
@@ -117,7 +121,7 @@ impl StatoriusApp {
             }
         }
 
-        let load_now = list_files::ask_name(ui, "Open:", "Open", &mut self.dns_load_input, open_load);
+        let load_now = list_files::ask_name(ui, "Open:", "Open", &mut self.dns_load_input, open_load, &mut self.dns_io_message);
         if let Some(name) = load_now {
             self.load_dns_servers(&name);
         }
@@ -169,6 +173,10 @@ impl StatoriusApp {
                 });
         }
 
+        if self.checked_dns_servers() != checked {
+            self.dns_query_error = None;
+        }
+
         ui.separator();
         self.ui_dns_query_panel(ui);
     }
@@ -200,6 +208,7 @@ impl StatoriusApp {
     fn try_add_manual_dns_server(&mut self) {
         let trimmed = self.dns_add_input.trim().to_owned();
         if trimmed.is_empty() {
+            self.dns_add_error = Some("Enter the IP address of a DNS server".to_owned());
             return;
         }
         match DnsServer::parse(&trimmed) {
@@ -347,6 +356,9 @@ impl StatoriusApp {
                     .hint_text(hint),
             );
             let enter_pressed = enter_pressed_in(&response);
+            if response.changed() {
+                self.dns_query_error = None;
+            }
 
             egui::ComboBox::from_id_salt("dns_query_type")
                 .selected_text(self.dns_query_type.to_string())
@@ -395,10 +407,13 @@ impl StatoriusApp {
                  that fails its own DNSSEC check. Mainly useful together with +dnssec when \
                  inspecting a broken zone.",
                 );
-            ui.checkbox(&mut self.dns_query_trace, "+trace").on_hover_text(
+            let trace = ui.checkbox(&mut self.dns_query_trace, "+trace").on_hover_text(
                 "Starts at the root servers and follows delegations by hand, one hop at a time \
                  - ignores the servers checked above, same as plain `dig +trace`.",
             );
+            if trace.changed() {
+                self.dns_query_error = None;
+            }
         });
 
         if let Some(err) = &self.dns_query_error {
@@ -801,6 +816,24 @@ mod tests {
             screen.press_enter();
             let (is_error, message) = screen.app.dns_io_message.take().unwrap();
             assert!(!is_error && message.contains("2 server(s)"), "{message}");
+        }
+    }
+
+    #[test]
+    fn errors_go_away_with_their_cause() {
+        let mut screen = dns_tab();
+        screen.click("+");
+        assert!(screen.shows("Enter the IP address of a DNS server"));
+        screen.write(0, "192.0.2.53");
+        assert!(!screen.shows("Enter the IP address of a DNS server"));
+        screen.press_enter();
+        for cure in ["192.0.2.53", "+trace"] {
+            screen.app.dns_selected.insert(DnsServer::parse("192.0.2.53").unwrap(), false);
+            screen.write(1, "example.com");
+            screen.press_enter();
+            assert!(screen.shows("No DNS servers selected"));
+            screen.click(cure);
+            assert!(!screen.shows("No DNS servers selected"), "{cure}");
         }
     }
 
