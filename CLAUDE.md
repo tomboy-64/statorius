@@ -13,11 +13,11 @@ cargo build --target x86_64-pc-windows-gnu --release   # see cross_compile_for_w
 
 - Needs a recent stable Rust: edition 2024, and `Cargo.toml` uses multi-line inline tables (cargo 1.91 rejects it, 1.97 works).
 - `ico/*.png` are Git LFS files and `build.rs` reads `ico/statorius-master.png`. Without `git lfs pull` (LFS pointer files) the build script panics; in a scratch environment replace the master PNG with any 750x750 PNG.
-- CI: `.github/workflows/release.yml` runs only for `v*` tags: it checks version consistency, runs `cargo test` on Linux and Windows (tests that may skip themselves elsewhere fail there if `net::on_windows_runner()`) and builds the MSI (WiX, `wix/`) and the `.deb`. Only a version without a pre-release suffix (`-pre1`, `-rc1`) gets a GitHub release. `arch/PKGBUILD` is for Arch.
+- CI: `.github/workflows/release.yml` runs only for `v*` tags: it checks version consistency, runs `cargo test` on Linux and Windows (tests that may skip themselves elsewhere fail there if `net::on_windows_runner()`) and builds the MSI (WiX, `wix/`) and the `.deb`. Only a version without a pre-release suffix (`-pre1`, `-rc1`) gets a GitHub release. Its actions are pinned to commits, with the version in a comment; Dependabot updates both. `arch/PKGBUILD` is for Arch.
 
 ## Process model
 
-One binary, two modes. The GUI is unprivileged. `statorius --l2-helper <endpoint>` (see `main.rs`, `net/l2_helper.rs`) is the same executable re-launched elevated (UAC on Windows, `pkexec` on Linux); it is the only code that touches raw frames. GUI and helper talk over a local socket/named pipe with newline-delimited JSON (`net/l2_ipc.rs`).
+One binary, two modes. The GUI is unprivileged. `statorius --l2-helper <endpoint>` (see `main.rs`, `net/l2_helper.rs`) is the same executable re-launched elevated (UAC on Windows, `pkexec` on Linux); it is the only code that touches raw frames. GUI and helper talk over a local socket/named pipe with newline-delimited JSON (`net/l2_ipc.rs`). The helper only works for the GUI that started it (checked by user on Linux, by process on Windows) and refuses requests over 64 KiB. What it may do is described in `SECURITY.md`; keep that in sync.
 
 Async pattern used everywhere: the UI sends commands over an `mpsc` channel to a tokio task; the task writes results into a shared state (`Arc<Mutex<..>>`); the UI reads a snapshot every frame. Examples: `state::SharedState` + `net::ping_worker`, `net::l2_manager`, `net::dns`, `net::dhcp_state`.
 

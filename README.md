@@ -53,6 +53,12 @@ cargo deb --no-build   # -> target/debian/statorius_<version>-1_amd64.deb
 
 Cross-compiling for Windows from Linux: see [cross_compile_for_windows.md](cross_compile_for_windows.md).
 
+## Security
+
+L2 mode starts the program's own file a second time with elevated privileges. If you use the standalone binary instead of a package or the installer, put it where changing it needs administrator rights, for example `/usr/local/bin` or `C:\Program Files`, and not in the Downloads folder. Otherwise another program could replace it before you confirm the prompt.
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
 ## License
 
 AGPL-3.0-only, see [LICENSE](LICENSE).
