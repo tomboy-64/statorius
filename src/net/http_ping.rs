@@ -228,7 +228,13 @@ fn parse_after_scheme(scheme: &str, rest: &str) -> Result<UrlParts, String> {
     let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
         let (host, after) = v6.split_once(']').ok_or("missing ']' in the URL")?;
         // A zone's '%' is written as %25 inside a URL.
-        (host.replacen("%25", "%", 1), after.strip_prefix(':'))
+        let port = match after.strip_prefix(':') {
+            None if !after.is_empty() => {
+                return Err(format!("'{after}' after the ']' isn't a port, which starts with ':'"));
+            }
+            port => port,
+        };
+        (host.replacen("%25", "%", 1), port)
     } else {
         match authority.split_once(':') {
             Some((host, port)) => (host.to_owned(), Some(port)),
@@ -641,5 +647,11 @@ mod tests {
         assert_eq!(ssl("[::1]:81").server_name(LO), ServerName::try_from("::1").unwrap());
         assert_eq!(ssl("").server_name(LO), ServerName::from(LO));
         assert!(HttpRequest::new("a..b", "", true).is_err());
+    }
+
+    #[test]
+    fn a_port_without_its_colon_is_an_error() {
+        let parsed = parse_url("http://[::1]8080/").unwrap();
+        assert!(parsed.is_err(), "accepted, port {:?}", parsed.unwrap().port);
     }
 }
