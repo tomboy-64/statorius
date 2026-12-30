@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0-rc1
+
+- No changes to the program itself since 0.9.0-pre12.
+- The release workflow also tests on Windows that ICMP pings with small and large payloads are answered, and that the Interfaces tab shows the gateways Windows reports. Tests that need raw ICMP sockets fail there instead of being skipped if there are none.
+
 ## 0.9.0-pre12
 
 - L2 mode notices within seconds when only the gateway changes. Before, only new addresses of the interface were noticed.
