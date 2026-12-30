@@ -406,7 +406,9 @@ impl Hop<'_> {
         fallback_servers: &[DnsServer],
     ) -> Result<(IpAddr, Option<String>, RawResponse, Duration), String> {
         let mut useless = None;
-        let mut last_error = None;
+        // By address family: without IPv6, its servers fail for a reason of their
+        // own, which says nothing about why those with IPv4 don't answer.
+        let mut last_errors = [None, None];
         for group in 0..=unresolved.len() {
             let resolved;
             let group = match group.checked_sub(1) {
@@ -430,13 +432,16 @@ impl Hop<'_> {
                         }
                         useless = Some(hit);
                     }
-                    Err(e) => last_error = Some(e),
+                    Err(e) => last_errors[usize::from(server.is_ipv6())] = Some(e),
                 }
             }
         }
-        useless.ok_or_else(|| match last_error {
-            Some(e) => format!("No server for this delegation responded ({e})"),
-            None => "Could not resolve an address for the next delegation's servers".to_owned(),
+        useless.ok_or_else(|| match last_errors {
+            [Some(v4), Some(v6)] => {
+                format!("No server for this delegation responded (IPv4: {v4}. IPv6: {v6})")
+            }
+            [Some(e), None] | [None, Some(e)] => format!("No server for this delegation responded ({e})"),
+            [None, None] => "Could not resolve an address for the next delegation's servers".to_owned(),
         })
     }
 }
@@ -1017,6 +1022,17 @@ pub(super) mod tests {
         let endless = run("loop.").await;
         assert_eq!(endless.hops.len(), MAX_TRACE_HOPS);
         assert!(endless.note.unwrap().contains("Stopped after"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_trace_says_why_for_both_address_families() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let v6 = "2001:db8::53".parse().unwrap(); // unreachable, in whatever way
+        let outcome =
+            trace_from(&[("v4", LO), ("v6", v6)], port, "example.com", RecordType::A, false, &[]).await;
+        let note = outcome.note.unwrap();
+        assert!(note.contains("IPv4: Timed out waiting for 127.0.0.1") && note.contains("IPv6: "), "{note}");
     }
 
     #[test]
