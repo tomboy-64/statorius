@@ -224,9 +224,11 @@ pub struct StatoriusApp {
     dns_query_rx: Option<oneshot::Receiver<Vec<QueryOutcome>>>,
     /// `Some` while a `+trace` job is in flight.
     dns_trace_rx: Option<oneshot::Receiver<TraceOutcome>>,
-    /// The last completed (non-trace) query's per-server results -
-    /// replaced each time a new one finishes; `None` until the first one
-    /// does.
+    /// What the results below answer, or what is being asked right now, e.g.
+    /// `example.com MX`.
+    dns_query_question: Option<String>,
+    /// The last (non-trace) query's per-server results; `None` until it has
+    /// finished, and once something else is asked.
     dns_query_results: Option<Vec<QueryOutcome>>,
     /// The last completed `+trace`'s hops - same idea, for trace jobs.
     dns_trace_result: Option<TraceOutcome>,
@@ -350,6 +352,7 @@ impl StatoriusApp {
             dns_query_trace: false,
             dns_query_rx: None,
             dns_trace_rx: None,
+            dns_query_question: None,
             dns_query_results: None,
             dns_trace_result: None,
             dns_query_error: None,

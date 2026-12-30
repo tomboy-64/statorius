@@ -454,11 +454,14 @@ impl StatoriusApp {
         ui.separator();
 
         egui::ScrollArea::vertical().id_salt("dns_query_results_scroll").show(ui, |ui| {
-            if trace {
-                if let Some(result) = &self.dns_trace_result {
-                    render_trace_result(ui, result);
-                }
-            } else if let Some(results) = &self.dns_query_results {
+            if let Some(question) = &self.dns_query_question {
+                ui.strong(question);
+                ui.add_space(2.0);
+            }
+            if let Some(result) = &self.dns_trace_result {
+                render_trace_result(ui, result);
+            }
+            if let Some(results) = &self.dns_query_results {
                 for outcome in results {
                     render_query_outcome(ui, outcome);
                     ui.add_space(6.0);
@@ -479,6 +482,11 @@ impl StatoriusApp {
         if self.dns_query_rx.is_some() || self.dns_trace_rx.is_some() {
             return;
         }
+        // The earlier results are no answer to what is asked now, also if that
+        // can't be sent.
+        self.dns_query_question = None;
+        self.dns_query_results = None;
+        self.dns_trace_result = None;
 
         let name = self.dns_query_input.trim().to_owned();
         if name.is_empty() {
@@ -491,6 +499,7 @@ impl StatoriusApp {
         let selected_servers: Vec<DnsServer> = self.checked_dns_servers();
 
         if self.dns_query_trace {
+            let question = format!("{name} {record_type} +trace");
             let (respond_to, rx) = oneshot::channel();
             let command = DnsCommand::Trace {
                 name,
@@ -503,7 +512,7 @@ impl StatoriusApp {
             };
             if self.dns_tx.try_send(command).is_ok() {
                 self.dns_trace_rx = Some(rx);
-                self.dns_trace_result = None;
+                self.dns_query_question = Some(question);
             } else {
                 self.dns_query_error = Some("Failed to queue the trace - try again".to_owned());
             }
@@ -523,11 +532,12 @@ impl StatoriusApp {
             checking_disabled: self.dns_query_checking_disabled,
         };
 
+        let question = format!("{name} {record_type}");
         let (respond_to, rx) = oneshot::channel();
         let command = DnsCommand::Query { name, servers: selected_servers, options, respond_to };
         if self.dns_tx.try_send(command).is_ok() {
             self.dns_query_rx = Some(rx);
-            self.dns_query_results = None;
+            self.dns_query_question = Some(question);
         } else {
             self.dns_query_error = Some("Failed to queue the query - try again".to_owned());
         }
@@ -915,6 +925,39 @@ mod tests {
         for text in ["#1  a.root-servers.net (198.41.0.4)", "#2  192.0.2.1", "timed out", "no server left"] {
             assert!(screen.shows(text), "{text}: {:?}", screen.texts());
         }
+    }
+
+    #[test]
+    fn results_belong_to_the_question_they_name() {
+        let mut screen = dns_tab();
+        screen.write(0, "192.0.2.53");
+        screen.press_enter();
+        let ask = |screen: &mut Screen, name: &str| {
+            screen.write(1, name);
+            screen.press_enter();
+        };
+        ask(&mut screen, "nope.example");
+        let Ok(DnsCommand::Query { respond_to, .. }) = screen.lookups.try_recv() else { panic!("no query") };
+        let server = DnsServer::parse("192.0.2.53").unwrap();
+        let result = Ok(answer("NXDOMAIN", &[]));
+        assert!(respond_to.send(vec![QueryOutcome { server, elapsed: Duration::ZERO, result }]).is_ok());
+        screen.write(1, "other.example");
+        assert!(screen.shows("nope.example A") && screen.shows("NXDOMAIN"), "{:?}", screen.texts());
+
+        // A trace replaces the result, and shows its own whatever is ticked by then.
+        screen.click("+trace");
+        ask(&mut screen, "other.example");
+        screen.click("+trace");
+        assert!(screen.shows("other.example A +trace") && !screen.shows("NXDOMAIN"), "{:?}", screen.texts());
+        let Ok(DnsCommand::Trace { respond_to, .. }) = screen.lookups.try_recv() else { panic!("no trace") };
+        assert!(respond_to.send(TraceOutcome { hops: Vec::new(), note: Some("the end".to_owned()) }).is_ok());
+        screen.draw();
+        assert!(screen.shows("other.example A +trace") && screen.shows("the end"));
+
+        // Neither does an old result stay below an error.
+        ask(&mut screen, "");
+        assert!(screen.shows("Enter a name") && !screen.shows("the end"));
+        assert!(!screen.shows("other.example A"));
     }
 
     #[test]
