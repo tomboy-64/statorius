@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0-rc8
+
+- L2 mode asks for administrator rights only when you start an L2 ping or the DHCP capture, and only if the system requires them. One request covers both. If it is declined or the helper stops, L2 mode is off, and there is no other request until you tick "L2 mode" again.
+- Unticking "L2 mode" also rules out any request. It is ticked when the program starts.
+- The L2 Ping and DHCP tabs can always be opened, so earlier results stay visible while L2 mode is off.
+- Windows: with Npcap restricted to administrators, starting Statorius no longer opens a network adapter, which could show a request of Npcap's own in addition to the one for L2 mode.
+- Linux: the L2 helper gives up root's rights and keeps only raw network access (`CAP_NET_RAW`). The hint no longer says that it needs `CAP_NET_ADMIN`.
+
 ## 0.9.0-rc7
 
 - The L2 helper only works for the program that started it. Before, it didn't check whose socket or pipe it connected to: if the program ended while the password prompt was open, another user of the computer could have taken its place and sent L2 pings through the helper.
