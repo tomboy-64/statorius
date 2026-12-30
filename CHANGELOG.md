@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0-rc11
+
+- Ping: Enter starts the ping from every input field: port, count, payload size, path, host, and the name for DNS. Before, only the target field did that.
+- Ping: without a target, "Ping" and Enter say that one is missing. Before, nothing happened.
+
 ## 0.9.0-rc10
 
 - L2 Ping: Enter in one of the input fields does the same as "Add", as on the Ping and DNS tabs. Before, nothing happened: the ping didn't appear in the list, and no message said why.
