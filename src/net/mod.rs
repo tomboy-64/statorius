@@ -24,6 +24,8 @@ mod raw_echo;
 pub(crate) mod scope;
 pub(crate) mod tls;
 mod windows_elevate;
+#[cfg(target_os = "linux")]
+mod privileges;
 
 use std::collections::HashMap;
 use std::net::IpAddr;

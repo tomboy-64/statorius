@@ -25,22 +25,25 @@ use tokio::sync::mpsc;
 // buffer.
 static APP_ICON_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/statorius-icon.png"));
 
-#[tokio::main]
-async fn main() -> eframe::Result<()> {
+fn main() -> eframe::Result<()> {
     // Dual-mode binary: `statorius --l2-helper <endpoint>` is not the
     // GUI at all - it's the (possibly elevated) L2 helper process, spawned
-    // by `net::l2_manager` when the user checks "L2 mode". This is checked
+    // by `net::l2_manager` once something needs it. This is checked
     // before touching anything GUI-related, since the helper never opens a
-    // window.
+    // window, and before there are other threads, see `l2_helper::main`.
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--l2-helper") {
         match args.get(pos + 1) {
-            Some(endpoint) => net::l2_helper::run_l2_helper(endpoint.clone()).await,
+            Some(endpoint) => net::l2_helper::main(endpoint.clone()),
             None => eprintln!("--l2-helper requires an endpoint name argument"),
         }
         return Ok(());
     }
+    run_gui()
+}
 
+#[tokio::main]
+async fn run_gui() -> eframe::Result<()> {
     // Commands (Start/Stop/Delete) flow UI -> worker over this channel.
     // Unbounded: a CIDR sweep or a loaded list queues hundreds of them within
     // one frame, and the UI thread can't wait for the worker to catch up.

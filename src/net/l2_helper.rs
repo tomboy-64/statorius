@@ -6,6 +6,9 @@
 //! DuplicateCheck requests (and stream captured DHCP messages) until told
 //! to shut down.
 //!
+//! On Linux it first gives up everything `pkexec` gave it except raw network
+//! access, see `privileges`.
+//!
 //! This is deliberately the *only* code path in the whole binary that ever
 //! runs elevated - the GUI process, `state`, and everything the UI touches
 //! stay unprivileged no matter what.
@@ -21,10 +24,27 @@ use super::l2_engine::{self, L2DuplicateOutcome, L2Job, L2PingOutcome};
 use super::l2_frame;
 use super::l2_ipc::{self, L2DuplicateOutcomeWire, L2Message, L2PingOutcomeWire};
 
+/// The helper process, from its start on. Not `async`, as privileges can only be
+/// given up for all threads while there is just one.
+pub fn main(endpoint: String) -> ! {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = super::privileges::keep_only_raw_access() {
+        eprintln!("l2-helper: failed to give up root's privileges: {e}");
+        std::process::exit(1);
+    }
+    match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime.block_on(run_l2_helper(endpoint)),
+        Err(e) => {
+            eprintln!("l2-helper: failed to start: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Ends the process once the GUI no longer needs it. Returning wouldn't, as the
 /// engine first works through all the jobs that are waiting, and an elevated
 /// helper is nothing the GUI could kill.
-pub async fn run_l2_helper(endpoint: String) -> ! {
+async fn run_l2_helper(endpoint: String) -> ! {
     work_for_gui(endpoint).await;
     std::process::exit(0)
 }

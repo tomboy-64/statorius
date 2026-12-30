@@ -521,7 +521,10 @@ fn spawn_unprivileged(exe: &Path, endpoint: &str) -> std::io::Result<Child> {
         .arg(endpoint)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        // Set if Statorius itself was started with pkexec. The helper must not
+        // take that for its own, see `privileges`.
+        .env_remove("PKEXEC_UID");
 
     // Belt-and-suspenders alongside `main.rs`'s `windows_subsystem`
     // attribute: that alone should already mean this process never gets a
@@ -770,12 +773,16 @@ mod tests {
     /// Not a test by itself: `a_real_helper_does_every_job` runs it in another
     /// process.
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn helper_process() {
+    #[test]
+    fn helper_process() {
         if let Ok(endpoint) = env::var(HELPER_ENDPOINT) {
-            super::super::l2_helper::run_l2_helper(endpoint).await;
+            super::super::l2_helper::main(endpoint);
         }
     }
+
+    /// Every system has this user.
+    #[cfg(target_os = "linux")]
+    const NOBODY: u32 = 65534;
 
     /// The whole way from a request in the GUI to a frame on the wire and
     /// back. The helper runs as a process of its own on another host, a
@@ -793,6 +800,8 @@ mod tests {
         assert!(ip(&format!("-n {ns} route add default via {net}.1")));
 
         let manager = start_manager(|_, endpoint| {
+            // The GUI's own user, who the helper becomes.
+            std::os::unix::fs::chown(endpoint, Some(NOBODY), None).unwrap();
             Command::new("ip")
                 .args(["netns", "exec", &format!("statoriusm{}", std::process::id())])
                 .arg(env::current_exe().unwrap())
@@ -801,6 +810,7 @@ mod tests {
                 // Like pkexec, which passes on nothing: the helper has to find
                 // the socket anyway.
                 .env("TMPDIR", "/nonexistent")
+                .env("PKEXEC_UID", NOBODY.to_string())
                 .stdout(Stdio::null())
                 .spawn()
                 .map(Some)
@@ -810,6 +820,25 @@ mod tests {
         let status = manager.status_when(|s| !matches!(s, L2Status::Inactive | L2Status::Starting)).await;
         assert!(matches!(&status, L2Status::Active { detail } if detail.contains(&cable.far)), "{status:?}");
         assert_eq!(manager.dhcp.sniffer_error(), None);
+
+        // Of root's privileges, raw network access is all that is left, in every
+        // thread.
+        let helpers = std::process::Command::new("ip").args(["netns", "pids", ns]).output().unwrap();
+        let mut threads = 0;
+        for pid in String::from_utf8_lossy(&helpers.stdout).split_whitespace() {
+            for thread in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+                let text = std::fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
+                let is = |line: String| text.lines().any(|l| l.split_whitespace().eq(line.split(' ')));
+                if is("Name: helper_process".to_owned()) || text.contains("tokio") {
+                    threads += 1;
+                    assert!(is(format!("Uid: {NOBODY} {NOBODY} {NOBODY} {NOBODY}")), "{text}");
+                    for set in ["CapPrm", "CapEff", "CapBnd"] {
+                        assert!(is(format!("{set}: 0000000000002000")), "{text}");
+                    }
+                }
+            }
+        }
+        assert!(threads > 2, "{threads} threads found");
 
         let addr = |last: u8| format!("{net}.{last}").parse::<IpAddr>().unwrap();
         let (us, helper, free) = (addr(1), addr(2), addr(99));
