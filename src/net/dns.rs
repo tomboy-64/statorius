@@ -32,11 +32,12 @@
 
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig};
+use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig};
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{Name, RecordType};
@@ -197,38 +198,74 @@ pub async fn dns_worker(mut rx: mpsc::Receiver<DnsCommand>, shared: SharedDnsSer
 
 /// Resolves `name` against exactly `servers`: builds a one-off resolver
 /// configured with only those nameservers (so "use those servers" means
-/// literally that - no other server is ever asked; `hickory_resolver` looks
-/// into the hosts file first, though). A name that isn't found as it is, or
-/// without a dot, is also tried with the system's search domains. Queries A and AAAA in
-/// parallel, and returns the union of whichever succeed, without waiting
+/// literally that - no other server is ever asked). If the hosts file has the
+/// name, only its addresses count and no server is asked at all. A name that
+/// isn't found as it is, or without a dot, is also tried with the system's
+/// search domains. Queries A and AAAA in parallel, and returns the union of whichever succeed, without waiting
 /// long for the second (`OTHER_FAMILY_WAIT`). CNAME chains are
 /// followed automatically by `hickory_resolver` itself as part of that
 /// lookup - not something this function needs to do by hand. Only errors
 /// if both record types fail, or if the name resolves to no addresses at
 /// all.
 async fn resolve(name: &str, servers: &[DnsServer]) -> Result<Vec<IpAddr>, String> {
-    let search = read_system_conf().map_or_else(|_| SearchList::default(), |(config, options)| SearchList {
+    let mut system = read_system_conf().map_or_else(|_| SystemNames::default(), |(config, options)| SystemNames {
         domain: config.domain().cloned(),
         search: config.search().to_vec(),
         ndots: Some(options.ndots),
+        hosts: String::new(),
     });
-    resolve_on(DNS_PORT, name, servers, search).await
+    system.hosts = std::fs::read(hosts_path())
+        .map(|contents| String::from_utf8_lossy(&contents).into_owned())
+        .unwrap_or_default();
+    resolve_on(DNS_PORT, name, servers, system).await
 }
 
-/// What the system's configuration says about completing names.
+#[cfg(not(windows))]
+fn hosts_path() -> PathBuf {
+    "/etc/hosts".into()
+}
+
+#[cfg(windows)]
+fn hosts_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(root).join(r"System32\drivers\etc\hosts")
+}
+
+/// The addresses of `name` in a hosts file.
+fn in_hosts(hosts: &str, name: &Name) -> Vec<IpAddr> {
+    let mut found = Vec::new();
+    for line in hosts.trim_start_matches('\u{feff}').lines() {
+        let mut words = line.split('#').next().unwrap_or_default().split_whitespace();
+        let Some(Ok(ip)) = words.next().map(str::parse) else { continue };
+        let is_it = |word: &str| {
+            dns_query::parse_query_name(word, RecordType::A).is_ok_and(|mut entry| {
+                entry.set_fqdn(true);
+                entry == *name
+            })
+        };
+        if !found.contains(&ip) && words.any(is_it) {
+            found.push(ip);
+        }
+    }
+    found
+}
+
+/// What the system's configuration says about names.
 #[derive(Default)]
-struct SearchList {
+struct SystemNames {
     domain: Option<Name>,
     search: Vec<Name>,
     /// Names with at least so many dots are first tried as they are.
     ndots: Option<usize>,
+    /// The contents of the hosts file.
+    hosts: String,
 }
 
 async fn resolve_on(
     port: u16,
     name: &str,
     servers: &[DnsServer],
-    search: SearchList,
+    system: SystemNames,
 ) -> Result<Vec<IpAddr>, String> {
     if servers.is_empty() {
         return Err("No DNS servers selected".to_owned());
@@ -236,6 +273,16 @@ async fn resolve_on(
 
     if let Ok(ip) = name.parse() {
         return Ok(vec![ip]);
+    }
+
+    let names = names_to_try(name, &system)?;
+    // The name as it was entered comes first here, also if it is a short one.
+    let entered = names.iter().min_by_key(|candidate| candidate.num_labels());
+    for candidate in entered.into_iter().chain(&names) {
+        let addresses = in_hosts(&system.hosts, candidate);
+        if !addresses.is_empty() {
+            return Ok(addresses);
+        }
     }
 
     let mut name_servers: Vec<NameServerConfig> =
@@ -247,6 +294,7 @@ async fn resolve_on(
     let resolver = |strategy| {
         let mut builder = Resolver::builder_with_config(config.clone(), ScopedProvider::new(servers));
         builder.options_mut().ip_strategy = strategy;
+        builder.options_mut().use_hosts_file = ResolveHosts::Never;
         builder.build().map_err(|e| format!("Failed to set up the resolver: {e}"))
     };
     // One lookup for each family, as a single one for both only ends once both
@@ -258,7 +306,7 @@ async fn resolve_on(
     // `hickory_resolver` would go on to the next name for each on its own, and
     // so mix the addresses of different hosts.
     let mut failure = without_address(name);
-    for candidate in names_to_try(name, &search)? {
+    for candidate in names {
         let lookup = async |resolver: &Resolver<ScopedProvider>| {
             let found = resolver.lookup_ip(candidate.clone()).await?;
             Ok(found.iter().collect::<Vec<IpAddr>>())
@@ -274,15 +322,15 @@ async fn resolve_on(
 
 /// `name` as it is and with the search domains, fully qualified, in the order
 /// of resolv.conf(5).
-fn names_to_try(name: &str, search: &SearchList) -> Result<Vec<Name>, String> {
+fn names_to_try(name: &str, system: &SystemNames) -> Result<Vec<Name>, String> {
     let mut as_it_is = dns_query::parse_query_name(name, RecordType::A)?;
     if as_it_is.is_fqdn() {
         return Ok(vec![as_it_is]);
     }
     let first = as_it_is.is_localhost()
-        || usize::from(as_it_is.num_labels()) > search.ndots.unwrap_or(1);
+        || usize::from(as_it_is.num_labels()) > system.ndots.unwrap_or(1);
     let mut names = Vec::new();
-    for domain in search.domain.iter().chain(&search.search) {
+    for domain in system.domain.iter().chain(&system.search) {
         // Without those that get too long.
         if let Ok(completed) = as_it_is.clone().append_domain(domain)
             && !names.contains(&completed)
@@ -379,7 +427,7 @@ pub(super) mod tests {
 
     #[cfg(target_os = "linux")]
     pub async fn resolve_with(port: u16, name: &str, server: DnsServer) -> Result<Vec<IpAddr>, String> {
-        resolve_on(port, name, &[server], SearchList::default()).await
+        resolve_on(port, name, &[server], SystemNames::default()).await
     }
 
     #[tokio::test]
@@ -396,12 +444,12 @@ pub(super) mod tests {
             m
         })
         .await;
-        let mut addresses = resolve_on(port, "www.example.com.", &[LO], SearchList::default()).await.unwrap();
+        let mut addresses = resolve_on(port, "www.example.com.", &[LO], SystemNames::default()).await.unwrap();
         addresses.sort();
         assert_eq!(addresses, ["192.0.2.1", "192.0.2.2"].map(|ip| ip.parse::<IpAddr>().unwrap()));
-        let error = resolve_on(port, "no.example.com.", &[LO], SearchList::default()).await.unwrap_err();
+        let error = resolve_on(port, "no.example.com.", &[LO], SystemNames::default()).await.unwrap_err();
         assert!(error.contains("Could not resolve 'no.example.com.'"), "{error}");
-        let no_server = resolve_on(port, "www.example.com.", &[], SearchList::default()).await;
+        let no_server = resolve_on(port, "www.example.com.", &[], SystemNames::default()).await;
         assert_eq!(no_server, Err("No DNS servers selected".to_owned()));
     }
 
@@ -418,15 +466,16 @@ pub(super) mod tests {
             m
         })
         .await;
-        let search = || SearchList {
+        let search = || SystemNames {
             domain: None,
             search: ["office.example.", "home.example."].map(|d| Name::from_ascii(d).unwrap()).into(),
             ndots: Some(1),
+            hosts: String::new(),
         };
         let nas: IpAddr = "192.0.2.7".parse().unwrap();
         assert_eq!(resolve_on(port, "nas", &[LO], search()).await, Ok(vec![nas]));
         assert!(resolve_on(port, "nas.", &[LO], search()).await.is_err());
-        assert!(resolve_on(port, "nas", &[LO], SearchList::default()).await.is_err());
+        assert!(resolve_on(port, "nas", &[LO], SystemNames::default()).await.is_err());
     }
 
     #[tokio::test]
@@ -490,7 +539,7 @@ pub(super) mod tests {
         })
         .await;
         let started = std::time::Instant::now();
-        let addresses = resolve_on(port, "www.example.com.", &[LO], SearchList::default()).await;
+        let addresses = resolve_on(port, "www.example.com.", &[LO], SystemNames::default()).await;
         assert_eq!(addresses, Ok(vec!["192.0.2.1".parse().unwrap()]));
         assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
     }
@@ -513,7 +562,7 @@ pub(super) mod tests {
             ("empty.example.com.", "has no address"),
             ("refused.example.com.", "refused"),
         ] {
-            let error = resolve_on(port, name, &[LO], SearchList::default()).await.unwrap_err();
+            let error = resolve_on(port, name, &[LO], SystemNames::default()).await.unwrap_err();
             assert!(error.to_lowercase().contains(reason), "{error}");
             eprintln!("{error}");
         }
@@ -536,13 +585,13 @@ pub(super) mod tests {
         })
         .await;
         for name in ["a-fails.a-slow.", "a-fails.aaaa-slow.", "aaaa-fails.a-slow.", "aaaa-fails.aaaa-slow."] {
-            let error = resolve_on(port, name, &[LO], SearchList::default()).await.unwrap_err();
+            let error = resolve_on(port, name, &[LO], SystemNames::default()).await.unwrap_err();
             assert!(error.to_lowercase().contains("server fail"), "{error}");
         }
     }
 
-    fn corp_search() -> SearchList {
-        SearchList { domain: None, search: vec![Name::from_ascii("corp.example.").unwrap()], ndots: Some(1) }
+    fn corp_search() -> SystemNames {
+        SystemNames { domain: None, search: vec![Name::from_ascii("corp.example.").unwrap()], ndots: Some(1), hosts: String::new() }
     }
 
     /// The name exists with an IPv4 address only; the wildcard of the
@@ -588,7 +637,8 @@ pub(super) mod tests {
     fn names_are_completed_in_the_order_of_resolv_conf() {
         let names = |name: &str, ndots| {
             let search = ["a.example.", "b.example."].map(|d| Name::from_ascii(d).unwrap()).into();
-            let list = SearchList { domain: Some(Name::from_ascii("a.example.").unwrap()), search, ndots };
+            let domain = Some(Name::from_ascii("a.example.").unwrap());
+            let list = SystemNames { domain, search, ndots, hosts: String::new() };
             names_to_try(name, &list).unwrap().iter().map(Name::to_ascii).collect::<Vec<_>>()
         };
         assert_eq!(names("nas", Some(1)), ["nas.a.example.", "nas.b.example.", "nas."]);
@@ -596,7 +646,7 @@ pub(super) mod tests {
         assert_eq!(names("nas.x", Some(2)), ["nas.x.a.example.", "nas.x.b.example.", "nas.x."]);
         assert_eq!(names("nas.", Some(1)), ["nas."]);
         assert_eq!(names("localhost", Some(1))[0], "localhost.");
-        assert_eq!(names_to_try("nas", &SearchList::default()).unwrap().len(), 1);
+        assert_eq!(names_to_try("nas", &SystemNames::default()).unwrap().len(), 1);
     }
 
     /// The first search domain doesn't know the name, and the server says
@@ -618,7 +668,7 @@ pub(super) mod tests {
         })
         .await;
         let search = ["office.example.", "home.example."].map(|d| Name::from_ascii(d).unwrap()).into();
-        let search = SearchList { domain: None, search, ndots: Some(1) };
+        let search = SystemNames { domain: None, search, ndots: Some(1), hosts: String::new() };
         let started = std::time::Instant::now();
         assert_eq!(resolve_on(port, "nas", &[LO], search).await, Ok(vec!["192.0.2.7".parse().unwrap()]));
         assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
@@ -627,7 +677,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn an_address_is_its_own_answer() {
         for ip in ["192.0.2.1", "2001:db8::1"] {
-            let found = resolve_on(1, ip, &[LO], SearchList::default()).await;
+            let found = resolve_on(1, ip, &[LO], SystemNames::default()).await;
             assert_eq!(found, Ok(vec![ip.parse().unwrap()]));
         }
     }
@@ -641,7 +691,38 @@ pub(super) mod tests {
             reply(q, if is_it { vec![a(&name, [192, 0, 2, 1])] } else { Vec::new() })
         })
         .await;
-        let found = resolve_on(port, "my_nas.home.example", &[LO], SearchList::default()).await;
+        let found = resolve_on(port, "my_nas.home.example", &[LO], SystemNames::default()).await;
         assert_eq!(found, Ok(vec!["192.0.2.1".parse().unwrap()]));
+    }
+
+    /// Also before DNS has the name completed with the search domain, and
+    /// without the addresses of the other family that DNS has.
+    #[tokio::test]
+    async fn the_hosts_file_comes_first() {
+        let port = serve([127, 0, 0, 1], 0, |q, _| {
+            let name = q.queries[0].name().clone();
+            if q.queries[0].query_type() == RecordType::A {
+                return reply(q, vec![a(&name.to_ascii(), [203, 0, 113, 66])]);
+            }
+            let data = RData::AAAA("2001:db8::bad".parse::<std::net::Ipv6Addr>().unwrap().into());
+            reply(q, vec![Record::from_rdata(name, 60, data)])
+        })
+        .await;
+        let hosts = "\u{feff}192.168.1.50 nas\r\n10.0.0.9\tweb WWW.example.com # not other.example.com\n\
+            10.0.0.7 printer.corp.example my_nas\nfd00::9 www.example.com\n10.0.0.9 www.example.com\n";
+        for (name, want) in [
+            ("nas", vec!["192.168.1.50"]),
+            ("NAS", vec!["192.168.1.50"]),
+            ("nas.", vec!["192.168.1.50"]),
+            ("my_nas", vec!["10.0.0.7"]),
+            ("printer", vec!["10.0.0.7"]),
+            ("www.example.com", vec!["10.0.0.9", "fd00::9"]),
+            ("other.example.com", vec!["203.0.113.66", "2001:db8::bad"]),
+        ] {
+            let system = SystemNames { hosts: hosts.to_owned(), ..corp_search() };
+            let mut found = resolve_on(port, name, &[LO], system).await.unwrap();
+            found.sort();
+            assert_eq!(found, want.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<IpAddr>>(), "{name}");
+        }
     }
 }
