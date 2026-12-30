@@ -123,6 +123,9 @@ pub enum L2DuplicateOutcome {
 /// no answer; that way a replaced device or gateway is found again.
 type NeighborCache = HashMap<(Option<u16>, IpAddr), MacAddr>;
 
+/// How the reason begins if the interface can't be opened.
+pub const OPEN_FAILED: &str = "failed to open";
+
 /// Start the engine on its own blocking OS thread against the given
 /// (already-resolved) interface. Returns the channel to send jobs to (without
 /// a limit, so that `l2_helper` never waits for the engine instead of reading
@@ -149,7 +152,7 @@ fn engine_loop(
     let mut cap = match open_capture(&ctx) {
         Ok(c) => c,
         Err(e) => {
-            let _ = ready_tx.send(Err(format!("failed to open '{}': {e}", ctx.name)));
+            let _ = ready_tx.send(Err(format!("{OPEN_FAILED} '{}': {e}", ctx.name)));
             return;
         }
     };

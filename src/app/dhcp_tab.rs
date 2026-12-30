@@ -1,6 +1,7 @@
 use eframe::egui;
 
 use crate::net::dhcp::{self, DhcpMessageWire, DhcpVersion};
+use crate::net::l2::L2Readiness;
 use crate::net::l2_manager::L2Status;
 
 use super::StatoriusApp;
@@ -15,19 +16,26 @@ impl StatoriusApp {
     /// (DISCOVER/OFFER/REQUEST/ACK/..., SOLICIT/ADVERTISE/REPLY/... or plain
     /// BOOTP) with its options fully decoded.
     pub(super) fn ui_dhcp_tab(&mut self, ui: &mut egui::Ui) {
-        // Same reasoning as the L2 Ping tab: this is only reachable once L2
-        // mode is active (see `render_tab_bar`), so this is a defensive
-        // fallback rather than the normal path.
-        let l2_active = matches!(self.l2_status.get(), L2Status::Active { .. });
-        if !l2_active {
-            ui.weak("Activate L2 mode in the tab row above to capture DHCP traffic.");
-            return;
+        let l2_status = self.l2_status.get();
+        let l2_active = matches!(l2_status, L2Status::Active { .. });
+        if self.render_l2_notice(ui) {
+            ui.separator();
+        } else if matches!(l2_status, L2Status::Standby) {
+            ui.horizontal(|ui| {
+                if ui.button("Start capture").clicked() {
+                    let _ = self.request_l2();
+                }
+                if let L2Readiness::NeedsElevation { .. } = self.l2_readiness {
+                    ui.weak("Asks for administrator rights once, for L2 pings too.");
+                }
+            });
+            ui.separator();
         }
 
         let transactions = self.dhcp_state.snapshot();
         self.dhcp_open.retain(|key, _| transactions.iter().any(|t| (t.version, t.xid) == *key));
 
-        if let Some(error) = self.dhcp_state.sniffer_error() {
+        if let Some(error) = self.dhcp_state.sniffer_error().filter(|_| l2_active) {
             ui.colored_label(
                 egui::Color32::from_rgb(220, 80, 80),
                 format!("DHCP capture isn't running: {error}"),
@@ -46,6 +54,10 @@ impl StatoriusApp {
         ui.separator();
 
         egui::ScrollArea::vertical().id_salt("dhcp_scroll").show(ui, |ui| {
+            if transactions.is_empty() && !l2_active {
+                ui.weak("No DHCP traffic captured yet.");
+                return;
+            }
             if transactions.is_empty() {
                 ui.weak(
                     "No DHCP traffic captured yet - broadcasts (DISCOVER/REQUEST) and \

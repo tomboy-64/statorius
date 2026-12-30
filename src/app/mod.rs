@@ -8,7 +8,7 @@ use crate::net::dns_server::DnsServer;
 use crate::net::dns_query::{QueryOutcome, TraceOutcome};
 use crate::net::l2::L2Readiness;
 use crate::net::l2_ipc::L2DuplicateOutcomeWire;
-use crate::net::l2_manager::{L2Command, L2JobRequest, L2Status, SharedL2Status};
+use crate::net::l2_manager::{L2Command, L2JobRequest, SharedL2Status};
 use crate::net::l2_pinger::{L2PingMethod, L2PingerCommand, L2PingerState};
 use crate::state::{PingKey, PingMethod, SharedState, WorkerCommand};
 use hickory_resolver::proto::rr::RecordType;
@@ -25,8 +25,7 @@ mod widgets;
 use l2_tab::{render_l2_checkbox, L2InputValidation};
 use ping_tab::PingListLoadState;
 
-/// Which tab is currently shown. "L2 Ping" is only ever selectable when
-/// L2 mode is actually active - see `render_tab_bar`.
+/// Which tab is currently shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Ping,
@@ -90,9 +89,8 @@ pub struct StatoriusApp {
     /// Whether L2 is possible at all as launched, and if not, whether
     /// elevation would plausibly fix it (see `net::l2`) - checked once at
     /// startup, never re-probed, never used to request privileges itself.
-    /// Also what gates whether the "L2 Ping" tab itself is selectable.
     l2_readiness: L2Readiness,
-    /// Sends Activate/Deactivate to the background `l2_manager_task`, which
+    /// Tells what the user did about L2 mode to the background `l2_manager_task`, which
     /// owns spawning the (possibly elevated) helper process and its IPC
     /// connection - the GUI never touches a raw socket directly.
     l2_tx: mpsc::Sender<L2Command>,
@@ -377,6 +375,7 @@ impl eframe::App for StatoriusApp {
         self.poll_ping_list_load();
         self.forget_l2_input_validation_when_inactive();
 
+        let pingers_waiting = self.l2_pinger_state.snapshot().iter().any(|entry| entry.running);
         egui::CentralPanel::default().show(ui, |ui| {
             render_tab_bar(
                 ui,
@@ -384,6 +383,7 @@ impl eframe::App for StatoriusApp {
                 &self.l2_readiness,
                 &self.l2_status,
                 &self.l2_tx,
+                pingers_waiting,
             );
             ui.separator();
 
@@ -404,28 +404,17 @@ impl eframe::App for StatoriusApp {
     }
 }
 
-/// The Ping / L2 Ping tab bar, plus the "L2 mode" activation control
-/// right-aligned in the same row. "L2 Ping" is only selectable once L2 mode
-/// is actually `Active` - not merely theoretically possible - so flipping
-/// the checkbox here is the only way in or out of that tab being reachable
-/// at all.
+/// The tab bar, plus the "L2 mode" switch right-aligned in the same row. Every
+/// tab can always be opened; `pingers_waiting` says whether switching L2 mode
+/// on has to start the helper right away.
 fn render_tab_bar(
     ui: &mut egui::Ui,
     active_tab: &mut ActiveTab,
     readiness: &L2Readiness,
     l2_status: &SharedL2Status,
     l2_tx: &mpsc::Sender<L2Command>,
+    pingers_waiting: bool,
 ) {
-    let l2_tab_enabled = matches!(l2_status.get(), L2Status::Active { .. });
-    // If L2 mode gets deactivated (or fails) while the L2 Ping or DHCP tab
-    // happens to be selected, fall back to the Ping tab rather than leaving
-    // the user stranded on a tab that's no longer clickable. DHCP capture
-    // rides on the same raw-capture helper as L2 Ping, so it's gated
-    // identically.
-    if !l2_tab_enabled && (*active_tab == ActiveTab::L2Ping || *active_tab == ActiveTab::Dhcp) {
-        *active_tab = ActiveTab::Ping;
-    }
-
     ui.horizontal(|ui| {
         if ui
             .selectable_label(*active_tab == ActiveTab::Ping, "Ping")
@@ -434,41 +423,13 @@ fn render_tab_bar(
             *active_tab = ActiveTab::Ping;
         }
 
-        let l2_tab_hover = match readiness {
-            L2Readiness::Unavailable { detail }
-            | L2Readiness::Ready { detail }
-            | L2Readiness::NeedsElevation { detail } => detail.clone(),
-        };
-        // `SelectableLabel` isn't a standalone widget struct in this egui
-        // version - `selectable_label` only exists as a `Ui` convenience
-        // method - so `add_enabled_ui` (which wraps a whole closure in the
-        // disabled visual state) replaces the `add_enabled(widget)` pattern
-        // used for the plain checkbox above.
-        let l2_tab_resp = ui
-            .add_enabled_ui(l2_tab_enabled, |ui| {
-                ui.selectable_label(*active_tab == ActiveTab::L2Ping, "L2 Ping")
-            })
-            .inner
-            .on_hover_text(l2_tab_hover.clone());
-        if l2_tab_resp.clicked() {
-            *active_tab = ActiveTab::L2Ping;
+        for (tab, label) in [(ActiveTab::L2Ping, "L2 Ping"), (ActiveTab::Dhcp, "DHCP")] {
+            if ui.selectable_label(*active_tab == tab, label).clicked() {
+                *active_tab = tab;
+            }
         }
 
-        // Same gating as "L2 Ping" above, and the same reason: reading DHCP
-        // traffic needs the raw capture the elevated helper provides, so
-        // there's nothing this tab could show until that's active.
-        let dhcp_tab_resp = ui
-            .add_enabled_ui(l2_tab_enabled, |ui| {
-                ui.selectable_label(*active_tab == ActiveTab::Dhcp, "DHCP")
-            })
-            .inner
-            .on_hover_text(l2_tab_hover.clone());
-        if dhcp_tab_resp.clicked() {
-            *active_tab = ActiveTab::Dhcp;
-        }
-
-        // Pure read-only enumeration, no privileges needed either way - so
-        // unlike "L2 Ping", this tab is never disabled.
+        // Pure read-only enumeration, no privileges needed either way.
         if ui
             .selectable_label(*active_tab == ActiveTab::Interfaces, "Interfaces")
             .clicked()
@@ -476,8 +437,7 @@ fn render_tab_bar(
             *active_tab = ActiveTab::Interfaces;
         }
 
-        // Also just a local read (resolv.conf / the registry) - no
-        // privileges needed, never disabled.
+        // Also just a local read (resolv.conf / the registry).
         if ui
             .selectable_label(*active_tab == ActiveTab::Dns, "DNS")
             .clicked()
@@ -496,7 +456,7 @@ fn render_tab_bar(
         // left-hand tabs first, then let this claim what's left from the
         // right edge inward, rather than giving it its own row.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            render_l2_checkbox(ui, readiness, l2_status, l2_tx);
+            render_l2_checkbox(ui, readiness, l2_status, l2_tx, pingers_waiting);
         });
     });
 }
@@ -534,7 +494,7 @@ pub mod test_support {
         let app = StatoriusApp::new(
             tx,
             SharedState::new(),
-            L2Readiness::Unavailable { detail: String::new() },
+            L2Readiness::Ready { detail: String::new() },
             l2_tx,
             SharedL2Status::new(),
             l2_pinger_tx,
@@ -713,6 +673,7 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use crate::net::l2_manager::L2Status;
     use super::test_support::{Screen, test_app};
     use super::*;
 
@@ -731,41 +692,109 @@ mod tests {
         }
     }
 
+    /// Nothing the user hasn't done sends a command to the L2 manager, as that
+    /// could show an elevation prompt again and again.
     #[test]
-    fn l2_tabs_are_open_only_while_l2_mode_is_active() {
+    fn only_clicks_ask_for_the_l2_helper() {
         let mut t = test_app();
-        t.app.l2_readiness = L2Readiness::Ready { detail: "can capture".to_owned() };
+        t.app.l2_readiness = L2Readiness::NeedsElevation { detail: "asks once.".to_owned() };
         let mut screen = Screen::new(t);
-        screen.click("L2 Ping");
-        assert!(screen.app.active_tab == ActiveTab::Ping);
+        let declined = L2Status::Failed { reason: "declined".to_owned() };
+        for status in [L2Status::Standby, L2Status::Starting, L2Status::Off, declined.clone()] {
+            screen.app.l2_status.set(status);
+            for tab in ["DHCP", "L2 Ping", "Ping"] {
+                screen.click(tab);
+                if tab == "L2 Ping" {
+                    // Typing alone asks for nothing, not even a check.
+                    screen.write(0, "10.0.0.1");
+                    screen.write(2, "10.0.0.2/24");
+                    assert!(screen.l2_jobs.try_recv().is_err());
+                }
+                for _ in 0..25 {
+                    screen.draw();
+                }
+                assert!(screen.l2_commands.try_recv().is_err(), "{tab}");
+            }
+        }
 
-        screen.click("L2 mode");
-        assert!(matches!(screen.l2_commands.try_recv(), Ok(L2Command::Activate)));
+        // A pinger that is waiting changes nothing about that.
+        let (from, to) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let method = crate::net::l2_pinger::L2PingMethod::Icmp;
+        screen.app.l2_pinger_state.ensure_target(from, to, 24, None, Duration::from_secs(1), method);
+        screen.click("L2 Ping");
+        assert!(screen.shows("L2 mode stopped: declined"));
+        for _ in 0..25 {
+            screen.draw();
+        }
+        screen.click("Add");
+        assert!(screen.shows("L2 mode is off. Tick \"L2 mode\" at the top right first."));
+        assert!(screen.l2_commands.try_recv().is_err() && screen.l2_pings.try_recv().is_err());
+
+        // Switching on does start the helper for it, once.
+        screen.click("L2 mode (failed)");
+        assert_eq!(screen.l2_commands.try_recv(), Ok(L2Command::SwitchOn { start: true }));
+        assert!(screen.l2_commands.try_recv().is_err());
         screen.app.l2_status.set(L2Status::Starting);
         screen.draw();
-        // The request is on its way, another click must not repeat it.
+        assert!(!screen.shows("L2 mode is off. Tick \"L2 mode\" at the top right first."));
+    }
+
+    #[test]
+    fn the_first_use_starts_l2_mode() {
+        let mut t = test_app();
+        t.app.l2_readiness = L2Readiness::NeedsElevation { detail: "asks once.".to_owned() };
+        let mut screen = Screen::new(t);
+        screen.click("DHCP");
+        screen.click("Start capture");
+        assert_eq!(screen.l2_commands.try_recv(), Ok(L2Command::Start));
+
+        screen.click("L2 Ping");
+        assert!(screen.shows("The first L2 ping asks for administrator rights once."));
+        screen.write(0, "10.0.0.1");
+        screen.click("Add");
+        assert!(screen.l2_commands.try_recv().is_err(), "the target is missing");
+        screen.write(2, "10.0.0.2/24");
+        screen.click("Add");
+        assert_eq!(screen.l2_commands.try_recv(), Ok(L2Command::Start));
+        assert!(screen.l2_pings.try_recv().is_ok());
+
+        // Once it runs, there is nothing to start any more.
+        screen.app.l2_status.set(L2Status::Active { detail: "opened eth0.".to_owned() });
+        screen.draw();
+        screen.click("Add");
+        assert!(screen.l2_commands.try_recv().is_err() && screen.l2_pings.try_recv().is_ok());
+        screen.click("DHCP");
+        assert!(!screen.shows("Start capture"));
+    }
+
+    #[test]
+    fn the_l2_checkbox_switches_l2_mode_off_and_on() {
+        let mut t = test_app();
+        t.app.l2_readiness = L2Readiness::NeedsElevation { detail: "asks once.".to_owned() };
+        let mut screen = Screen::new(t);
+        screen.point_at("L2 mode");
+        assert!(screen.shows("asks once. Untick to never be asked."));
+        screen.click("L2 mode");
+        assert_eq!(screen.l2_commands.try_recv(), Ok(L2Command::SwitchOff));
+
+        screen.app.l2_status.set(L2Status::Off);
+        screen.click("DHCP");
+        assert!(screen.shows("DHCP Exchanges") && !screen.shows("Start capture"));
+        screen.click("L2 mode");
+        assert_eq!(screen.l2_commands.try_recv(), Ok(L2Command::SwitchOn { start: false }));
+
+        screen.app.l2_status.set(L2Status::Starting);
+        screen.draw();
+        // The prompt is on its way, another click must not repeat it.
         screen.click("L2 mode (starting...)");
         assert!(screen.l2_commands.try_recv().is_err());
 
-        screen.app.l2_status.set(L2Status::Active { detail: "opened eth0".to_owned() });
+        screen.app.l2_status.set(L2Status::Active { detail: "opened eth0.".to_owned() });
         screen.draw();
-        screen.click("DHCP");
-        assert!(screen.shows("DHCP Exchanges"));
-        screen.click("L2 Ping");
-        assert!(screen.shows("Source IP:"));
         screen.point_at("L2 mode");
-        assert!(screen.shows("opened eth0"));
-
+        assert!(screen.shows("opened eth0. Untick to stop."));
         screen.click("L2 mode");
-        assert!(matches!(screen.l2_commands.try_recv(), Ok(L2Command::Deactivate)));
-        screen.app.l2_status.set(L2Status::Failed { reason: "helper is gone".to_owned() });
-        screen.draw();
-        assert!(screen.app.active_tab == ActiveTab::Ping && screen.shows("L2 mode (failed)"));
-        screen.point_at("L2 mode (failed)");
-        assert!(screen.shows("helper is gone"));
-        // Another try is possible.
-        screen.click("L2 mode (failed)");
-        assert!(matches!(screen.l2_commands.try_recv(), Ok(L2Command::Activate)));
+        assert_eq!(screen.l2_commands.try_recv(), Ok(L2Command::SwitchOff));
     }
 
     #[test]

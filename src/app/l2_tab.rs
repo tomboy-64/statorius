@@ -14,6 +14,8 @@ use super::StatoriusApp;
 /// How long after a duplicate check that failed the next one is made.
 const CHECK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
+const L2_IS_OFF: &str = "L2 mode is off. Tick \"L2 mode\" at the top right first.";
+
 /// Live validation state for the L2 pinger add-form's *source* IP field:
 /// black (invalid) / yellow (checking, or couldn't) / red (duplicate) / green
 /// (clear).
@@ -24,6 +26,8 @@ pub(super) enum L2InputValidation {
     Invalid,
     /// The address is fine, but the VLAN field isn't; says why.
     InvalidVlan(String),
+    /// Fine, but the helper that could check it isn't running.
+    NotChecked,
     Checking,
     /// The check failed; says why and when.
     Unchecked(String, Instant),
@@ -95,6 +99,12 @@ impl StatoriusApp {
                         return;
                     }
                 };
+                // Typing is no reason to start the helper.
+                if !matches!(self.l2_status.get(), L2Status::Active { .. }) {
+                    self.l2_input_validated_for.clear(); // check it once the helper runs
+                    self.l2_input_validation = L2InputValidation::NotChecked;
+                    return;
+                }
                 self.l2_input_validation = L2InputValidation::Checking;
                 let (tx, rx) = oneshot::channel();
                 let job = L2JobRequest::CheckDuplicate {
@@ -111,6 +121,49 @@ impl StatoriusApp {
                 }
             }
         }
+    }
+
+    /// Something the user has just started needs the L2 helper. Starts it if L2
+    /// mode is on standby, which is the only time that can lead to an elevation
+    /// prompt. The error says why there will be no helper.
+    ///
+    /// Only call this for a click or the like, never because of time or state.
+    pub(super) fn request_l2(&self) -> Result<(), String> {
+        if let L2Readiness::Unavailable { detail } = &self.l2_readiness {
+            return Err(detail.clone());
+        }
+        match self.l2_status.get() {
+            L2Status::Active { .. } | L2Status::Starting => Ok(()),
+            L2Status::Standby => {
+                self.l2_tx.try_send(L2Command::Start).map_err(|e| format!("Failed to start the L2 helper: {e}"))
+            }
+            L2Status::Off | L2Status::Failed { .. } => {
+                Err(L2_IS_OFF.to_owned())
+            }
+        }
+    }
+
+    /// Says why nothing is sent or captured, if there is anything the user has
+    /// to know or do about it. Returns whether there was.
+    pub(super) fn render_l2_notice(&self, ui: &mut egui::Ui) -> bool {
+        let red = egui::Color32::from_rgb(220, 80, 80);
+        match (&self.l2_readiness, self.l2_status.get()) {
+            (L2Readiness::Unavailable { detail }, _) => {
+                ui.colored_label(red, format!("L2 mode isn't available: {detail}"));
+            }
+            (_, L2Status::Off) => {
+                ui.weak("L2 mode is off, so nothing is sent or captured. Tick \"L2 mode\" at the top right to use it.");
+            }
+            (_, L2Status::Starting) => {
+                ui.weak("Waiting for the L2 helper to start...");
+            }
+            (_, L2Status::Failed { reason }) => {
+                ui.colored_label(red, format!("L2 mode stopped: {reason}"));
+                ui.weak("Statorius doesn't try again by itself. Tick \"L2 mode\" at the top right to allow another try.");
+            }
+            (_, L2Status::Standby | L2Status::Active { .. }) => return false,
+        }
+        true
     }
 
     /// Adds (or restarts) a pairing in the L2 Pingers list from the add-form.
@@ -155,6 +208,10 @@ impl StatoriusApp {
                 return;
             }
         };
+        if let Err(e) = self.request_l2() {
+            self.l2_pinger_error = Some(e);
+            return;
+        }
         if let Some(v) = vlan {
             if !self.known_vlans.contains(&v) {
                 self.known_vlans.push(v);
@@ -177,16 +234,19 @@ impl StatoriusApp {
     }
 
     pub(super) fn ui_l2_ping_tab(&mut self, ui: &mut egui::Ui) {
-        // The "L2 mode" checkbox lives in the tab row itself; this tab
-        // is only reachable once it's actually active (see `render_tab_bar`),
-        // so this is a defensive fallback rather than the normal path.
-        let l2_active = matches!(self.l2_status.get(), L2Status::Active { .. });
-        if !l2_active {
-            ui.weak("Activate L2 mode in the tab row above to use raw L2 pings.");
-            return;
+        self.update_l2_input_validation();
+        let is_off = matches!(self.l2_status.get(), L2Status::Off | L2Status::Failed { .. });
+        if !is_off && self.l2_pinger_error.as_deref() == Some(L2_IS_OFF) {
+            self.l2_pinger_error = None;
         }
 
-        self.update_l2_input_validation();
+        if self.render_l2_notice(ui) {
+            ui.separator();
+        } else if let (L2Readiness::NeedsElevation { .. }, L2Status::Standby) =
+            (&self.l2_readiness, self.l2_status.get())
+        {
+            ui.weak("The first L2 ping asks for administrator rights once.");
+        }
 
         ui.horizontal(|ui| {
             ui.label("Source IP:");
@@ -279,6 +339,7 @@ impl StatoriusApp {
 
         ui.add_space(4.0);
 
+        let mut resumed = None;
         egui::ScrollArea::vertical().id_salt("l2_pinger_scroll").show(ui, |ui| {
             egui::Grid::new("l2_pinger_grid")
                 .num_columns(9)
@@ -314,11 +375,17 @@ impl StatoriusApp {
                         render_last_indicator(ui, &entry.last_result);
                         render_since_indicator(ui, &entry.last_updated, entry.started_at);
                         render_average_indicator(ui, &entry.history);
-                        render_l2_pinger_controls(ui, &entry, &self.l2_pinger_tx);
+                        resumed = render_l2_pinger_controls(ui, &entry, &self.l2_pinger_tx).or(resumed.take());
                         ui.end_row();
                     }
                 });
         });
+        if let Some(command) = resumed {
+            self.l2_pinger_error = self.request_l2().err();
+            if self.l2_pinger_error.is_none() {
+                let _ = self.l2_pinger_tx.try_send(command);
+            }
+        }
     }
 }
 
@@ -359,54 +426,51 @@ fn parse_vlan(s: &str) -> Result<Option<u16>, String> {
     }
 }
 
-/// The "L2 mode" checkbox, shown in the tab row, with a small colored status dot: green
-/// once active and confirmed working, red if activation failed, neutral
-/// otherwise (inactive / still starting - neither a success nor a failure
-/// yet). Checked state, label, and hover text all come straight from
-/// `SharedL2Status` - there's no local bool to keep in sync, so it can never
-/// show something that isn't actually true. Clicking it only ever sends a
-/// command; the background manager task is what actually spawns/tears down
-/// the helper and updates the status.
+/// The "L2 mode" checkbox, shown in the tab row, with a small status dot: green
+/// while the helper runs, red if it failed, neutral otherwise. Ticked means the
+/// helper may be started once something needs it, with an elevation prompt if
+/// that takes one; unticked means it never is. Everything shown comes straight
+/// from `SharedL2Status`, and clicking only sends a command to the background
+/// manager task, which keeps that status.
 pub(super) fn render_l2_checkbox(
     ui: &mut egui::Ui,
     readiness: &L2Readiness,
     status: &SharedL2Status,
     tx: &mpsc::Sender<L2Command>,
+    pingers_waiting: bool,
 ) {
     let current = status.get();
-
-    // Unavailable: no prompt could ever fix this, so it's permanently
-    // disabled regardless of status (this case is normally unreachable here
-    // anyway, since the tab itself is disabled first - kept as a guard
-    // regardless). Starting: a request is already in flight (helper
-    // launching / elevation prompt pending / handshaking), so further clicks
-    // are ignored until it settles.
-    let clickable = !matches!(readiness, L2Readiness::Unavailable { .. })
-        && !matches!(current, L2Status::Starting);
-
-    let mut checked = matches!(current, L2Status::Active { .. });
+    let unavailable = matches!(readiness, L2Readiness::Unavailable { .. });
+    // While starting, the elevation prompt is on screen, to be answered there.
+    let clickable = !unavailable && !matches!(current, L2Status::Starting);
+    let on = !unavailable && !matches!(current, L2Status::Off | L2Status::Failed { .. });
+    let mut checked = on;
     let label = match &current {
-        L2Status::Inactive => "L2 mode".to_owned(),
-        L2Status::Starting => "L2 mode (starting...)".to_owned(),
-        L2Status::Active { .. } => "L2 mode".to_owned(),
-        L2Status::Failed { .. } => "L2 mode (failed)".to_owned(),
+        L2Status::Starting => "L2 mode (starting...)",
+        L2Status::Failed { .. } => "L2 mode (failed)",
+        L2Status::Off | L2Status::Standby | L2Status::Active { .. } => "L2 mode",
     };
-    let hover: String = match (&current, readiness) {
-        (L2Status::Active { detail }, _) => detail.clone(),
-        (L2Status::Failed { reason }, _) => reason.clone(),
-        (L2Status::Starting, _) => {
-            "Waiting for the elevated helper to start and connect...".to_owned()
+    let hover = match (&current, readiness) {
+        (_, L2Readiness::Unavailable { detail }) => detail.clone(),
+        (L2Status::Active { detail }, _) => format!("{detail} Untick to stop."),
+        (L2Status::Failed { reason }, _) => format!("{reason} Tick to allow another try."),
+        (L2Status::Starting, _) => "Waiting for the L2 helper to start and connect...".to_owned(),
+        (L2Status::Off, _) => {
+            "Off: no L2 pings, no DHCP capture, and no request for administrator rights.".to_owned()
         }
-        (L2Status::Inactive, L2Readiness::Ready { detail }) => detail.clone(),
-        (L2Status::Inactive, L2Readiness::NeedsElevation { detail }) => detail.clone(),
-        (L2Status::Inactive, L2Readiness::Unavailable { detail }) => detail.clone(),
+        (L2Status::Standby, L2Readiness::NeedsElevation { detail }) => {
+            format!("{detail} Untick to never be asked.")
+        }
+        (L2Status::Standby, L2Readiness::Ready { detail }) => {
+            format!("Starts with the first L2 ping or DHCP capture. {detail}")
+        }
     };
 
     ui.horizontal(|ui| {
         let dot_color = match current {
             L2Status::Active { .. } => egui::Color32::from_rgb(60, 170, 60), // green: went well
             L2Status::Failed { .. } => egui::Color32::from_rgb(210, 60, 60), // red: didn't
-            L2Status::Inactive | L2Status::Starting => egui::Color32::from_gray(120), // neutral
+            L2Status::Off | L2Status::Standby | L2Status::Starting => egui::Color32::from_gray(120), // neutral
         };
         let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
         ui.painter().circle_filled(dot_rect.center(), 5.0, dot_color);
@@ -418,11 +482,7 @@ pub(super) fn render_l2_checkbox(
             .on_disabled_hover_text(hover);
 
         if resp.clicked() {
-            let command = if matches!(current, L2Status::Active { .. }) {
-                L2Command::Deactivate
-            } else {
-                L2Command::Activate
-            };
+            let command = if on { L2Command::SwitchOff } else { L2Command::SwitchOn { start: pingers_waiting } };
             let _ = tx.try_send(command);
         }
     });
@@ -437,6 +497,10 @@ fn render_l2_input_indicator(ui: &mut egui::Ui, validation: &L2InputValidation) 
             "Not a valid IPv4/IPv6 address (e.g. 192.168.1.50 or 2001:db8::50)".to_owned(),
         ),
         L2InputValidation::InvalidVlan(reason) => (egui::Color32::BLACK, reason.clone()),
+        L2InputValidation::NotChecked => (
+            egui::Color32::from_gray(120),
+            "Valid. Whether it is already in use is checked once the first L2 ping has started L2 mode.".to_owned(),
+        ),
         L2InputValidation::Checking => (
             egui::Color32::from_rgb(210, 180, 20),
             "Checking whether this IP is already in use...".to_owned(),
@@ -511,13 +575,15 @@ fn phase_light(entry: &L2PingEntry) -> (egui::Color32, String) {
 }
 
 /// Same stop/play/delete pattern as `render_controls` on the plain Ping tab,
-/// for the L2 pinger list - keyed by (source_ip, target), since the same
+/// for the L2 pinger list. Returns the command to resume the pinger if that was
+/// clicked, as it may need the L2 helper first. Keyed by (source_ip, target), since the same
 /// target can be tracked from more than one candidate source.
 fn render_l2_pinger_controls(
     ui: &mut egui::Ui,
     entry: &L2PingEntry,
     tx: &mpsc::Sender<L2PingerCommand>,
-) {
+) -> Option<L2PingerCommand> {
+    let mut resume = None;
     let key: L2PingerKey = (entry.source_ip, entry.target);
     ui.horizontal(|ui| {
         let toggle_symbol = if entry.running { "\u{23f9}" } else { "\u{25b6}" };
@@ -530,7 +596,7 @@ fn render_l2_pinger_controls(
             if entry.running {
                 let _ = tx.try_send(L2PingerCommand::Stop(key));
             } else {
-                let _ = tx.try_send(L2PingerCommand::Start {
+                resume = Some(L2PingerCommand::Start {
                     source_ip: entry.source_ip,
                     target: entry.target,
                     prefix_len: entry.prefix_len,
@@ -549,6 +615,7 @@ fn render_l2_pinger_controls(
             let _ = tx.try_send(L2PingerCommand::Delete(key));
         }
     });
+    resume
 }
 
 const DEFAULT_TIMEOUT_MS: u64 = 1000;
@@ -710,6 +777,7 @@ mod tests {
     #[test]
     fn a_failed_check_of_the_source_address_is_repeated() {
         let mut t = test_app();
+        t.app.l2_status.set(L2Status::Active { detail: String::new() });
         t.app.l2_pinger_source_input = "10.0.0.1".to_owned();
         let mut check = |app: &mut StatoriusApp| {
             app.update_l2_input_validation();
@@ -778,7 +846,7 @@ mod tests {
         respond_to.send(L2DuplicateOutcomeWire::Clear).unwrap();
         screen.draw();
         assert!(screen.app.l2_input_validation == L2InputValidation::Clear);
-        screen.app.l2_status.set(L2Status::Inactive);
+        screen.app.l2_status.set(L2Status::Off);
         screen.draw();
         screen.app.l2_status.set(L2Status::Active { detail: String::new() });
         screen.app.active_tab = super::super::ActiveTab::L2Ping;

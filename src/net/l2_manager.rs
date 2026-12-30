@@ -25,18 +25,22 @@ use super::l2_ipc::{
     self, L2DuplicateOutcomeWire, L2Message, L2PingOutcomeWire, ServerStream,
 };
 
-#[derive(Debug, Clone)]
+/// Only `Standby` allows starting the helper, and starting it ends `Standby`.
+/// Only the user leads back there, by switching L2 mode on. So however often
+/// something asks for L2 mode, there is at most one elevation prompt each time
+/// it is switched on.
+#[derive(Debug, Clone, Default)]
 pub enum L2Status {
-    Inactive,
+    /// Switched off by the user: nothing starts the helper.
+    Off,
+    /// Switched on, but nothing has needed the helper yet.
+    #[default]
+    Standby,
     Starting,
     Active { detail: String },
+    /// The helper couldn't start, elevation was declined, or it is gone. Like
+    /// `Off`, plus the reason.
     Failed { reason: String },
-}
-
-impl Default for L2Status {
-    fn default() -> Self {
-        L2Status::Inactive
-    }
 }
 
 #[derive(Clone, Default)]
@@ -56,10 +60,16 @@ impl SharedL2Status {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Each one stands for something the user did. Nothing that repeats by itself
+/// (pingers, drawing the UI) may send them.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum L2Command {
-    Activate,
-    Deactivate,
+    /// The user wants something that needs the helper. Ignored unless L2 mode
+    /// is in `Standby`.
+    Start,
+    /// The checkbox is ticked; `start` if something is waiting for the helper.
+    SwitchOn { start: bool },
+    SwitchOff,
 }
 
 /// A request to actually *use* L2 once it's active - sent by anything that
@@ -272,7 +282,7 @@ async fn run_manager(
     rx: &mut mpsc::Receiver<L2Command>,
     job_rx: &mut mpsc::Receiver<L2JobRequest>,
     status: SharedL2Status,
-    readiness: L2Readiness,
+    mut readiness: L2Readiness,
     dhcp_state: DhcpState,
     launch: LaunchHelper,
 ) {
@@ -285,37 +295,46 @@ async fn run_manager(
         tokio::select! {
             command = rx.recv() => {
                 let Some(command) = command else { break };
-                match command {
-                    L2Command::Activate => {
-                        if session.is_some() {
-                            continue; // already active or starting
+                let mut switch_off = command == L2Command::SwitchOff;
+                if matches!(command, L2Command::SwitchOn { .. })
+                    && matches!(status.get(), L2Status::Off | L2Status::Failed { .. })
+                {
+                    status.set(L2Status::Standby);
+                }
+                // The only place that starts the helper, and so the only one that
+                // can lead to an elevation prompt - see `L2Status`.
+                if matches!(command, L2Command::Start | L2Command::SwitchOn { start: true })
+                    && matches!(status.get(), L2Status::Standby)
+                    && !matches!(readiness, L2Readiness::Unavailable { .. })
+                {
+                    status.set(L2Status::Starting);
+                    match start_session(&readiness, &dhcp_state, launch).await {
+                        Ok((sess, events, detail)) => {
+                            status.set(L2Status::Active { detail });
+                            session = Some(sess);
+                            helper_rx = Some(events);
                         }
-                        if matches!(readiness, L2Readiness::Unavailable { .. }) {
-                            // The UI shouldn't let this happen (checkbox
-                            // disabled), but guard against it regardless.
-                            continue;
-                        }
-                        status.set(L2Status::Starting);
-                        match start_session(&readiness, &dhcp_state, launch).await {
-                            Ok((sess, events, detail)) => {
-                                status.set(L2Status::Active { detail });
-                                session = Some(sess);
-                                helper_rx = Some(events);
+                        Err(reason) => {
+                            if elevation_may_help(&reason) {
+                                readiness = L2Readiness::NeedsElevation { detail: reason.clone() };
                             }
-                            Err(reason) => {
-                                status.set(L2Status::Failed { reason });
-                            }
+                            status.set(L2Status::Failed { reason });
                         }
                     }
-                    L2Command::Deactivate => {
-                        if let Some(sess) = session.take() {
-                            sess.shutdown().await;
-                        }
-                        helper_rx = None;
-                        status.set(L2Status::Inactive);
-                        for (_, reply) in pending.drain() {
-                            reply.fail("L2 mode was deactivated".to_owned());
-                        }
+                    // What was clicked before the outcome was known is no reason
+                    // for another prompt.
+                    while let Ok(command) = rx.try_recv() {
+                        switch_off |= command == L2Command::SwitchOff;
+                    }
+                }
+                if switch_off {
+                    if let Some(sess) = session.take() {
+                        sess.shutdown().await;
+                    }
+                    helper_rx = None;
+                    status.set(L2Status::Off);
+                    for (_, reply) in pending.drain() {
+                        reply.fail("L2 mode was deactivated".to_owned());
                     }
                 }
             }
@@ -398,6 +417,13 @@ async fn run_manager(
             }
         }
     }
+}
+
+/// Whether the next attempt should be made elevated, although the first one
+/// didn't look as if it had to be. On Windows that is only guessed from Npcap's
+/// settings, see `l2::probe_l2_readiness`.
+fn elevation_may_help(reason: &str) -> bool {
+    cfg!(windows) && reason.starts_with(super::l2_engine::OPEN_FAILED)
 }
 
 async fn start_session(
@@ -585,7 +611,8 @@ mod tests {
         let (jobs, mut job_rx) = mpsc::channel(8);
         let (status, dhcp) = (SharedL2Status::new(), DhcpState::new());
         let (task_status, task_dhcp) = (status.clone(), dhcp.clone());
-        let readiness = L2Readiness::Ready { detail: String::new() };
+        // What `launch` does with it is up to the test.
+        let readiness = L2Readiness::NeedsElevation { detail: String::new() };
         tokio::spawn(async move {
             run_manager(&mut rx, &mut job_rx, task_status, readiness, task_dhcp, launch).await;
         });
@@ -657,7 +684,7 @@ mod tests {
     /// A manager that is active, with the test as its helper.
     async fn active() -> (Manager, FakeHelper) {
         let manager = start_manager(|_, _| Ok(None));
-        manager.commands.send(L2Command::Activate).await.unwrap();
+        manager.commands.send(L2Command::Start).await.unwrap();
         let mut helper = FakeHelper::connect().await;
         helper.send(L2Message::DhcpSnifferStatus { error: Some("no sniffer".to_owned()) }).await;
         helper.send(L2Message::Ready { detail: "ready".to_owned() }).await;
@@ -714,7 +741,7 @@ mod tests {
         assert!(matches!(status, L2Status::Failed { reason } if reason.contains("unexpectedly")));
         assert!(is_error(manager.ping().await.await, "not active"));
 
-        manager.commands.send(L2Command::Activate).await.unwrap();
+        manager.commands.send(L2Command::SwitchOn { start: true }).await.unwrap();
         let mut helper = FakeHelper::connect().await;
         helper.send(L2Message::Ready { detail: String::new() }).await;
         let status = manager.status_when(|s| matches!(s, L2Status::Active { .. })).await;
@@ -727,17 +754,17 @@ mod tests {
         let (manager, mut helper) = active().await;
         let open = manager.ping().await;
         helper.receive().await.unwrap();
-        manager.commands.send(L2Command::Deactivate).await.unwrap();
+        manager.commands.send(L2Command::SwitchOff).await.unwrap();
         assert!(matches!(helper.receive().await, Some(L2Message::Shutdown)));
         assert!(is_error(open.await, "deactivated"));
-        assert!(matches!(manager.status.get(), L2Status::Inactive));
+        assert!(matches!(manager.status.get(), L2Status::Off));
     }
 
     #[tokio::test]
     async fn a_helper_that_cannot_start_shows_its_reason() {
         let _endpoint = ENDPOINT.lock().await;
         let manager = start_manager(|_, _| Ok(None));
-        manager.commands.send(L2Command::Activate).await.unwrap();
+        manager.commands.send(L2Command::Start).await.unwrap();
         let mut helper = FakeHelper::connect().await;
         helper.send(L2Message::Failed { reason: "no raw access".to_owned() }).await;
         let status = manager.status_when(|s| matches!(s, L2Status::Failed { .. })).await;
@@ -745,10 +772,118 @@ mod tests {
 
         // A process that ends without connecting, like a declined elevation
         // prompt: the test program itself, which doesn't know `--l2-helper`.
-        let manager = start_manager(launch_helper);
-        manager.commands.send(L2Command::Activate).await.unwrap();
+        let manager = start_manager(|_, endpoint| {
+            launch_helper(&L2Readiness::Ready { detail: String::new() }, endpoint)
+        });
+        manager.commands.send(L2Command::Start).await.unwrap();
         let status = manager.status_when(|s| matches!(s, L2Status::Failed { .. })).await;
         assert!(matches!(status, L2Status::Failed { reason } if reason.contains("exited before connecting")));
+    }
+
+    /// How often `count_and_decline` showed its elevation prompt.
+    static PROMPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn prompts() -> usize {
+        PROMPTS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// An elevation prompt that the user declines after a moment.
+    fn count_and_decline(_: &L2Readiness, _: &str) -> Result<Option<Child>, String> {
+        PROMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(100));
+        Err("declined".to_owned())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_declined_prompt_never_comes_back_by_itself() {
+        use crate::net::l2_pinger::{L2PingMethod, L2PingerCommand, L2PingerState, l2_pinger_worker};
+
+        let _endpoint = ENDPOINT.lock().await;
+        PROMPTS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let manager = start_manager(count_and_decline);
+        // Two pingers that keep trying, as fast as they can.
+        let (pingers, rx) = mpsc::channel(8);
+        let state = L2PingerState::new();
+        tokio::spawn(l2_pinger_worker(rx, state.clone(), manager.jobs.clone(), manager.status.clone()));
+        for last in [2, 3] {
+            let start = L2PingerCommand::Start {
+                source_ip: "10.0.0.1".parse().unwrap(),
+                target: std::net::Ipv4Addr::new(10, 0, 0, last).into(),
+                prefix_len: 24,
+                vlan: None,
+                timeout: Duration::from_millis(1),
+                method: L2PingMethod::Icmp,
+            };
+            pingers.send(start).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(matches!(manager.status.get(), L2Status::Standby));
+        assert_eq!(prompts(), 0, "nobody has started anything");
+
+        // An impatient user: some clicks come while the prompt is open, some
+        // after it was declined.
+        let declined = |s: &L2Status| matches!(s, L2Status::Failed { .. });
+        for _ in 0..50 {
+            manager.commands.send(L2Command::Start).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        manager.status_when(declined).await;
+        for _ in 0..50 {
+            assert!(!matches!(manager.ping().await.await, Ok(L2PingOutcomeWire::Success { .. })));
+            manager.commands.send(L2Command::Start).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(declined(&manager.status.get()));
+        assert_eq!(prompts(), 1);
+
+        // Switching L2 mode on allows exactly one more, also with several
+        // clicks, and only once something needs it.
+        manager.commands.send(L2Command::SwitchOn { start: false }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(prompts(), 1);
+        for _ in 0..5 {
+            manager.commands.send(L2Command::Start).await.unwrap();
+        }
+        manager.status_when(declined).await;
+        for _ in 0..5 {
+            manager.commands.send(L2Command::Start).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(prompts(), 2);
+
+        // Switched off, there is none at all.
+        manager.commands.send(L2Command::SwitchOff).await.unwrap();
+        manager.commands.send(L2Command::Start).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(matches!(manager.status.get(), L2Status::Off));
+        assert_eq!(prompts(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_is_gone_is_not_started_again() {
+        static STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let _endpoint = ENDPOINT.lock().await;
+        let manager = start_manager(|_, _| {
+            STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        });
+        manager.commands.send(L2Command::Start).await.unwrap();
+        let mut helper = FakeHelper::connect().await;
+        helper.send(L2Message::Ready { detail: String::new() }).await;
+        manager.status_when(|s| matches!(s, L2Status::Active { .. })).await;
+        // One helper serves everything.
+        manager.commands.send(L2Command::Start).await.unwrap();
+        manager.commands.send(L2Command::SwitchOn { start: true }).await.unwrap();
+        let open = manager.ping().await;
+        helper.receive().await.unwrap();
+        drop(helper);
+        assert!(is_error(open.await, "disconnected"));
+        for _ in 0..10 {
+            manager.commands.send(L2Command::Start).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(matches!(manager.status.get(), L2Status::Failed { .. }));
+        assert_eq!(STARTS.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -761,7 +896,7 @@ mod tests {
             let found = std::fs::File::open(format!(r"\\.\pipe\{endpoint}")).is_ok();
             Err(format!("found: {found}"))
         });
-        manager.commands.send(L2Command::Activate).await.unwrap();
+        manager.commands.send(L2Command::Start).await.unwrap();
         let status = manager.status_when(|s| matches!(s, L2Status::Failed { .. })).await;
         assert!(matches!(&status, L2Status::Failed { reason } if reason == "found: true"), "{status:?}");
     }
@@ -816,8 +951,8 @@ mod tests {
                 .map(Some)
                 .map_err(|e| e.to_string())
         });
-        manager.commands.send(L2Command::Activate).await.unwrap();
-        let status = manager.status_when(|s| !matches!(s, L2Status::Inactive | L2Status::Starting)).await;
+        manager.commands.send(L2Command::Start).await.unwrap();
+        let status = manager.status_when(|s| !matches!(s, L2Status::Standby | L2Status::Starting)).await;
         assert!(matches!(&status, L2Status::Active { detail } if detail.contains(&cable.far)), "{status:?}");
         assert_eq!(manager.dhcp.sniffer_error(), None);
 
@@ -890,9 +1025,9 @@ mod tests {
 
         // The helper ends by itself, before it would be killed.
         let started = std::time::Instant::now();
-        manager.commands.send(L2Command::Deactivate).await.unwrap();
-        let status = manager.status_when(|s| matches!(s, L2Status::Inactive)).await;
-        assert!(matches!(status, L2Status::Inactive));
+        manager.commands.send(L2Command::SwitchOff).await.unwrap();
+        let status = manager.status_when(|s| matches!(s, L2Status::Off)).await;
+        assert!(matches!(status, L2Status::Off));
         assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
     }
 
@@ -919,8 +1054,8 @@ mod tests {
                 .map(|_| None)
                 .map_err(|e| e.to_string())
         });
-        manager.commands.send(L2Command::Activate).await.unwrap();
-        let status = manager.status_when(|s| !matches!(s, L2Status::Inactive | L2Status::Starting)).await;
+        manager.commands.send(L2Command::Start).await.unwrap();
+        let status = manager.status_when(|s| !matches!(s, L2Status::Standby | L2Status::Starting)).await;
         assert!(matches!(&status, L2Status::Active { .. }), "{status:?}");
         // 20 addresses nobody has, each waits 1 s.
         let mut answers = Vec::new();
@@ -940,8 +1075,8 @@ mod tests {
         };
         assert!(running());
         let started = std::time::Instant::now();
-        manager.commands.send(L2Command::Deactivate).await.unwrap();
-        manager.status_when(|s| matches!(s, L2Status::Inactive)).await;
+        manager.commands.send(L2Command::SwitchOff).await.unwrap();
+        manager.status_when(|s| matches!(s, L2Status::Off)).await;
         let inactive = started.elapsed();
         while running() && started.elapsed() < Duration::from_secs(40) {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -974,8 +1109,8 @@ mod tests {
                 .map(|_| None)
                 .map_err(|e| e.to_string())
         });
-        manager.commands.send(L2Command::Activate).await.unwrap();
-        let status = manager.status_when(|s| !matches!(s, L2Status::Inactive | L2Status::Starting)).await;
+        manager.commands.send(L2Command::Start).await.unwrap();
+        let status = manager.status_when(|s| !matches!(s, L2Status::Standby | L2Status::Starting)).await;
         assert!(matches!(&status, L2Status::Active { .. }), "{status:?}");
         // 100 addresses nobody has, each waits 1 s.
         let mut answers = Vec::new();
@@ -995,8 +1130,8 @@ mod tests {
         };
         assert!(running());
         let started = std::time::Instant::now();
-        manager.commands.send(L2Command::Deactivate).await.unwrap();
-        manager.status_when(|s| matches!(s, L2Status::Inactive)).await;
+        manager.commands.send(L2Command::SwitchOff).await.unwrap();
+        manager.status_when(|s| matches!(s, L2Status::Off)).await;
         let inactive = started.elapsed();
         while running() && started.elapsed() < Duration::from_secs(40) {
             tokio::time::sleep(Duration::from_millis(100)).await;

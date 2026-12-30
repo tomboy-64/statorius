@@ -626,7 +626,7 @@ mod tests {
         l2_status.set(ACTIVE);
         answer_check(&mut jobs, L2DuplicateOutcomeWire::Clear).await;
         let Some(L2JobRequest::Ping { respond_to, .. }) = jobs.recv().await else { panic!("no ping") };
-        l2_status.set(L2Status::Inactive);
+        l2_status.set(L2Status::Off);
         respond_to.send(L2PingOutcomeWire::Error("L2 mode was deactivated".to_owned())).unwrap();
         let entry = entry_when(&state, |e| e.phase == L2Phase::Idle).await;
         assert_eq!((entry.attempts, entry.running), (0, true));
