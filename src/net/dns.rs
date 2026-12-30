@@ -268,10 +268,6 @@ async fn resolve_on(
     servers: &[DnsServer],
     system: SystemNames,
 ) -> Result<Vec<IpAddr>, String> {
-    if servers.is_empty() {
-        return Err("No DNS servers selected".to_owned());
-    }
-
     if let Ok(ip) = name.parse() {
         return Ok(vec![ip]);
     }
@@ -284,6 +280,10 @@ async fn resolve_on(
         if !addresses.is_empty() {
             return Ok(addresses);
         }
+    }
+
+    if servers.is_empty() {
+        return Err("No DNS servers selected".to_owned());
     }
 
     let mut name_servers: Vec<NameServerConfig> =
@@ -482,6 +482,9 @@ pub(super) mod tests {
         assert!(error.contains("Could not resolve 'no.example.com.'"), "{error}");
         let no_server = resolve_on(port, "www.example.com.", &[], SystemNames::default()).await;
         assert_eq!(no_server, Err("No DNS servers selected".to_owned()));
+        // The hosts file needs none.
+        let system = SystemNames { hosts: "192.0.2.9 nas".to_owned(), ..Default::default() };
+        assert_eq!(resolve_on(port, "nas", &[], system).await, Ok(vec!["192.0.2.9".parse().unwrap()]));
     }
 
     #[tokio::test]
