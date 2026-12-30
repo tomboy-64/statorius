@@ -323,7 +323,6 @@ fn type_label(format: Option<&str>) -> String {
         Some("user-class") => "list of length-prefixed opaque strings".to_owned(),
         Some("vendor-class") => "enterprise number (32 bits) and class data".to_owned(),
         Some("vendor-opts") => "enterprise number (32 bits) and sub-options".to_owned(),
-        Some("domain-list") => "domain names (DNS label encoding)".to_owned(),
         Some("fqdn") => "flags (8 bits) and domain name".to_owned(),
         Some("message-type") => "unsigned 8-bit integer (enumerated)".to_owned(),
         other => dhcp::type_label(other),
@@ -412,10 +411,6 @@ fn format_value(format: &str, raw: &[u8]) -> String {
         "user-class" => format_user_class(raw),
         "vendor-class" => format_vendor_class(raw),
         "vendor-opts" => format_vendor_opts(raw),
-        "domain-list" => match decode_domains(raw) {
-            Some(names) => names.join("\n"),
-            None => dhcp::format_hex(raw),
-        },
         "fqdn" => match raw.split_first() {
             Some((flags, rest)) => match decode_domains(rest) {
                 Some(names) => format!("{} (flags 0x{flags:02x})", names.join(", ")),
@@ -553,7 +548,7 @@ fn format_status(raw: &[u8]) -> String {
 
 /// Domain names in DNS label encoding (RFC 1035 §3.1, no compression), one
 /// after the other; `None` if the data isn't well-formed.
-fn decode_domains(raw: &[u8]) -> Option<Vec<String>> {
+pub(super) fn decode_domains(raw: &[u8]) -> Option<Vec<String>> {
     let mut names = Vec::new();
     let mut i = 0;
     while i < raw.len() {
@@ -577,7 +572,7 @@ fn decode_domains(raw: &[u8]) -> Option<Vec<String>> {
 
 /// A list of `(2-byte length, data)` entries, as used by User Class and
 /// Vendor Class; `None` if the lengths don't add up.
-fn length_prefixed_list(raw: &[u8]) -> Option<Vec<&[u8]>> {
+pub(super) fn length_prefixed_list(raw: &[u8]) -> Option<Vec<&[u8]>> {
     let mut entries = Vec::new();
     let mut i = 0;
     while i < raw.len() {

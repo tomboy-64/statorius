@@ -888,7 +888,7 @@
     {
       "code": 137,
       "name": "LoST Server",
-      "format": "string",
+      "format": "domain-list",
       "rfc": "RFC 5223",
       "description": "Location-to-Service Translation (LoST) server, for location-based/emergency services."
     },
@@ -927,7 +927,7 @@
     {
       "code": 143,
       "name": "SZTP Redirect",
-      "format": "string",
+      "format": "uri-list",
       "rfc": "RFC 8572",
       "description": "Bootstrap server URIs for Secure Zero Touch Provisioning."
     },
@@ -951,7 +951,7 @@
     {
       "code": 147,
       "name": "DOTS Reference Identifier",
-      "format": "string",
+      "format": "domain-list",
       "rfc": "RFC 8973",
       "description": "Identifies a DDoS Open Threat Signaling (DOTS) agent."
     },
@@ -1057,7 +1057,7 @@
     {
       "code": 213,
       "name": "Access Network Domain Name",
-      "format": "string"
+      "format": "domain-list"
     },
     {
       "code": 220,

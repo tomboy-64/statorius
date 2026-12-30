@@ -23,6 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pnet_base::MacAddr;
 use serde::{Deserialize, Serialize};
 
+use super::dhcpv6::{decode_domains, length_prefixed_list};
+
 const MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
 /// Fixed BOOTP header length (RFC 951/2131), up to but not including the
 /// 4-byte magic cookie that marks "this is DHCP, not plain BOOTP".
@@ -385,6 +387,8 @@ pub(super) fn type_label(format: Option<&str>) -> String {
         Some("i32") => "signed 32-bit integer (big-endian)".to_owned(),
         Some("duration-secs") => "unsigned 32-bit integer (big-endian, seconds)".to_owned(),
         Some("message-type") => "unsigned 8-bit integer (enumerated)".to_owned(),
+        Some("domain-list") => "domain names (DNS label encoding)".to_owned(),
+        Some("uri-list") => "list of length-prefixed URIs".to_owned(),
         Some("algorithm-list") => "list of 8-bit algorithm numbers".to_owned(),
         Some("option-code-list") => "list of 8-bit option codes".to_owned(),
         // "hex"/unrecognized/absent - `format_value` falls back to a hex
@@ -446,6 +450,16 @@ pub(super) fn format_value(format: &str, raw: &[u8]) -> String {
             }
         }
         "string" => String::from_utf8_lossy(raw).trim_end_matches('\0').to_string(),
+        "domain-list" => match decode_domains(raw) {
+            Some(names) => names.join("\n"),
+            None => format_hex(raw),
+        },
+        "uri-list" => match length_prefixed_list(raw) {
+            Some(uris) if !uris.is_empty() => {
+                uris.iter().map(|uri| String::from_utf8_lossy(uri)).collect::<Vec<_>>().join("\n")
+            }
+            _ => format_hex(raw),
+        },
         // Of RFC 3118's algorithm numbers, as RFC 6704 uses them.
         "algorithm-list" if !raw.is_empty() => {
             let name = |n: &u8| if *n == 1 { "1 (HMAC-MD5)".to_owned() } else { n.to_string() };
@@ -651,5 +665,20 @@ mod tests {
     fn forcerenew_algorithms_are_listed() {
         let msg = parse_dhcp_message(&message(1, [0; 4], &[53, 1, 1, 145, 2, 1, 7, 255]), None);
         assert_eq!(value(&msg.unwrap(), 145), "1 (HMAC-MD5), 7");
+    }
+
+    #[test]
+    fn domain_names_and_uri_lists_are_readable() {
+        let name = b"\x04lost\x07example\x03com\x00";
+        for (code, raw, want) in [
+            (137, &name[..], "lost.example.com"),
+            (147, name, "lost.example.com"),
+            (213, name, "lost.example.com"),
+            (143, b"\x00\x0fhttps://a.examp\x00\x0fhttps://b.examp", "https://a.examp\nhttps://b.examp"),
+        ] {
+            assert_eq!(decode_option(code, raw).value, want, "option {code}");
+        }
+        assert_eq!(decode_option(137, b"\x09lost").value, format_hex(b"\x09lost"));
+        assert_eq!(decode_option(143, b"\x00\x09http").value, format_hex(b"\x00\x09http"));
     }
 }
