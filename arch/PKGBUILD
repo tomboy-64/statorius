@@ -70,6 +70,12 @@ prepare() {
 build() {
     cd "$srcdir/$_pkgname"
 
+    # makepkg's `lto` option adds -flto to CFLAGS, which the C code of `ring` is
+    # compiled with. GCC then writes only its own intermediate code into the
+    # object files, which rustc's link step can't read ("undefined symbol:
+    # ring_core_..."); with this flag it writes machine code as well.
+    CFLAGS+=" -ffat-lto-objects"
+
     cargo build --release --locked
 }
 
