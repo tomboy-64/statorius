@@ -5,16 +5,11 @@
 //! question up front, without ever trying to acquire privileges itself: *can this process already do that, as launched, and if
 //! not, would elevation plausibly fix it?*
 //!
-//! The probe prefers testing against a loopback interface when one is
-//! available, since briefly toggling promiscuous mode there can't affect any
-//! real traffic. But a loopback interface is not guaranteed to exist:
-//! Npcap only creates its loopback adapter when the installer's *optional*
-//! "Support loopback traffic" checkbox was enabled - a setting completely
-//! unrelated to whichever Npcap option lets Wireshark (or this app) capture
-//! on real interfaces without elevation. So "no loopback interface" must
-//! *not* be treated as "L2 capture is impossible here" - it just means the
-//! test has to run against a real, active interface instead.
+//! On Linux it opens an interface to find out, preferably the loopback one,
+//! since briefly toggling promiscuous mode there can't affect any real
+//! traffic. On Windows it only reads Npcap's settings.
 
+#[cfg(not(windows))]
 use crate::pcap::{Capture, Device};
 
 /// Three-state readiness - "impossible outright" and "possible but needs
@@ -39,6 +34,29 @@ pub enum L2Readiness {
 
 /// One-time, unprivileged startup probe. Never attempts to acquire
 /// privileges - it only classifies what's already true.
+///
+/// No adapter may be opened or even listed here: if Npcap is restricted to
+/// administrators, that alone makes `wpcap.dll` show a UAC prompt (its own
+/// `NpcapHelper.exe`, once per process), and the helper would need another one.
+/// So this goes by Npcap's settings.
+#[cfg(windows)]
+pub fn probe_l2_readiness() -> L2Readiness {
+    if let Err(e) = crate::pcap::load() {
+        return L2Readiness::Unavailable { detail: e.to_string() };
+    }
+    if super::windows_elevate::npcap_is_admin_only() && !super::windows_elevate::is_elevated() {
+        return L2Readiness::NeedsElevation {
+            detail: "Npcap is installed for administrators only. The first L2 ping or DHCP capture \
+                     asks once (UAC) to run a small helper process elevated."
+                .to_owned(),
+        };
+    }
+    L2Readiness::Ready { detail: "Npcap is installed and needs no elevation.".to_owned() }
+}
+
+/// One-time, unprivileged startup probe. Never attempts to acquire
+/// privileges - it only classifies what's already true.
+#[cfg(not(windows))]
 pub fn probe_l2_readiness() -> L2Readiness {
     match find_probe_target_and_test() {
         FindResult::NoDevices(e) => L2Readiness::Unavailable {
@@ -65,6 +83,7 @@ pub fn probe_l2_readiness() -> L2Readiness {
     }
 }
 
+#[cfg(not(windows))]
 enum FindResult {
     NoDevices(crate::pcap::Error),
     NoUsableDevice,
@@ -75,16 +94,6 @@ enum FindResult {
 }
 
 /// Find a device we can genuinely open in promiscuous mode, and test it.
-///
-/// Candidates are deliberately *not* pre-filtered by `flags.is_up()` /
-/// `flags.is_running()`: on Windows, Npcap derives those two flags by
-/// silently opening every enumerated adapter a second time internally
-/// (`PacketOpenAdapter`, see pcap-npf.c's `get_if_flags`) just to query its
-/// hardware status via an NDIS OID. If *that* internal open fails for any
-/// reason, both flags come back false - with no error surfaced anywhere -
-/// even for an adapter this app can open fine a moment later. Trusting the
-/// flags over a real open attempt would misclassify usable systems as
-/// `Unavailable`.
 ///
 /// So: try the loopback interface first if one exists (safest,
 /// since toggling promiscuous mode there can't affect real traffic), then
@@ -106,9 +115,11 @@ enum FindResult {
 /// while the real interface right behind it in the device list failed
 /// outright. Excluded by name below rather than by flags, since there's no
 /// structured "this is a real Ethernet-style interface" flag to check.
+#[cfg(not(windows))]
 const NON_ETHERNET_PSEUDO_DEVICE_PREFIXES: &[&str] =
     &["bluetooth", "nflog", "nfqueue", "usbmon", "dbus-", "any"];
 
+#[cfg(not(windows))]
 fn find_probe_target_and_test() -> FindResult {
     let mut devices = match Device::list() {
         Ok(d) => d,
@@ -152,6 +163,7 @@ fn find_probe_target_and_test() -> FindResult {
 /// `find_probe_target_and_test`); either way this never blocks waiting for
 /// traffic and never reads a single packet, so it's safe to run against a
 /// live interface.
+#[cfg(not(windows))]
 fn try_open_promiscuous(device: Device) -> Result<(), crate::pcap::Error> {
     let _capture = Capture::from_device(device)?
         .promisc(true)
@@ -165,23 +177,16 @@ fn try_open_promiscuous(device: Device) -> Result<(), crate::pcap::Error> {
 /// `NeedsElevation`'s detail text, and echoed in the UI tooltip.
 #[cfg(target_os = "linux")]
 fn platform_requirements() -> &'static str {
-    "On Linux this needs CAP_NET_RAW and CAP_NET_ADMIN - clicking 'L2 mode' \
-     will prompt (via pkexec) to run a small helper process elevated."
+    "On Linux this needs CAP_NET_RAW. The first L2 ping or DHCP capture asks \
+     once (via pkexec) to run a small helper process elevated."
 }
 
-#[cfg(target_os = "windows")]
-fn platform_requirements() -> &'static str {
-    "On Windows this needs Npcap with elevated (Administrator) access - \
-     clicking 'L2 mode' will prompt for UAC elevation for a small helper \
-     process."
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn platform_requirements() -> &'static str {
     "This platform's raw-capture permission model isn't documented here yet."
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
 

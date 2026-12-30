@@ -232,6 +232,12 @@ fn api() -> Result<&'static Api, Error> {
         .map_err(|e| Error::LoadError(e.clone()))
 }
 
+/// Whether the library can be loaded at all. Opens no device.
+#[cfg(windows)]
+pub fn load() -> Result<(), Error> {
+    api().map(|_| ())
+}
+
 // --------------------------------------------------------------- devices
 
 const PCAP_IF_LOOPBACK: c_uint = 0x1;

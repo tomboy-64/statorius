@@ -8,7 +8,8 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, SE_ERR_ACCESSDENIED, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -16,6 +17,32 @@ fn to_wide(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+/// Whether this process already runs with administrator rights.
+pub fn is_elevated() -> bool {
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+/// The installer's option "Restrict Npcap driver's access to Administrators
+/// only". See "Npcap Developer's Guide" for where it is kept.
+pub fn npcap_is_admin_only() -> bool {
+    let key = to_wide(r"SYSTEM\CurrentControlSet\Services\npcap\Parameters");
+    let name = to_wide("AdminOnly");
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    result == 0 && value != 0
 }
 
 /// Launch `exe args` elevated. Returns as soon as the OS accepts the
@@ -52,8 +79,8 @@ pub fn shell_execute_runas(exe: &Path, args: &str) -> Result<(), String> {
     let code = result as isize;
     if code > 32 {
         Ok(())
-    } else if code == 1223 {
-        // ERROR_CANCELLED
+    } else if code == SE_ERR_ACCESSDENIED as isize || code == 1223 {
+        // The first is what a declined prompt gives, 1223 is ERROR_CANCELLED.
         Err("Elevation was declined (the UAC prompt was cancelled).".to_owned())
     } else {
         Err(format!("ShellExecuteW failed (code {code})."))
