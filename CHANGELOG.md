@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0-rc6
+
+- Hostnames with an underscore such as `my_nas` can be pinged. Before, they were refused with "Label contains invalid characters".
+- The hosts file really comes before DNS: if it has the name, only its addresses are used. Before, a short name completed with a search domain could be found in DNS first, and an entry with only an IPv4 address also got the IPv6 address from DNS.
+- If a hostname can't be resolved, the reason is about the name that was entered. Before, "the name does not exist" could be about the name completed with a search domain, although the entered one has no address or its DNS server failed.
+- If no DNS server answers, a hostname lookup gives up after about 15 seconds. Before, it took that long again for each search domain.
+- DHCPv6 option 39 (Client FQDN) shows partial names such as `laptop`. Before, they were shown as hex.
+- The L2 helper ends at once with any number of waiting pings and checks. Before, with more than about 65 of them, it first sent the ones above that.
+- L2 tab: the light beside the source IP is checked again after L2 mode was switched off and on. Before, it kept showing the old result.
+
 ## 0.9.0-rc5
 
 - Arch package: it builds with makepkg's default settings again, with link-time optimisation left on. Since 0.9.0-pre3, linking failed with undefined `ring` symbols.
