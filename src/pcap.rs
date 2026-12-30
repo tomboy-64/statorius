@@ -116,9 +116,12 @@ fn library_candidates() -> Vec<String> {
     {
         // Npcap's default (non-WinPcap-compatible) install lives in
         // System32\Npcap; the compat mode / WinPcap puts wpcap.dll straight
-        // in System32, which a plain `wpcap.dll` lookup finds.
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
-        vec![format!("{root}\\System32\\Npcap\\wpcap.dll"), "wpcap.dll".to_owned()]
+        // in System32. Only there: for a name without a path, Windows also
+        // looks in the program's folder and in PATH, where a program without
+        // administrator rights could put a DLL for the elevated helper.
+        // Environment variables can't be trusted for the same reason.
+        let system = system_directory();
+        vec![format!("{system}\\Npcap\\wpcap.dll"), format!("{system}\\wpcap.dll")]
     }
     #[cfg(target_os = "macos")]
     {
@@ -134,17 +137,30 @@ fn library_candidates() -> Vec<String> {
     }
 }
 
-fn open_library(name: &str) -> Result<libloading::Library, libloading::Error> {
-    #[cfg(windows)]
-    {
-        // wpcap.dll depends on Packet.dll next to it - for a full path, make
-        // Windows resolve dependencies from the DLL's own directory.
-        if name.contains('\\') {
-            use libloading::os::windows::{LOAD_WITH_ALTERED_SEARCH_PATH, Library};
-            return unsafe { Library::load_with_flags(name, LOAD_WITH_ALTERED_SEARCH_PATH) }
-                .map(Into::into);
-        }
+/// Usually `C:\Windows\System32`.
+#[cfg(windows)]
+fn system_directory() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut path = [0; 260];
+    let len = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+    match path.get(..len) {
+        Some(path) if len > 0 => String::from_utf16_lossy(path),
+        _ => "C:\\Windows\\System32".to_owned(),
     }
+}
+
+/// `name` is a full path. wpcap.dll depends on Packet.dll next to it, so
+/// Windows has to look for dependencies in the DLL's own directory, and beyond
+/// that only in System32.
+#[cfg(windows)]
+fn open_library(name: &str) -> Result<libloading::Library, libloading::Error> {
+    use libloading::os::windows::{LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    unsafe { Library::load_with_flags(name, flags) }.map(Into::into)
+}
+
+#[cfg(not(windows))]
+fn open_library(name: &str) -> Result<libloading::Library, libloading::Error> {
     unsafe { libloading::Library::new(name) }
 }
 
@@ -567,6 +583,16 @@ impl<S> Drop for Capture<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn wpcap_is_only_loaded_from_the_system_directory() {
+        let system = std::fs::canonicalize(system_directory()).unwrap();
+        assert!(system.join("kernel32.dll").exists(), "{system:?}");
+        for candidate in library_candidates() {
+            assert!(candidate.starts_with(&format!("{}\\", system_directory())), "{candidate}");
+        }
+    }
 
     #[test]
     fn lists_devices_and_finds_loopback() {

@@ -105,8 +105,8 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 libc = "0.2"
 
 # Windows-only: ShellExecuteW's "runas" verb, to UAC-elevate the L2 helper,
-# the IPv6 routing table - see src/net/ipv6_gateway.rs - and the process at the
-# other end of a pipe - see src/net/l2_ipc.rs
+# the IPv6 routing table - see src/net/ipv6_gateway.rs -, the system directory
+# (src/pcap.rs) and the process at the other end of a pipe (src/net/l2_ipc.rs)
 [target.'cfg(windows)'.dependencies]
 windows-sys = {
     version = "0.61.2",
@@ -116,6 +116,7 @@ windows-sys = {
         "Win32_NetworkManagement_Ndis",
         "Win32_Networking_WinSock",
         "Win32_System_Pipes",
+        "Win32_System_SystemInformation",
         "Win32_UI_Shell",
         "Win32_UI_WindowsAndMessaging",
     ]
