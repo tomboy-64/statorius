@@ -146,7 +146,11 @@ pub type ClientStream = tokio::net::windows::named_pipe::NamedPipeClient;
 /// Unix it is the whole path of the socket: `pkexec` clears the environment, so
 /// the helper can't tell from `TMPDIR` where the GUI put it.
 pub fn endpoint_name() -> String {
-    let name = format!("statorius-l2-{}", std::process::id());
+    endpoint_name_of(std::process::id())
+}
+
+fn endpoint_name_of(process: u32) -> String {
+    let name = format!("statorius-l2-{process}");
     if cfg!(unix) { std::env::temp_dir().join(name + ".sock").display().to_string() } else { name }
 }
 
@@ -208,13 +212,36 @@ impl Endpoint {
     }
 }
 
-/// Helper side: connect to the endpoint the GUI already created.
+/// Helper side: connect to the endpoint the GUI already created. Fails if it
+/// isn't the GUI's: once the GUI has ended, another user could create one with
+/// the same name, and give orders to a helper that runs as root.
 #[cfg(unix)]
 pub async fn connect(name: &str) -> io::Result<ClientStream> {
     let path = endpoint_path(name);
-    tokio::net::UnixStream::connect(&path).await
+    let stream = tokio::net::UnixStream::connect(&path).await?;
+    let owner = stream.peer_cred()?.uid();
+    // Set by `pkexec` to the user who called it.
+    let caller = std::env::var("PKEXEC_UID").ok().and_then(|uid| uid.parse().ok());
+    if !may_give_orders(owner, unsafe { libc::geteuid() }, caller) {
+        return Err(not_the_gui(format!("it belongs to user {owner}")));
+    }
+    Ok(stream)
 }
 
+/// Whether the helper, running as `own`, works for the user `owner`. Root can do
+/// all the helper can anyway.
+#[cfg(unix)]
+fn may_give_orders(owner: u32, own: u32, caller: Option<u32>) -> bool {
+    owner == 0 || owner == own || Some(owner) == caller
+}
+
+fn not_the_gui(reason: String) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, format!("not the GUI's endpoint: {reason}"))
+}
+
+/// Helper side, see above. The user can't be compared here: the GUI's may have
+/// no administrator rights, and the helper then runs as the one who was entered
+/// in the UAC prompt. The endpoint's name has the GUI's process ID instead.
 #[cfg(windows)]
 pub async fn connect(name: &str) -> io::Result<ClientStream> {
     use tokio::net::windows::named_pipe::ClientOptions;
@@ -222,7 +249,13 @@ pub async fn connect(name: &str) -> io::Result<ClientStream> {
     let path = endpoint_path(name);
     for _ in 0..20 {
         match ClientOptions::new().open(&path) {
-            Ok(client) => return Ok(client),
+            Ok(client) => {
+                let server = server_process(&client)?;
+                if name != endpoint_name_of(server) {
+                    return Err(not_the_gui(format!("it belongs to process {server}")));
+                }
+                return Ok(client);
+            }
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
@@ -233,6 +266,18 @@ pub async fn connect(name: &str) -> io::Result<ClientStream> {
         io::ErrorKind::TimedOut,
         "named pipe busy after retries",
     ))
+}
+
+/// The ID of the process that created the pipe.
+#[cfg(windows)]
+fn server_process(client: &ClientStream) -> io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    let mut id = 0;
+    if unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut id) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(id)
 }
 
 /// Send one message, newline-delimited JSON.
@@ -342,6 +387,29 @@ mod tests {
         }
         sender.await.unwrap();
         assert!(recv_message(&mut reader).await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_of_the_gui_and_root_may_give_orders() {
+        // Started with `pkexec` by user 1000.
+        assert!(may_give_orders(1000, 0, Some(1000)));
+        assert!(may_give_orders(0, 0, Some(1000)));
+        assert!(!may_give_orders(1001, 0, Some(1000)));
+        // Started without it.
+        assert!(may_give_orders(1000, 1000, None));
+        assert!(!may_give_orders(1001, 1000, None));
+        assert!(!may_give_orders(1000, 0, None));
+    }
+
+    /// The other end of the pipe belongs to this process, but the name says
+    /// that it is another one's.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_helper_refuses_the_pipe_of_another_process() {
+        let foreign = endpoint_name_of(std::process::id() + 1);
+        let _endpoint = Endpoint::new(&foreign).unwrap();
+        assert_eq!(connect(&foreign).await.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[tokio::test]

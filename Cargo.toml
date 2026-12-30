@@ -99,12 +99,14 @@ serde_json = "1.0.151"
 egui_kittest = "0.36.2" # Clicks through the UI without a window
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 
-# Linux-only: `poll` for the read timeout of a capture - see src/pcap.rs
+# Linux-only: `poll` for the read timeout of a capture - see src/pcap.rs - and
+# the user the L2 helper runs as - see src/net/l2_ipc.rs
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
 # Windows-only: ShellExecuteW's "runas" verb, to UAC-elevate the L2 helper,
-# and the IPv6 routing table - see src/net/ipv6_gateway.rs
+# the IPv6 routing table - see src/net/ipv6_gateway.rs - and the process at the
+# other end of a pipe - see src/net/l2_ipc.rs
 [target.'cfg(windows)'.dependencies]
 windows-sys = {
     version = "0.61.2",
@@ -113,6 +115,7 @@ windows-sys = {
         "Win32_NetworkManagement_IpHelper",
         "Win32_NetworkManagement_Ndis",
         "Win32_Networking_WinSock",
+        "Win32_System_Pipes",
         "Win32_UI_Shell",
         "Win32_UI_WindowsAndMessaging",
     ]
