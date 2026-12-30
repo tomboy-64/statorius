@@ -10,9 +10,9 @@ pub(crate) mod dns_query;
 pub(crate) mod dns_server;
 #[cfg(target_os = "linux")]
 mod echo_socket;
+pub(crate) mod gateway;
 pub(crate) mod history;
 pub(crate) mod http_ping;
-mod ipv6_gateway;
 mod l2_engine;
 mod l2_frame;
 pub(crate) mod l2_helper;

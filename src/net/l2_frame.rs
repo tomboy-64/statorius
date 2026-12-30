@@ -35,6 +35,8 @@ use pnet_packet::ipv6::{Ipv6Packet, MutableIpv6Packet};
 use pnet_packet::udp::UdpPacket;
 use pnet_packet::{ethernet::EtherType, ethernet::MutableEthernetPacket};
 
+use super::gateway;
+
 pub const ETH_HEADER_LEN: usize = 14;
 pub const VLAN_TAG_LEN: usize = 4;
 pub const IPV4_HEADER_LEN: usize = 20;
@@ -69,6 +71,7 @@ pub const BROADCAST_MAC: MacAddr = MacAddr(0xff, 0xff, 0xff, 0xff, 0xff, 0xff);
 #[derive(Debug, Clone)]
 pub struct InterfaceContext {
     pub name: String,
+    pub index: u32,
     pub mac: MacAddr,
     pub ipv4: Ipv4Addr,
     pub prefix_len: u8,
@@ -150,19 +153,15 @@ fn context_of(iface: default_net::Interface) -> Result<InterfaceContext, String>
         .first()
         .ok_or_else(|| "The network interface has no IPv4 address".to_owned())?;
 
-    let gateway = iface.gateway.as_ref().and_then(|g| match g.ip_addr {
-        std::net::IpAddr::V4(ipv4) => Some(ipv4),
-        _ => None,
-    });
-
     // IPv6 is best-effort: absence just means V6 pings will fail cleanly
     // later, not that the whole interface resolution fails.
     let ipv6 = iface.ipv6.iter().map(|net| (net.addr, net.prefix_len)).collect();
-    // `default-net` only knows IPv4 gateways.
-    let ipv6_gateway = super::ipv6_gateway::find(&iface.name, iface.index);
+    let gateway = gateway::find_ipv4(&iface.name, iface.index);
+    let ipv6_gateway = gateway::find_ipv6(&iface.name, iface.index);
 
     Ok(InterfaceContext {
         name: iface.name,
+        index: iface.index,
         mac,
         ipv4: ipv4_net.addr,
         prefix_len: ipv4_net.prefix_len,
@@ -1093,6 +1092,7 @@ pub(super) mod tests {
     fn on_link_follows_the_prefix() {
         let ctx = InterfaceContext {
             name: String::new(),
+            index: 0,
             mac: US,
             ipv4: Ipv4Addr::new(192, 168, 4, 10),
             prefix_len: 22,

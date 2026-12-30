@@ -176,6 +176,7 @@ pub(super) mod tests {
         let Some(lo) = devs.into_iter().find(|d| d.flags.is_loopback()) else { return };
         let ctx = InterfaceContext {
             name: lo.name,
+            index: 0,
             mac: pnet_base::MacAddr::zero(),
             ipv4: std::net::Ipv4Addr::LOCALHOST,
             prefix_len: 8,

@@ -26,11 +26,13 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pnet_base::MacAddr;
 use tokio::sync::{mpsc, oneshot};
 
+use super::gateway;
 use super::l2_frame::{
     self, build_arp_probe, build_arp_reply, build_arp_request, build_ethernet_frame,
     build_icmp_echo_request, build_icmp_timestamp_request, build_icmpv6_echo_request,
@@ -233,44 +235,57 @@ fn engine_loop(
 /// How often `follow_network_changes` looks.
 pub const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Tells the engine when the interface gets other addresses, for example from
-/// another network. Runs until the engine ends or this is aborted.
+/// Tells the engine when the interface gets other addresses or gateways, for
+/// example in another network. Runs until the engine ends or this is aborted.
 pub async fn follow_network_changes(ctx: InterfaceContext, jobs: mpsc::Sender<L2Job>, interval: Duration) {
-    let mut known = Vec::new();
-    // The gateway may only be known a moment after the address.
-    let mut look_again = false;
+    let ctx = Arc::new(ctx);
+    let mut known: Option<NetworkState> = None;
     loop {
-        let name = ctx.name.clone();
-        let ipv4 = ctx.ipv4;
-        // Only a change of the addresses is worth the full look, for which
-        // `default_net` sends packets to find the gateway.
-        let before = known.clone();
+        let (interface, before) = (ctx.clone(), known.clone());
         let looked = tokio::task::spawn_blocking(move || {
-            let addresses = addresses_of(&name, ipv4);
-            let changed = !addresses.is_empty() && !before.is_empty() && addresses != before;
-            let context = (changed || look_again).then(|| l2_frame::resolve_interface(&name).ok()).flatten();
-            (addresses, changed, context)
+            let now = NetworkState::of(&interface)?;
+            // Only a change is worth the full look, for which `default_net`
+            // sends packets.
+            if before.is_none_or(|before| before == now) {
+                return Some((now, None));
+            }
+            let context = l2_frame::resolve_interface(&interface.name).ok()?;
+            Some((now, Some(context)))
         });
-        let Ok((addresses, changed, context)) = looked.await else { return };
         // Without an address or a usable state, wait for the next one.
-        if !addresses.is_empty() && (!changed || context.is_some()) {
-            known = addresses;
-        }
-        look_again = changed;
-        if let Some(context) = context {
-            if jobs.send(L2Job::NetworkChanged(context)).await.is_err() {
-                return;
+        let Ok(state) = looked.await else { return };
+        if let Some((now, context)) = state {
+            known = Some(now);
+            if let Some(context) = context {
+                if jobs.send(L2Job::NetworkChanged(context)).await.is_err() {
+                    return;
+                }
             }
         }
         tokio::time::sleep(interval).await;
     }
 }
 
-fn addresses_of(name: &str, ipv4: Ipv4Addr) -> Vec<IpAddr> {
-    let device = crate::pcap::Device::list().ok().and_then(|devices| device_of(name, ipv4, devices));
-    let mut addresses: Vec<IpAddr> = device.into_iter().flat_map(|d| d.addresses).map(|a| a.addr).collect();
-    addresses.sort();
-    addresses
+/// What `follow_network_changes` compares, cheap to find out.
+#[derive(Clone, PartialEq)]
+struct NetworkState {
+    addresses: Vec<IpAddr>,
+    ipv4_gateway: Option<Ipv4Addr>,
+    ipv6_gateway: Option<Ipv6Addr>,
+}
+
+impl NetworkState {
+    /// `None` while the interface has no address.
+    fn of(ctx: &InterfaceContext) -> Option<Self> {
+        let device = device_of(&ctx.name, ctx.ipv4, crate::pcap::Device::list().ok()?)?;
+        let mut addresses: Vec<IpAddr> = device.addresses.into_iter().map(|a| a.addr).collect();
+        addresses.sort();
+        (!addresses.is_empty()).then(|| Self {
+            addresses,
+            ipv4_gateway: gateway::find_ipv4(&ctx.name, ctx.index),
+            ipv6_gateway: gateway::find_ipv6(&ctx.name, ctx.index),
+        })
+    }
 }
 
 /// `pub(crate)` (not just `fn`) so `dhcp_sniffer` can open its own,
@@ -1103,6 +1118,7 @@ mod tests {
         let lo = crate::pcap::Device::list().ok()?.into_iter().find(|d| d.flags.is_loopback())?;
         let ctx = InterfaceContext {
             name: lo.name,
+            index: 0,
             mac: MacAddr::new(2, 0, 0, 0, 0, 1),
             ipv4: Ipv4Addr::LOCALHOST,
             prefix_len: 8,
@@ -1140,7 +1156,6 @@ pub(super) mod veth_tests {
     use crate::net::l2_frame::tests::icmpv6_checksum_is_valid;
     use crate::pcap::{Active, Capture, Device};
     use std::process::Command;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const TIMEOUT: Duration = Duration::from_millis(500);
@@ -1206,6 +1221,7 @@ pub(super) mod veth_tests {
         pub fn context(&self, ipv4: &str) -> InterfaceContext {
             InterfaceContext {
                 name: self.near.clone(),
+                index: 0,
                 mac: mac_of(&self.near),
                 ipv4: ipv4.parse().unwrap(),
                 prefix_len: 24,
@@ -1355,7 +1371,7 @@ pub(super) mod veth_tests {
     }
 
     #[tokio::test]
-    async fn the_engine_learns_about_new_addresses() {
+    async fn the_engine_learns_about_new_addresses_and_gateways() {
         let (old, new) = (network(12), network(13));
         let Some(cable) = Cable::new("n", &format!("{old}.1/24"), None) else { return };
         let (tx, mut jobs) = mpsc::channel(4);
@@ -1365,12 +1381,22 @@ pub(super) mod veth_tests {
         assert!(jobs.try_recv().is_err());
         assert!(ip(&format!("addr del {old}.1/24 dev {}", cable.near)));
         assert!(ip(&format!("addr add {new}.1/25 dev {}", cable.near)));
-        // Once at once, and once again for the gateway.
-        for _ in 0..2 {
+        let mut next = async || {
             let job = tokio::time::timeout(Duration::from_secs(5), jobs.recv()).await.unwrap();
             let Some(L2Job::NetworkChanged(ctx)) = job else { panic!("another job") };
-            assert_eq!((ctx.ipv4.to_string(), ctx.prefix_len), (format!("{new}.1"), 25));
-            assert_eq!((ctx.name, ctx.mac), (cable.near.clone(), mac_of(&cable.near)));
+            ctx
+        };
+        let ctx = next().await;
+        assert_eq!((ctx.ipv4.to_string(), ctx.prefix_len, ctx.gateway), (format!("{new}.1"), 25, None));
+        assert_eq!((ctx.name, ctx.mac), (cable.near.clone(), mac_of(&cable.near)));
+
+        // Only the gateway changes. The metric keeps the route from being used.
+        for host in [2, 3] {
+            let gateway = format!("{new}.{host}");
+            assert!(ip(&format!("route replace default via {gateway} dev {} metric 4000000", cable.near)));
+            let ctx = next().await;
+            assert_eq!(ctx.gateway.unwrap().to_string(), gateway);
+            assert_eq!(ctx.ipv4.to_string(), format!("{new}.1"));
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(jobs.try_recv().is_err());
