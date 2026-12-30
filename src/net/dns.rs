@@ -269,6 +269,9 @@ async fn resolve_on(
     };
 
     let addrs = match (first, second) {
+        // Many names have no IPv6 address, which says nothing about why there
+        // is no IPv4 address either, and the other way round.
+        (Err(no_address), Some(Err(e))) if no_address == without_address(name) => return Err(e),
         (Err(e), None | Some(Err(_))) => return Err(e),
         (first, second) => {
             let mut seen = HashSet::new();
@@ -299,11 +302,16 @@ fn describe_failure(name: &str, error: &NetError) -> String {
             "the name does not exist".to_owned()
         }
         NetError::Dns(DnsError::NoRecordsFound(none)) if none.response_code == ResponseCode::NoError => {
-            "the name has no address".to_owned()
+            return without_address(name);
         }
         other => other.to_string(),
     };
     format!("Could not resolve '{name}': {reason}")
+}
+
+/// The name exists, but not with an address of the family asked for.
+fn without_address(name: &str) -> String {
+    format!("Could not resolve '{name}': the name has no address")
 }
 
 #[cfg(test)]
@@ -454,6 +462,28 @@ pub(super) mod tests {
             let error = resolve_on(port, name, &[LO], SearchList::default()).await.unwrap_err();
             assert!(error.to_lowercase().contains(reason), "{error}");
             eprintln!("{error}");
+        }
+    }
+
+    /// Whichever family's lookup ends first.
+    #[tokio::test]
+    async fn a_failed_lookup_is_not_blamed_on_the_family_without_addresses() {
+        // The names say which family's lookup fails, and which one is slow.
+        let port = serve([127, 0, 0, 1], 0, |q, _| {
+            let (name, asked) = (q.queries[0].name().to_ascii(), q.queries[0].query_type());
+            if name.split('.').any(|label| label == format!("{asked}-slow").to_lowercase()) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let mut m = reply(q, Vec::new());
+            if name.split('.').any(|label| label == format!("{asked}-fails").to_lowercase()) {
+                m.metadata.response_code = ResponseCode::ServFail;
+            }
+            m
+        })
+        .await;
+        for name in ["a-fails.a-slow.", "a-fails.aaaa-slow.", "aaaa-fails.a-slow.", "aaaa-fails.aaaa-slow."] {
+            let error = resolve_on(port, name, &[LO], SearchList::default()).await.unwrap_err();
+            assert!(error.to_lowercase().contains("server fail"), "{error}");
         }
     }
 }
