@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0-rc4
+
+- Hostnames that are completed with search domains: all addresses come from the same name. Since 0.9.0-pre11, a name with only an IPv4 or only an IPv6 address could also get the address of another host, if a search domain has a wildcard entry.
+- The L2 helper ends at once when L2 mode is switched off or the program is closed. Before, it first sent all the pings and checks that were waiting, which could take many seconds.
+- ICMP pings to multicast groups such as `224.0.0.1` or `ff02::1%eth0` succeed if any member answers. Before, they always timed out. On Linux, this computer's own answer doesn't count.
+- A URL like `http://[::1]8080/`, with the colon missing before the port, is an error. Before, port 80 was pinged.
+- DHCP options 137, 147 and 213 are shown as the domain names they are, and option 143 as a list of URIs. Before, there were control characters in between.
+
 ## 0.9.0-rc3
 
 - No changes to the program itself since 0.9.0-rc2.
