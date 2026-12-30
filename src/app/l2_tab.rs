@@ -8,7 +8,7 @@ use crate::net::l2_ipc::L2DuplicateOutcomeWire;
 use crate::net::l2_manager::{L2Command, L2JobRequest, L2Status, SharedL2Status, readiness_after};
 use crate::net::l2_pinger::{L2PingEntry, L2Phase, L2PingerCommand, L2PingerKey, L2PingMethod};
 
-use super::widgets::{render_average_indicator, render_last_indicator, render_since_indicator};
+use super::widgets::{enter_pressed_in, render_average_indicator, render_last_indicator, render_since_indicator};
 use super::StatoriusApp;
 
 /// How long after a duplicate check that failed the next one is made.
@@ -292,8 +292,7 @@ impl StatoriusApp {
                     .hint_text(DEFAULT_TIMEOUT_MS.to_string()),
             ));
 
-            let enter_pressed =
-                fields.iter().any(|f| f.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let enter_pressed = fields.iter().any(enter_pressed_in);
             if ui.button("Add").clicked() || enter_pressed {
                 self.submit_l2_pinger();
             }

@@ -14,6 +14,12 @@ const GREEN: egui::Color32 = egui::Color32::from_rgb(60, 170, 60);
 const RED: egui::Color32 = egui::Color32::from_rgb(210, 60, 60);
 const AMBER: egui::Color32 = egui::Color32::from_rgb(200, 160, 40);
 
+/// Whether the user has just finished this input field with Enter, which does
+/// the same as the button of its form.
+pub(super) fn enter_pressed_in(field: &egui::Response) -> bool {
+    field.lost_focus() && field.ctx.input(|i| i.key_pressed(egui::Key::Enter))
+}
+
 /// Indicator 1: the single most recent ping - green text on success, red on
 /// any explicit or implicit failure (timeout / explicit reject / error),
 /// amber for a UDP "no reply" (open-or-filtered - not a failure). Explicit

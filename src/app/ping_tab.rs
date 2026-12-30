@@ -14,6 +14,7 @@ use crate::state::{PingEntry, PingKey, PingMethod, PingRequest, WorkerCommand, D
 
 use super::dns_tab::QUERY_TYPE_CHOICES;
 use super::widgets::{
+    enter_pressed_in,
     render_cert_status, render_dns_history, render_dns_result, render_http_history, render_last_code_indicator, render_last_indicator, render_ping_average_indicator, render_since_indicator,
 };
 use super::{PingMethodChoice, StatoriusApp, list_files};
@@ -566,6 +567,8 @@ impl StatoriusApp {
             self.dns_failed_for = None;
         }
 
+        // The button, or Enter in any of the fields below.
+        let mut submit = false;
         ui.horizontal(|ui| {
             ui.label("Target IP or hostname:");
 
@@ -575,12 +578,8 @@ impl StatoriusApp {
                 .text_color_opt(is_failed.then_some(egui::Color32::RED));
             let response = ui.add_enabled(!is_resolving, text_edit);
 
-            let enter_pressed =
-                response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let clicked = ui.add_enabled(!is_resolving, egui::Button::new("Ping")).clicked();
-            if (clicked || enter_pressed) && !self.target_input.trim().is_empty() {
-                self.submit_ping_target();
-            }
+            submit |= enter_pressed_in(&response);
+            submit |= ui.add_enabled(!is_resolving, egui::Button::new("Ping")).clicked();
 
             if is_resolving {
                 ui.weak("resolving\u{2026}");
@@ -631,7 +630,7 @@ impl StatoriusApp {
             match self.ping_method_choice {
                 PingMethodChoice::Icmp => {
                     ui.label("Payload size:");
-                    ui.add(
+                    submit |= enter_pressed_in(&ui.add(
                         egui::TextEdit::singleline(&mut self.ping_icmp_size_input)
                             .desired_width(50.0)
                             .hint_text(DEFAULT_ICMP_PAYLOAD_SIZE.to_string()),
@@ -640,25 +639,25 @@ impl StatoriusApp {
                             "Bytes of ICMP payload per echo request - the default matches classic \
                          `ping`. A larger size can help surface fragmentation/MTU issues along \
                          the path.",
-                        );
+                        ));
                 }
                 PingMethodChoice::Tcp => {
                     ui.label("Port:");
-                    ui.add(
+                    submit |= enter_pressed_in(&ui.add(
                         egui::TextEdit::singleline(&mut self.ping_port_input)
                             .desired_width(50.0)
                             .hint_text("e.g. 443"),
                     )
-                        .on_hover_text("Required - there's no default TCP port.");
+                        .on_hover_text("Required - there's no default TCP port."));
                 }
                 PingMethodChoice::Udp => {
                     ui.label("Port:");
-                    ui.add(
+                    submit |= enter_pressed_in(&ui.add(
                         egui::TextEdit::singleline(&mut self.ping_port_input)
                             .desired_width(50.0)
                             .hint_text(DEFAULT_UDP_PORT.to_string()),
                     )
-                        .on_hover_text(format!("Defaults to {DEFAULT_UDP_PORT} (DNS) if left empty."));
+                        .on_hover_text(format!("Defaults to {DEFAULT_UDP_PORT} (DNS) if left empty.")));
                 }
                 PingMethodChoice::Http => {
                     let ssl = egui::Button::new("SSL").selected(self.ping_http_tls);
@@ -669,40 +668,47 @@ impl StatoriusApp {
                     }
                     let default_port = http_ping::default_port(self.ping_http_tls);
                     ui.label("Port:");
-                    ui.add(
+                    submit |= enter_pressed_in(&ui.add(
                         egui::TextEdit::singleline(&mut self.ping_port_input)
                             .desired_width(50.0)
                             .hint_text(default_port.to_string()),
                     )
-                        .on_hover_text(format!("Defaults to {default_port} if left empty."));
+                        .on_hover_text(format!("Defaults to {default_port} if left empty.")));
                 }
                 PingMethodChoice::Dns => {
                     ui.label("Port:");
-                    ui.add(
+                    submit |= enter_pressed_in(&ui.add(
                         egui::TextEdit::singleline(&mut self.ping_port_input)
                             .desired_width(50.0)
                             .hint_text(DEFAULT_DNS_PORT.to_string()),
                     )
-                        .on_hover_text(format!("Defaults to {DEFAULT_DNS_PORT} if left empty."));
+                        .on_hover_text(format!("Defaults to {DEFAULT_DNS_PORT} if left empty.")));
                 }
             }
 
             ui.label("Count:");
-            ui.add(
+            submit |= enter_pressed_in(&ui.add(
                 egui::TextEdit::singleline(&mut self.ping_count_input)
                     .desired_width(40.0)
                     .hint_text("\u{221e}"), // ∞
             )
-                .on_hover_text("Stop automatically after this many attempts. Empty = unlimited.");
+                .on_hover_text("Stop automatically after this many attempts. Empty = unlimited."));
 
             ui.label("Target box also takes a subnet, e.g. 192.168.1.0/24");
         });
 
         if self.ping_method_choice == PingMethodChoice::Http {
-            self.ui_http_fields(ui);
+            submit |= self.ui_http_fields(ui);
         }
         if self.ping_method_choice == PingMethodChoice::Dns {
-            self.ui_dns_fields(ui);
+            submit |= self.ui_dns_fields(ui);
+        }
+        if submit && self.dns_resolve_rx.is_none() {
+            if self.target_input.trim().is_empty() {
+                self.last_error = Some("Enter a target, e.g. 192.168.1.1 or example.com".to_owned());
+            } else {
+                self.submit_ping_target();
+            }
         }
 
         if let Some((_, reason)) = &self.dns_failed_for {
@@ -884,16 +890,17 @@ impl StatoriusApp {
 impl StatoriusApp {
     /// Path and Host for an HTTP ping. A hostname target already says which
     /// host to ask for, so the Host field then only displays it; for an IP
-    /// address (or range) it is free to edit.
-    fn ui_http_fields(&mut self, ui: &mut egui::Ui) {
+    /// address (or range) it is free to edit. Returns whether Enter was pressed.
+    fn ui_http_fields(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut enter = false;
         ui.horizontal(|ui| {
             ui.label("Path:");
-            ui.add(
+            enter |= enter_pressed_in(&ui.add(
                 egui::TextEdit::singleline(&mut self.ping_http_path_input)
                     .desired_width(180.0)
                     .hint_text("/"),
             )
-                .on_hover_text("Path to request, with an optional ?query. Empty = /");
+                .on_hover_text("Path to request, with an optional ?query. Empty = /"));
 
             ui.label("Host:");
             match hostname_in(&self.target_input) {
@@ -908,7 +915,7 @@ impl StatoriusApp {
                         );
                 }
                 None => {
-                    ui.add(
+                    enter |= enter_pressed_in(&ui.add(
                         egui::TextEdit::singleline(&mut self.ping_http_host_input)
                             .desired_width(180.0)
                             .hint_text("the IP address"),
@@ -917,20 +924,22 @@ impl StatoriusApp {
                             "Name to ask the server at this IP address for (Host header), e.g. \
                              www.example.com. Needed if it serves several sites. Empty = the IP \
                              address itself.",
-                        );
+                        ));
                 }
             }
         });
+        enter
     }
 }
 
 impl StatoriusApp {
-    /// What a DNS ping asks the server for.
-    fn ui_dns_fields(&mut self, ui: &mut egui::Ui) {
+    /// What a DNS ping asks the server for. Returns whether Enter was pressed.
+    fn ui_dns_fields(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut enter = false;
         ui.horizontal(|ui| {
             ui.label("Ask for:");
             let hint = if self.ping_dns_type == RecordType::PTR { "203.0.113.5" } else { DEFAULT_DNS_NAME };
-            ui.add(
+            enter |= enter_pressed_in(&ui.add(
                 egui::TextEdit::singleline(&mut self.ping_dns_name_input)
                     .desired_width(180.0)
                     .hint_text(hint),
@@ -939,7 +948,7 @@ impl StatoriusApp {
                     "Name to ask the target, a DNS server, for. Empty = {DEFAULT_DNS_NAME}, \
                      '.' = the root zone. With type PTR also an IP address. Every response \
                      counts, also NXDOMAIN or REFUSED - only none at all is a failure."
-                ));
+                )));
             egui::ComboBox::from_id_salt("ping_dns_type")
                 .selected_text(self.ping_dns_type.to_string())
                 .show_ui(ui, |ui| {
@@ -952,6 +961,7 @@ impl StatoriusApp {
                  response.",
             );
         });
+        enter
     }
 
     /// One window per HTTP or DNS pinger whose History button was pressed.
@@ -1491,6 +1501,33 @@ mod tests {
         t.app.load_ping_targets("test-there-is-no-such-list");
         assert!(t.app.ping_list_io_message.unwrap().0);
         assert!(t.app.ping_list_loads.is_empty());
+    }
+
+    #[test]
+    fn enter_starts_the_ping_from_every_field() {
+        for (method, fields) in [
+            ("ICMP", &["192.0.2.1", "100", "3"][..]),
+            ("TCP", &["192.0.2.1", "443", "3"]),
+            ("UDP", &["192.0.2.1", "53", "3"]),
+            ("HTTP", &["192.0.2.1", "8080", "3", "/path", "example.com"]),
+            ("DNS", &["192.0.2.1", "53", "3", "example.com"]),
+        ] {
+            let mut screen = Screen::new(test_app());
+            if method != "ICMP" {
+                screen.choose(0, method);
+            }
+            // Without a target it says so.
+            screen.write(1, fields[1]);
+            screen.press_enter();
+            assert!(screen.shows("Enter a target") && started(&mut screen).is_empty(), "{method}");
+            for (n, text) in fields.iter().enumerate() {
+                screen.write(n, text);
+                assert!(started(&mut screen).is_empty(), "{method}: typing {text}");
+                screen.press_enter();
+                assert_eq!(started(&mut screen).len(), 1, "{method}: {text}");
+            }
+            assert!(!screen.shows("Enter a target"));
+        }
     }
 
     #[test]
