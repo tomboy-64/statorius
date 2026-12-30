@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0-rc3
+
+- No changes to the program itself since 0.9.0-rc2.
+- Two DNS tests no longer fail by chance if the system gives them a port number that is only free for UDP or only for TCP. This stopped the release workflow on Windows, which reserves some ranges.
+
 ## 0.9.0-rc2
 
 - ICMP pings on Linux: if a pinger is stopped and started again while its first ping is on its way, a late reply no longer counts for the new ping. Since 0.9.0-pre10, this could show a time that was too short.
