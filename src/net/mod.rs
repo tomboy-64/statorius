@@ -254,6 +254,14 @@ async fn interruptible_sleep(duration: Duration, stop_flag: &AtomicBool) {
     }
 }
 
+/// Whether a test has to fail instead of skipping itself if this computer
+/// can't run it: the Windows runner of the release workflow is an
+/// administrator and has a network.
+#[cfg(test)]
+pub(crate) fn on_windows_runner() -> bool {
+    cfg!(windows) && std::env::var_os("GITHUB_ACTIONS").is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +311,48 @@ mod tests {
                     assert!(!row.running);
                 }
                 other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// The whole way from the command of the Ping tab to its row, with the
+    /// sockets of this system. 3000 bytes don't fit into one packet of most
+    /// networks, nor into the buffer `surge_ping` reads replies with.
+    #[tokio::test]
+    async fn icmp_pings_with_small_and_large_payloads_are_answered() {
+        let clients = IcmpClients::open();
+        let mut targets: Vec<IpAddr> = Vec::new();
+        for (target, client) in [("127.0.0.1", &clients.v4), ("::1", &clients.v6)] {
+            if std::net::UdpSocket::bind((target, 0)).is_err() {
+                eprintln!("skipped: no {target}");
+                continue;
+            }
+            match client {
+                Ok(_) => targets.push(target.parse().unwrap()),
+                Err(e) => {
+                    assert!(!on_windows_runner(), "{e}");
+                    eprintln!("skipped: {e}");
+                }
+            }
+        }
+        let state = SharedState::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_worker(rx, state.clone(), clients));
+        for target in targets {
+            for payload_size in [56, 3000] {
+                let method = PingMethod::Icmp { payload_size };
+                let key = method.key(target, 0);
+                // The sizes share a row, so one has to be over before the next.
+                tx.send(start(target, method)).unwrap();
+                let rows = rows_when(&state, |r| r.iter().any(|e| e.attempts == 1 && !e.running)).await;
+                assert_eq!(rows.len(), 1, "{target}, {payload_size} bytes");
+                assert!(
+                    matches!(rows[0].last_result, Some(PingResult::Success(_))),
+                    "{target}, {payload_size} bytes: {:?}",
+                    rows[0].last_result
+                );
+                tx.send(WorkerCommand::Delete(key)).unwrap();
+                assert!(rows_when(&state, |r| r.is_empty()).await.is_empty());
             }
         }
     }
