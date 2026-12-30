@@ -135,13 +135,13 @@ pub struct StatoriusApp {
     /// "Refresh" button - not re-queried every frame, since interface
     /// enumeration is a real (if cheap) system call and this data rarely
     /// changes mid-session.
-    interfaces: Vec<default_net::Interface>,
+    interfaces: Vec<interfaces_tab::Adapter>,
     interface_update: Instant,
     interfaces_open: Vec::<(bool,bool,bool)>, // (outer is open, inner is open, ip is valid)
-    /// `Some` while a background `default_net::get_interfaces()` call is in
+    /// `Some` while a background `Adapter::list()` call is in
     /// flight - see `interfaces_tab::start_interfaces_refresh`. Never
     /// called directly on the UI thread.
-    interfaces_refresh_rx: Option<oneshot::Receiver<Vec<default_net::Interface>>>,
+    interfaces_refresh_rx: Option<oneshot::Receiver<Vec<interfaces_tab::Adapter>>>,
 
     /// Captured DHCP exchanges for the "DHCP" tab - written by
     /// `l2_manager` as they're captured, read via `.snapshot()` every
@@ -323,7 +323,7 @@ impl StatoriusApp {
             l2_pinger_tx,
             l2_pinger_state,
             l2_job_tx,
-            interfaces: default_net::get_interfaces(),
+            interfaces: interfaces_tab::Adapter::list(),
             interface_update: Instant::now(),
             interfaces_open: Vec::new(),
             interfaces_refresh_rx: None,

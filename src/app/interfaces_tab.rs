@@ -1,12 +1,36 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 use eframe::egui;
 use tokio::sync::oneshot;
 
 use super::StatoriusApp;
+use crate::net::gateway;
+
+/// A network interface as the tab shows it.
+pub struct Adapter {
+    interface: default_net::Interface,
+    ipv4_gateway: Option<Ipv4Addr>,
+    ipv6_gateway: Option<Ipv6Addr>,
+}
+
+impl Adapter {
+    /// All interfaces of this computer. Can take a moment.
+    pub fn list() -> Vec<Self> {
+        default_net::get_interfaces().into_iter().map(Self::new).collect()
+    }
+
+    fn new(interface: default_net::Interface) -> Self {
+        Self {
+            ipv4_gateway: gateway::find_ipv4(&interface.name, interface.index),
+            ipv6_gateway: gateway::find_ipv6(&interface.name, interface.index),
+            interface,
+        }
+    }
+}
 
 impl StatoriusApp {
     /// Kicks off a background refresh of `self.interfaces`, unless one is
-    /// already in flight. `default_net::get_interfaces()` is a blocking OS
+    /// already in flight. `Adapter::list()` is a blocking OS
     /// call - on Windows in particular, enumerating adapters can
     /// occasionally take a noticeable amount of time - so it never runs
     /// directly on the UI thread: it's offloaded to a tokio blocking-pool
@@ -20,7 +44,7 @@ impl StatoriusApp {
         let (tx, rx) = oneshot::channel();
         self.interfaces_refresh_rx = Some(rx);
         tokio::task::spawn_blocking(move || {
-            let _ = tx.send(default_net::get_interfaces());
+            let _ = tx.send(Adapter::list());
         });
     }
 
@@ -80,7 +104,8 @@ impl StatoriusApp {
                 self.start_interfaces_refresh();
             }
 
-            for iface in &self.interfaces {
+            for adapter in &self.interfaces {
+                let iface = &adapter.interface;
 
                 // Convert the MacAddr struct into a String, or provide a fallback
                 let mac_str = iface
@@ -144,15 +169,16 @@ impl StatoriusApp {
                             }
                         });
 
-                        // --- Gateway ---
-                        // `default_net` only knows IPv4 gateways.
-                        ui.horizontal(|ui| {
-                            ui.strong("IPv4 gateway:");
-                            match iface.gateway.as_ref().filter(|gw| !gw.ip_addr.is_unspecified()) {
-                                Some(gateway) => ui.label(gateway.ip_addr.to_string()),
-                                None => ui.label("None"),
-                            };
-                        });
+                        // --- Gateways ---
+                        for (title, gateway) in [
+                            ("IPv4 gateway:", adapter.ipv4_gateway.map(|ip| ip.to_string())),
+                            ("IPv6 gateway:", adapter.ipv6_gateway.map(|ip| ip.to_string())),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.strong(title);
+                                ui.label(gateway.unwrap_or_else(|| "None".to_owned()));
+                            });
+                        }
 
                         // --- Bond / Teaming Status ---
                         /*
@@ -285,7 +311,7 @@ mod tests {
     fn interfaces_tab(interfaces: Vec<Interface>) -> Screen {
         let mut t = test_app();
         t.app.active_tab = ActiveTab::Interfaces;
-        t.app.interfaces = interfaces;
+        t.app.interfaces = interfaces.into_iter().map(Adapter::new).collect();
         // As if a refresh was running, so that the computer's own interfaces
         // don't replace these.
         let (tx, rx) = oneshot::channel();
@@ -320,7 +346,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         screen.app.interfaces_refresh_rx = Some(rx);
         screen.click("Refresh Interfaces"); // one is running already
-        assert!(tx.send(vec![interface(2, "new0", None)]).is_ok());
+        assert!(tx.send(vec![Adapter::new(interface(2, "new0", None))]).is_ok());
         screen.draw();
         assert!(screen.shows("new0") && !screen.shows("old0"));
         assert!(screen.app.interfaces_refresh_rx.is_none());
@@ -356,14 +382,16 @@ mod tests {
     }
 
     #[test]
-    fn the_gateway_is_shown() {
-        let mut iface = interface(1, "eth0", Some([192, 0, 2, 7]));
-        iface.gateway = Some(default_net::Gateway {
-            mac_addr: default_net::mac::MacAddr::zero(),
-            ip_addr: "192.0.2.1".parse().unwrap(),
-        });
-        let screen = interfaces_tab(vec![iface]);
-        assert!(screen.texts().iter().any(|(t, _)| t == "192.0.2.1"));
+    fn the_gateways_are_shown() {
+        let mut screen = interfaces_tab(vec![interface(1, "eth0", Some([192, 0, 2, 7]))]);
+        screen.app.interfaces[0].ipv4_gateway = None;
+        screen.app.interfaces[0].ipv6_gateway = Some("fe80::1".parse().unwrap());
+        screen.draw();
+        let shows = |screen: &Screen, text: &str| screen.texts().iter().any(|(t, _)| t == text);
+        assert!(shows(&screen, "fe80::1"));
+        screen.app.interfaces[0].ipv4_gateway = Some("192.0.2.1".parse().unwrap());
+        screen.draw();
+        assert!(shows(&screen, "192.0.2.1") && shows(&screen, "fe80::1"));
     }
 
     #[test]
