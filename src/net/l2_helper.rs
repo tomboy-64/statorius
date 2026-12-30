@@ -21,7 +21,15 @@ use super::l2_engine::{self, L2DuplicateOutcome, L2Job, L2PingOutcome};
 use super::l2_frame;
 use super::l2_ipc::{self, L2DuplicateOutcomeWire, L2Message, L2PingOutcomeWire};
 
-pub async fn run_l2_helper(endpoint: String) {
+/// Ends the process once the GUI no longer needs it. Returning wouldn't, as the
+/// engine first works through all the jobs that are waiting, and an elevated
+/// helper is nothing the GUI could kill.
+pub async fn run_l2_helper(endpoint: String) -> ! {
+    work_for_gui(endpoint).await;
+    std::process::exit(0)
+}
+
+async fn work_for_gui(endpoint: String) {
     let stream = match l2_ipc::connect(&endpoint).await {
         Ok(s) => s,
         Err(e) => {
@@ -87,10 +95,8 @@ pub async fn run_l2_helper(endpoint: String) {
     }
     let following =
         l2_engine::follow_network_changes(ctx, job_tx.clone(), l2_engine::NETWORK_CHECK_INTERVAL);
-    let following = tokio::spawn(following);
+    tokio::spawn(following);
     serve(reader, writer, job_tx, dhcp_rx).await;
-    // The engine only ends once nobody can send it jobs anymore.
-    following.abort();
 }
 
 /// Works for the GUI until it says to stop or goes away.

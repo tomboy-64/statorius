@@ -866,4 +866,59 @@ mod tests {
         assert!(matches!(status, L2Status::Inactive));
         assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
     }
+
+    /// Jobs are waiting when L2 mode is switched off. The GUI can't kill the
+    /// helper here, as with pkexec or on Windows.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_helper_ends_although_jobs_are_waiting() {
+        use crate::net::l2_engine::veth_tests::{Cable, ip, network};
+
+        let _endpoint = ENDPOINT.lock().await;
+        let net = network(18);
+        let Some(cable) = Cable::new("z", &format!("{net}.1/24"), Some(&format!("{net}.2/24"))) else { return };
+        let ns = cable.namespace.clone().unwrap();
+        assert!(ip(&format!("-n {ns} route add default via {net}.1")));
+        let manager = start_manager(|_, endpoint| {
+            Command::new("ip")
+                .args(["netns", "exec", &format!("statoriusz{}", std::process::id())])
+                .arg(env::current_exe().unwrap())
+                .args(["net::l2_manager::tests::helper_process", "--exact"])
+                .env(HELPER_ENDPOINT, endpoint)
+                .stdout(Stdio::null())
+                .spawn()
+                .map(|_| None)
+                .map_err(|e| e.to_string())
+        });
+        manager.commands.send(L2Command::Activate).await.unwrap();
+        let status = manager.status_when(|s| !matches!(s, L2Status::Inactive | L2Status::Starting)).await;
+        assert!(matches!(&status, L2Status::Active { .. }), "{status:?}");
+        // 20 addresses nobody has, each waits 1 s.
+        let mut answers = Vec::new();
+        for i in 0..20 {
+            let (respond_to, answer) = oneshot::channel();
+            let candidate = format!("{net}.{}", 100 + i).parse().unwrap();
+            let job = L2JobRequest::CheckDuplicate { candidate, vlan: None, timeout: Duration::from_secs(1), respond_to };
+            assert!(manager.jobs.send(job).await.is_ok());
+            answers.push(answer);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let running = || {
+            let out = std::process::Command::new("ip").args(["netns", "pids", &ns]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).split_whitespace().any(|pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+            })
+        };
+        assert!(running());
+        let started = std::time::Instant::now();
+        manager.commands.send(L2Command::Deactivate).await.unwrap();
+        manager.status_when(|s| matches!(s, L2Status::Inactive)).await;
+        let inactive = started.elapsed();
+        while running() && started.elapsed() < Duration::from_secs(40) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let ended = started.elapsed();
+        eprintln!("inactive after {inactive:?}, helper gone after {ended:?}");
+        assert!(ended < Duration::from_secs(4), "inactive after {inactive:?}, helper gone after {ended:?}");
+    }
 }
