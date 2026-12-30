@@ -806,7 +806,7 @@ impl StatoriusApp {
         // Read the worker's shared state directly - this IS the update
         // mechanism, there is no separate results channel.
         let entries = self.state.snapshot();
-        egui::ScrollArea::vertical().id_salt("ping_scroll").show(ui, |ui| {
+        egui::ScrollArea::both().id_salt("ping_scroll").show(ui, |ui| {
             egui::Grid::new("ping_results_grid")
                 .num_columns(6)
                 .striped(true)
@@ -1063,6 +1063,25 @@ fn render_controls(
             let _ = tx.send(WorkerCommand::Delete(entry.key.clone()));
         }
 
+        // The buttons come before the texts, which can be longer than the window.
+        if let Some(history) = &entry.http_history {
+            let mut changes = Vec::new();
+            if history.different_codes() > 1 {
+                changes.push(format!("{} codes", history.different_codes()));
+            }
+            if history.different_certs() > 1 {
+                changes.push(format!("{} certificates", history.different_certs()));
+            }
+            history_button(ui, &entry.key, &changes.join(", "), history_open);
+        }
+        if let Some(history) = &entry.dns_history {
+            let changes = match history.different_answers() {
+                0 | 1 => String::new(),
+                n => format!("{n} answers"),
+            };
+            history_button(ui, &entry.key, &changes, history_open);
+        }
+
         // What an HTTP pinger asks for, unless that is just the address; for
         // the others the hostname this address was resolved from, if any.
         // Display only; the row is still sorted by IP.
@@ -1074,26 +1093,11 @@ fn render_controls(
             ui.label(format!("({name})"));
         }
 
-        if let Some(history) = &entry.http_history {
-            let mut changes = Vec::new();
-            if history.different_codes() > 1 {
-                changes.push(format!("{} codes", history.different_codes()));
-            }
-            if history.different_certs() > 1 {
-                changes.push(format!("{} certificates", history.different_certs()));
-            }
-            history_button(ui, &entry.key, &changes.join(", "), history_open);
-            if let Some(cert) = history.latest_cert() {
-                render_cert_status(ui, cert);
-            }
+        if let Some(cert) = entry.http_history.as_ref().and_then(|history| history.latest_cert()) {
+            render_cert_status(ui, cert);
         }
 
-        if let (Some(query), Some(history)) = (&entry.key.dns, &entry.dns_history) {
-            let changes = match history.different_answers() {
-                0 | 1 => String::new(),
-                n => format!("{n} answers"),
-            };
-            history_button(ui, &entry.key, &changes, history_open);
+        if let Some(query) = &entry.key.dns {
             ui.label(format!("{}:", query.text()));
             render_dns_result(ui, &entry.last_result);
         }
@@ -1515,6 +1519,18 @@ mod tests {
             assert_eq!((screen.app.ping_http_tls, screen.is_struck_out("SSL")), (on, !on));
             screen.click("SSL");
         }
+    }
+
+    #[test]
+    fn a_long_url_leaves_the_buttons_in_the_window() {
+        let mut screen = Screen::new(test_app());
+        let request = HttpRequest::new("www.example.com", &"long/".repeat(200), false).unwrap();
+        let method = PingMethod::Http { port: 80, request: Arc::new(request) };
+        let key = method.key(ip("192.0.2.1"), 0);
+        screen.app.state.ensure_target(ip("192.0.2.1"), 0, method, None, None);
+        screen.draw();
+        screen.click("History");
+        assert!(screen.app.ping_history_open.contains(&key));
     }
 
     #[test]

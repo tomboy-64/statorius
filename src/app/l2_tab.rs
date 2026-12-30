@@ -353,7 +353,7 @@ impl StatoriusApp {
         ui.add_space(4.0);
 
         let mut resumed = None;
-        egui::ScrollArea::vertical().id_salt("l2_pinger_scroll").show(ui, |ui| {
+        egui::ScrollArea::both().id_salt("l2_pinger_scroll").show(ui, |ui| {
             egui::Grid::new("l2_pinger_grid")
                 .num_columns(9)
                 .striped(true)
