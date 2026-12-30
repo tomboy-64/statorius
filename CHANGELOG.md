@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0-pre12
+
+- L2 mode notices within seconds when only the gateway changes. Before, only new addresses of the interface were noticed.
+- L2 mode and the Interfaces tab read the IPv4 gateway from the routing table, so it is found even if it has not answered yet, and a route to a single network is not taken for it.
+- Interfaces tab: the IPv6 gateway is shown, too.
+
 ## 0.9.0-pre11
 
 - Hostnames are looked up within two seconds of the first address if a DNS server never answers IPv6 (AAAA) queries. Before, this took 15 seconds.
