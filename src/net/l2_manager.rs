@@ -315,8 +315,8 @@ async fn run_manager(
                             helper_rx = Some(events);
                         }
                         Err(reason) => {
-                            if elevation_may_help(&reason) {
-                                readiness = L2Readiness::NeedsElevation { detail: reason.clone() };
+                            if let Some(better) = readiness_after(&reason) {
+                                readiness = better;
                             }
                             status.set(L2Status::Failed { reason });
                         }
@@ -419,11 +419,16 @@ async fn run_manager(
     }
 }
 
-/// Whether the next attempt should be made elevated, although the first one
-/// didn't look as if it had to be. On Windows that is only guessed from Npcap's
-/// settings, see `l2::probe_l2_readiness`.
-fn elevation_may_help(reason: &str) -> bool {
-    cfg!(windows) && reason.starts_with(super::l2_engine::OPEN_FAILED)
+/// What a failed start says about the readiness, if it was wrong: the next
+/// attempt has to be made elevated, although the first one didn't look as if it
+/// had to be. On Windows that is only guessed from Npcap's settings, see
+/// `l2::probe_l2_readiness`. The GUI uses this too, to announce the prompt.
+pub fn readiness_after(reason: &str) -> Option<L2Readiness> {
+    (cfg!(windows) && reason.starts_with(super::l2_engine::OPEN_FAILED)).then(|| L2Readiness::NeedsElevation {
+        detail: "Npcap refused access without administrator rights. The next L2 ping or DHCP capture \
+                 asks once (UAC) to run a small helper process elevated."
+            .to_owned(),
+    })
 }
 
 async fn start_session(

@@ -374,6 +374,7 @@ impl eframe::App for StatoriusApp {
         self.poll_dns_resolution();
         self.poll_ping_list_load();
         self.forget_l2_input_validation_when_inactive();
+        self.update_l2_readiness();
 
         let pingers_waiting = self.l2_pinger_state.snapshot().iter().any(|entry| entry.running);
         egui::CentralPanel::default().show(ui, |ui| {

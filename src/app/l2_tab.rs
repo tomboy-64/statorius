@@ -5,7 +5,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::net::l2::L2Readiness;
 use crate::net::l2_ipc::L2DuplicateOutcomeWire;
-use crate::net::l2_manager::{L2Command, L2JobRequest, L2Status, SharedL2Status};
+use crate::net::l2_manager::{L2Command, L2JobRequest, L2Status, SharedL2Status, readiness_after};
 use crate::net::l2_pinger::{L2PingEntry, L2Phase, L2PingerCommand, L2PingerKey, L2PingMethod};
 
 use super::widgets::{render_average_indicator, render_last_indicator, render_since_indicator};
@@ -43,6 +43,17 @@ impl StatoriusApp {
         if !matches!(self.l2_status.get(), L2Status::Active { .. }) {
             self.l2_input_check_rx = None;
             self.l2_input_validated_for.clear();
+        }
+    }
+
+    /// A failed start can show that elevation is needed after all, which the
+    /// user has to know before trying again. Called once per frame, with any tab
+    /// open.
+    pub(super) fn update_l2_readiness(&mut self) {
+        if let L2Status::Failed { reason } = self.l2_status.get()
+            && let Some(readiness) = readiness_after(&reason)
+        {
+            self.l2_readiness = readiness;
         }
     }
 
@@ -772,6 +783,20 @@ mod tests {
         screen.write(0, "10.0.0");
         assert!(matches!(screen.app.l2_input_validation, L2InputValidation::Invalid));
         assert!(screen.l2_jobs.try_recv().is_err());
+    }
+
+    /// Only Windows guesses whether elevation is needed.
+    #[test]
+    fn a_refused_adapter_announces_the_next_prompt() {
+        for (reason, refused) in [("failed to open 'eth0': access denied", cfg!(windows)), ("declined", false)] {
+            let mut screen = Screen::new(test_app());
+            screen.app.active_tab = super::super::ActiveTab::L2Ping;
+            screen.app.l2_status.set(L2Status::Failed { reason: reason.to_owned() });
+            screen.draw();
+            screen.app.l2_status.set(L2Status::Standby);
+            screen.draw();
+            assert_eq!(screen.shows("The first L2 ping asks for administrator rights once."), refused, "{reason}");
+        }
     }
 
     #[test]
