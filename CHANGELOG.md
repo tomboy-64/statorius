@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.0-rc10
+
+- L2 Ping: Enter in one of the input fields does the same as "Add", as on the Ping and DNS tabs. Before, nothing happened: the ping didn't appear in the list, and no message said why.
+
 ## 0.9.0-rc9
 
 - Without a usable network interface, L2 mode says so at once. Before, it asked for administrator rights first and then failed.
