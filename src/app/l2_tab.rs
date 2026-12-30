@@ -6,7 +6,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::net::l2::L2Readiness;
 use crate::net::l2_ipc::L2DuplicateOutcomeWire;
 use crate::net::l2_manager::{L2Command, L2JobRequest, L2Status, SharedL2Status, readiness_after};
-use crate::net::l2_pinger::{L2PingEntry, L2Phase, L2PingerCommand, L2PingerKey, L2PingMethod};
+use crate::net::l2_pinger::{L2PingEntry, L2Phase, L2PingerCommand, L2PingMethod};
 
 use super::widgets::{enter_pressed_in, render_average_indicator, render_last_indicator, render_since_indicator};
 use super::StatoriusApp;
@@ -177,7 +177,7 @@ impl StatoriusApp {
         true
     }
 
-    /// Adds (or restarts) a pairing in the L2 Pingers list from the add-form.
+    /// Adds (or restarts) a pinger in the L2 Pingers list from the add-form.
     fn submit_l2_pinger(&mut self) {
         let Some(source_ip) = parse_ip(&self.l2_pinger_source_input) else {
             self.l2_pinger_error = Some(
@@ -589,15 +589,14 @@ fn phase_light(entry: &L2PingEntry) -> (egui::Color32, String) {
 
 /// Same stop/play/delete pattern as `render_controls` on the plain Ping tab,
 /// for the L2 pinger list. Returns the command to resume the pinger if that was
-/// clicked, as it may need the L2 helper first. Keyed by (source_ip, target), since the same
-/// target can be tracked from more than one candidate source.
+/// clicked, as it may need the L2 helper first.
 fn render_l2_pinger_controls(
     ui: &mut egui::Ui,
     entry: &L2PingEntry,
     tx: &mpsc::Sender<L2PingerCommand>,
 ) -> Option<L2PingerCommand> {
     let mut resume = None;
-    let key: L2PingerKey = (entry.source_ip, entry.target);
+    let key = entry.key();
     ui.horizontal(|ui| {
         let toggle_symbol = if entry.running { "\u{23f9}" } else { "\u{25b6}" };
         let toggle_hover = if entry.running {
@@ -652,6 +651,7 @@ fn parse_timeout(s: &str) -> Result<Duration, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::l2_pinger::L2PingerKey;
     use crate::app::ActiveTab;
     use crate::app::test_support::{Screen, test_app};
     use crate::net::l2_ipc::L2DuplicateOutcomeWire;
@@ -697,9 +697,10 @@ mod tests {
     #[test]
     fn a_stopped_pinger_has_no_round_going_on() {
         let t = test_app();
-        let key: L2PingerKey = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let key: L2PingerKey =
+            ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap(), None, L2PingMethod::Icmp);
         let state = &t.app.l2_pinger_state;
-        state.ensure_target(key.0, key.1, 24, None, Duration::from_secs(1), L2PingMethod::Icmp);
+        state.ensure_target(key.0, key.1, 24, key.2, Duration::from_secs(1), key.3);
         state.set_phase(key, L2Phase::CheckingDuplicate);
         assert!(phase_light(&state.snapshot()[0]).1.contains("Checking"));
         state.set_running(key, false);
@@ -842,9 +843,10 @@ mod tests {
         screen.click("12");
         assert_eq!(screen.app.l2_pinger_vlan_input, "12");
 
-        let key: L2PingerKey = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let key: L2PingerKey =
+            ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap(), Some(12), L2PingMethod::ArpNdp);
         let state = screen.app.l2_pinger_state.clone();
-        state.ensure_target(key.0, key.1, 24, Some(12), Duration::from_secs(1), L2PingMethod::ArpNdp);
+        state.ensure_target(key.0, key.1, 24, key.2, Duration::from_secs(1), key.3);
         state.record_result(key, PingResult::Success(Duration::from_micros(300)));
         screen.draw();
         assert!(screen.shows("10.0.0.2/24") && screen.shows("300.0\u{b5}s"), "{:?}", screen.texts());

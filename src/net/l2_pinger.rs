@@ -14,7 +14,7 @@
 //! job queue - "never more than one ping in flight" falls out of that queue
 //! being processed one job at a time, globally, across every L2 target at
 //! once, rather than something this file enforces itself); and entries are
-//! keyed by `(source_ip, target)` rather than just `target`, since the same
+//! keyed by `L2PingerKey` rather than just `target`, since the same
 //! target might reasonably be tested from more than one candidate source
 //! address.
 
@@ -31,17 +31,16 @@ use super::l2_ipc::{L2DuplicateOutcomeWire, L2PingOutcomeWire};
 use super::l2_manager::{L2JobRequest, L2Status, SharedL2Status};
 use crate::state::{PingResult, HISTORY_LEN};
 
-/// A (source IP, target) pair - the unique identity of one row in the L2
-/// Pingers list. A pairing can only run one method at a time - starting it
-/// again with a different `L2PingMethod` restarts it under the new one
-/// rather than running both concurrently, same as changing any other field
-/// (VLAN, timeout, ...) on an existing pairing already does.
-pub type L2PingerKey = (IpAddr, IpAddr);
+/// (source IP, target, VLAN, method) - the unique identity of one row in the L2
+/// Pingers list. What answers in one VLAN or to one method says nothing about
+/// another, so these run side by side. Starting the same one again with another
+/// prefix length or timeout restarts it with that.
+pub type L2PingerKey = (IpAddr, IpAddr, Option<u16>, L2PingMethod);
 
 /// Which flavor of reachability check a pairing performs each round, once
 /// the mandatory duplicate-check on `source_ip` (which always happens,
 /// regardless of this) has passed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum L2PingMethod {
     /// A full ICMP-over-L2 echo request/reply - the default.
     Icmp,
@@ -120,6 +119,10 @@ impl L2PingEntry {
             duplicate_macs: Vec::new(),
         }
     }
+
+    pub fn key(&self) -> L2PingerKey {
+        (self.source_ip, self.target, self.vlan, self.method)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -145,12 +148,10 @@ impl L2PingerState {
         // A restarted pairing keeps its history but takes over the settings
         // it was started with.
         let entry = map
-            .entry((source_ip, target))
+            .entry((source_ip, target, vlan, method))
             .or_insert_with(|| L2PingEntry::new(source_ip, target, prefix_len, vlan, timeout, method));
         entry.prefix_len = prefix_len;
-        entry.vlan = vlan;
         entry.timeout = timeout;
-        entry.method = method;
         if entry.successes == 0 {
             entry.started_at = Instant::now();
         }
@@ -207,7 +208,7 @@ impl L2PingerState {
     pub fn snapshot(&self) -> Vec<L2PingEntry> {
         let map = self.inner.lock().unwrap();
         let mut entries: Vec<L2PingEntry> = map.values().cloned().collect();
-        entries.sort_by_key(|e| (e.source_ip, e.target));
+        entries.sort_by_key(L2PingEntry::key);
         entries
     }
 }
@@ -255,7 +256,7 @@ pub async fn l2_pinger_worker(
                 timeout,
                 method,
             } => {
-                let key = (source_ip, target);
+                let key = (source_ip, target, vlan, method);
                 if let Some(old) = handles.remove(&key) {
                     old.stop_flag.store(true, Ordering::Relaxed);
                     old.task.abort();
@@ -319,7 +320,7 @@ async fn run_rounds(
     l2_status: SharedL2Status,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let key: L2PingerKey = (source_ip, target);
+    let key: L2PingerKey = (source_ip, target, vlan, method);
     let l2_active = || matches!(l2_status.get(), L2Status::Active { .. });
 
     while !stop_flag.load(Ordering::Relaxed) {
@@ -526,19 +527,26 @@ mod tests {
     #[test]
     fn a_restart_takes_over_the_new_settings_and_keeps_the_history() {
         let state = L2PingerState::new();
-        let key: L2PingerKey = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
-        state.ensure_target(key.0, key.1, 24, None, Duration::from_secs(1), L2PingMethod::Icmp);
-        state.record_result(key, PingResult::Success(Duration::from_millis(3)));
-        state.ensure_target(key.0, key.1, 16, Some(5), Duration::from_secs(2), L2PingMethod::ArpNdp);
-
+        let start = |prefix_len, vlan, timeout, method| {
+            state.ensure_target(KEY.0, KEY.1, prefix_len, vlan, Duration::from_secs(timeout), method);
+        };
+        start(24, KEY.2, 1, KEY.3);
+        state.record_result(KEY, PingResult::Success(Duration::from_millis(3)));
+        start(16, KEY.2, 2, KEY.3);
         let entries = state.snapshot();
         assert_eq!(entries.len(), 1);
-        let e = &entries[0];
-        assert_eq!(
-            (e.prefix_len, e.vlan, e.timeout, e.method),
-            (16, Some(5), Duration::from_secs(2), L2PingMethod::ArpNdp)
-        );
-        assert_eq!((e.attempts, e.history.len()), (1, 1));
+        assert_eq!((entries[0].prefix_len, entries[0].timeout), (16, Duration::from_secs(2)));
+        assert_eq!((entries[0].attempts, entries[0].history.len()), (1, 1));
+
+        // What was measured in one VLAN or with one method says nothing about
+        // another.
+        start(24, None, 1, KEY.3);
+        start(24, KEY.2, 1, L2PingMethod::ArpNdp);
+        let entries = state.snapshot();
+        assert_eq!(entries.len(), 3);
+        for entry in entries {
+            assert_eq!(entry.attempts, u32::from(entry.key() == KEY), "{entry:?}");
+        }
     }
 
     /// The worker, and the requests it makes, to be answered by the test.
@@ -563,6 +571,8 @@ mod tests {
     const KEY: L2PingerKey = (
         IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
         IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+        Some(5),
+        L2PingMethod::Icmp,
     );
 
     fn start(method: L2PingMethod) -> L2PingerCommand {
@@ -570,7 +580,7 @@ mod tests {
             source_ip: KEY.0,
             target: KEY.1,
             prefix_len: 24,
-            vlan: Some(5),
+            vlan: KEY.2,
             timeout: Duration::from_millis(250),
             method,
         }
@@ -651,7 +661,7 @@ mod tests {
             let entry = entry_when(&state, |e| e.attempts == 1).await;
             assert!(matches!(entry.last_result, Some(PingResult::Timeout)));
 
-            tx.send(L2PingerCommand::Delete(KEY)).await.unwrap();
+            tx.send(L2PingerCommand::Delete((KEY.0, KEY.1, KEY.2, method))).await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(state.snapshot().is_empty());
         }
@@ -660,8 +670,8 @@ mod tests {
     #[test]
     fn since_counts_from_the_last_answer() {
         let state = L2PingerState::new();
-        let key: L2PingerKey = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
-        state.ensure_target(key.0, key.1, 24, None, Duration::from_secs(1), L2PingMethod::Icmp);
+        let key = KEY;
+        state.ensure_target(key.0, key.1, 24, key.2, Duration::from_secs(1), key.3);
         state.record_result(key, PingResult::Timeout);
         assert_eq!(state.snapshot()[0].last_updated, None);
         state.record_result(key, PingResult::Success(Duration::from_millis(1)));
