@@ -46,6 +46,10 @@ pub struct EchoSocket(Arc<Shared>);
 struct Shared {
     socket: Arc<AsyncFd<OwnedFd>>,
     waiting: Waiting,
+    /// The next sequence number of every target, by address and interface. It
+    /// goes on when a pinger is restarted, so that a late reply to the old one
+    /// isn't taken for an answer to the new one.
+    next_seq: Mutex<HashMap<(IpAddr, u32), u16>>,
     reader: JoinHandle<()>,
 }
 
@@ -80,20 +84,19 @@ impl EchoSocket {
         let socket = Arc::new(AsyncFd::new(socket)?);
         let waiting = Waiting::default();
         let reader = tokio::spawn(read_answers(socket.clone(), waiting.clone()));
-        Ok(Self(Arc::new(Shared { socket, waiting, reader })))
+        Ok(Self(Arc::new(Shared { socket, waiting, next_seq: Mutex::default(), reader })))
     }
 
     /// Sends one echo request and waits for what comes back; `None` if nothing
-    /// does. A second ping with the same target and `seq` ends the first one.
+    /// does.
     pub async fn ping(
         &self,
         target: IpAddr,
         scope: u32,
-        seq: u16,
         payload: &[u8],
         timeout: Duration,
     ) -> io::Result<Option<(Answer, Duration)>> {
-        let key = key(target, scope, seq);
+        let key = self.next_key(target, scope);
         // Dropped after `rx`, which tells it that this ping is over.
         let _registration = Registration { waiting: &self.0.waiting, key };
         let (tx, mut rx) = oneshot::channel();
@@ -102,7 +105,7 @@ impl EchoSocket {
         // The kernel fills in the checksum and the identifier.
         let mut request = vec![0; ICMP_HEADER_LEN + payload.len()];
         request[0] = if target.is_ipv6() { 128 } else { 8 };
-        request[6..8].copy_from_slice(&seq.to_be_bytes());
+        request[6..8].copy_from_slice(&key.2.to_be_bytes());
         request[ICMP_HEADER_LEN..].copy_from_slice(payload);
 
         let sent_at = Instant::now();
@@ -111,6 +114,15 @@ impl EchoSocket {
             Ok(Ok((answer, at))) => Ok(Some((answer, at.saturating_duration_since(sent_at)))),
             Ok(Err(_)) | Err(_) => Ok(None),
         }
+    }
+
+    fn next_key(&self, target: IpAddr, scope: u32) -> Key {
+        let (address, scope, _) = key(target, scope, 0);
+        let mut next_seq = self.0.next_seq.lock().unwrap();
+        let next = next_seq.entry((address, scope)).or_default();
+        let seq = *next;
+        *next = next.wrapping_add(1);
+        (address, scope, seq)
     }
 
     async fn send(&self, request: &[u8], to: SocketAddr) -> io::Result<()> {
@@ -316,7 +328,9 @@ fn from_c(address: &libc::sockaddr_storage) -> Option<SocketAddrParts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::l2_engine::open_capture;
     use crate::net::l2_engine::veth_tests::{Cable, ip, network};
+    use crate::net::l2_frame::InterfaceContext;
 
     const TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -329,9 +343,9 @@ mod tests {
         socket.ok()
     }
 
-    async fn ping(socket: &EchoSocket, target: &str, seq: u16) -> Option<Answer> {
+    async fn ping(socket: &EchoSocket, target: &str) -> Option<Answer> {
         let target = target.parse().unwrap();
-        socket.ping(target, 0, seq, &[0; 56], TIMEOUT).await.unwrap().map(|(answer, _)| answer)
+        socket.ping(target, 0, &[0; 56], TIMEOUT).await.unwrap().map(|(answer, _)| answer)
     }
 
     #[tokio::test]
@@ -341,7 +355,7 @@ mod tests {
             .map(|i| {
                 let socket = socket.clone();
                 let target = IpAddr::V4(Ipv4Addr::from(0x7f01_0000 + i));
-                tokio::spawn(async move { socket.ping(target, 0, 7, &[0; 56], TIMEOUT).await })
+                tokio::spawn(async move { socket.ping(target, 0, &[0; 56], TIMEOUT).await })
             })
             .collect();
         for ping in pings {
@@ -349,7 +363,7 @@ mod tests {
             assert!(answer == Answer::Reply && rtt < TIMEOUT, "{answer:?} {rtt:?}");
         }
         for size in [0, 65_507] {
-            let answer = socket.ping(Ipv4Addr::LOCALHOST.into(), 0, 8, &vec![0; size], TIMEOUT).await;
+            let answer = socket.ping(Ipv4Addr::LOCALHOST.into(), 0, &vec![0; size], TIMEOUT).await;
             assert!(matches!(answer, Ok(Some((Answer::Reply, _)))), "{size}: {answer:?}");
         }
         assert!(socket.0.waiting.lock().unwrap().is_empty());
@@ -362,7 +376,7 @@ mod tests {
             return;
         }
         let Some(socket) = open(true) else { return };
-        assert_eq!(ping(&socket, "::1", 1).await, Some(Answer::Reply));
+        assert_eq!(ping(&socket, "::1").await, Some(Answer::Reply));
     }
 
     /// The far end of the cable is a router that knows no way to
@@ -382,20 +396,20 @@ mod tests {
 
         let router = Some(format!("{net}.2").parse().unwrap());
         let unreachable = Some(Answer::Error { kind: 3, code: 1, from: router });
-        assert_eq!(ping(&socket, "198.51.100.7", 1).await, unreachable);
-        assert_eq!(ping(&socket, "198.51.100.200", 1).await, None);
+        assert_eq!(ping(&socket, "198.51.100.7").await, unreachable);
+        assert_eq!(ping(&socket, "198.51.100.200").await, None);
 
         set_option(socket.0.socket.get_ref(), libc::SOL_IP, libc::IP_TTL, 1).unwrap();
         let expired = Some(Answer::Error { kind: 11, code: 0, from: router });
-        assert_eq!(ping(&socket, "203.0.113.7", 3).await, expired);
+        assert_eq!(ping(&socket, "203.0.113.7").await, expired);
         // Many errors at once don't get in the way of each other, nor of pings
         // that work. (The kernel sends at most 50 errors at once.)
         let pings: Vec<_> = (1..=30)
             .map(|i| {
                 let (socket, host) = (socket.clone(), format!("{net}.2"));
                 tokio::spawn(async move {
-                    let bad = ping(&socket, &format!("203.0.113.{i}"), 2).await;
-                    (bad, ping(&socket, &host, i).await)
+                    let bad = ping(&socket, &format!("203.0.113.{i}")).await;
+                    (bad, ping(&socket, &host).await)
                 })
             })
             .collect();
@@ -422,13 +436,13 @@ mod tests {
         assert!(ip(&format!("-n {ns} route add unreachable 2001:db8:7::/48")));
         assert!(ip("route add 2001:db8:7::/48 via 2001:db8:6::2"));
 
-        assert_eq!(ping(&socket, "2001:db8:6::2", 1).await, Some(Answer::Reply));
+        assert_eq!(ping(&socket, "2001:db8:6::2").await, Some(Answer::Reply));
         let from = Some("2001:db8:6::2".parse().unwrap());
         let unreachable = Some(Answer::Error { kind: 1, code: 0, from });
-        assert_eq!(ping(&socket, "2001:db8:7::7", 1).await, unreachable);
+        assert_eq!(ping(&socket, "2001:db8:7::7").await, unreachable);
         let index = std::fs::read_to_string(format!("/sys/class/net/{near}/ifindex")).unwrap();
         let scope = index.trim().parse().unwrap();
-        let answer = socket.ping("fe80::2".parse().unwrap(), scope, 1, &[0; 56], TIMEOUT).await;
+        let answer = socket.ping("fe80::2".parse().unwrap(), scope, &[0; 56], TIMEOUT).await;
         assert!(matches!(answer, Ok(Some((Answer::Reply, _)))), "{answer:?}");
     }
 
@@ -443,13 +457,68 @@ mod tests {
         let started = Instant::now();
         let first = tokio::spawn({
             let (socket, target) = (socket.clone(), target.clone());
-            async move { ping(&socket, &target, 1).await }
+            async move { ping(&socket, &target).await }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let second = tokio::spawn(async move { ping(&socket, &target, 1).await });
+        // As after 65536 pings.
+        socket.0.next_seq.lock().unwrap().clear();
+        let second = tokio::spawn(async move { ping(&socket, &target).await });
         assert_eq!(first.await.unwrap(), None);
         assert!(started.elapsed() < TIMEOUT);
         assert_eq!(second.await.unwrap(), None);
         assert!(started.elapsed() > TIMEOUT);
+    }
+
+    /// A pinger is stopped and started again while its first ping is on its way.
+    #[tokio::test]
+    async fn a_late_reply_is_not_the_answer_to_the_next_run() {
+        // Every number of `network` is taken.
+        let net = format!("10.233.{}", std::process::id() % 256);
+        let Some(cable) = Cable::new("q", &format!("{net}.1/24"), None) else { return };
+        let Some(socket) = open(false) else { return };
+        // The far end is played by this test.
+        let far = InterfaceContext { name: cable.far.clone(), ..cable.context(&format!("{net}.1")) };
+        assert!(ip(&format!("neigh add {net}.2 lladdr 02:00:00:00:03:01 dev {}", cable.near)));
+        let mut wire = open_capture(&far).unwrap();
+        let mut next_request = || loop {
+            match wire.next_packet() {
+                Ok(packet) if packet.data[12..14] == [8, 0] && packet.data[23] == 1 => return packet.data.to_vec(),
+                Ok(_) | Err(crate::pcap::Error::TimeoutExpired) => {}
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let start = || {
+            let (socket, target) = (socket.clone(), format!("{net}.2"));
+            tokio::spawn(async move { ping(&socket, &target).await })
+        };
+
+        let old = start();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let old_request = next_request();
+        old.abort();
+        assert!(old.await.unwrap_err().is_cancelled());
+        let new = start();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let new_request = next_request();
+
+        let mut other = open_capture(&far).unwrap();
+        other.sendpacket(reply_to(old_request)).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!new.is_finished());
+        other.sendpacket(reply_to(new_request)).unwrap();
+        assert_eq!(new.await.unwrap(), Some(Answer::Reply));
+    }
+
+    /// Turns the frame of an echo request into that of its reply.
+    fn reply_to(mut frame: Vec<u8>) -> Vec<u8> {
+        let (to, from) = frame[..12].split_at_mut(6);
+        to.swap_with_slice(from);
+        let (from, to) = frame[26..34].split_at_mut(4);
+        from.swap_with_slice(to);
+        frame[34] = 0;
+        // The type was 8, the rest of the checksum stays valid.
+        let (sum, carry) = u16::from_be_bytes([frame[36], frame[37]]).overflowing_add(0x0800);
+        frame[36..38].copy_from_slice(&(sum + u16::from(carry)).to_be_bytes());
+        frame
     }
 }
