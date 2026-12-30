@@ -259,39 +259,42 @@ impl StatoriusApp {
             ui.weak("The first L2 ping asks for administrator rights once.");
         }
 
+        let mut fields = Vec::new();
         ui.horizontal(|ui| {
             ui.label("Source IP:");
-            ui.add(
+            fields.push(ui.add(
                 egui::TextEdit::singleline(&mut self.l2_pinger_source_input)
                     .desired_width(140.0)
                     .hint_text("192.168.1.50 or 2001:db8::50"),
-            );
+            ));
             render_l2_input_indicator(ui, &self.l2_input_validation);
         });
 
         ui.horizontal(|ui| {
             ui.label("VLAN:");
-            ui.add(
+            fields.push(ui.add(
                 egui::TextEdit::singleline(&mut self.l2_pinger_vlan_input)
                     .desired_width(50.0)
                     .hint_text("none"),
-            );
+            ));
 
             ui.label("Target IP/mask:");
-            ui.add(
+            fields.push(ui.add(
                 egui::TextEdit::singleline(&mut self.l2_pinger_target_input)
                     .desired_width(150.0)
                     .hint_text("192.168.1.5/24 or 2001:db8::1/64"),
-            );
+            ));
 
             ui.label("Timeout (ms):");
-            ui.add(
+            fields.push(ui.add(
                 egui::TextEdit::singleline(&mut self.l2_pinger_timeout_input)
                     .desired_width(60.0)
                     .hint_text(DEFAULT_TIMEOUT_MS.to_string()),
-            );
+            ));
 
-            if ui.button("Add").clicked() {
+            let enter_pressed =
+                fields.iter().any(|f| f.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Add").clicked() || enter_pressed {
                 self.submit_l2_pinger();
             }
         });

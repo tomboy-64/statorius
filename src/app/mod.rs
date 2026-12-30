@@ -769,6 +769,25 @@ mod tests {
     }
 
     #[test]
+    fn enter_adds_an_l2_ping() {
+        let mut screen = Screen::new(test_app());
+        screen.click("L2 Ping");
+        // It also says what is missing.
+        screen.write(2, "10.0.0.2/24");
+        screen.press_enter();
+        assert!(screen.shows("Enter a valid source IP address"));
+        assert!(screen.l2_commands.try_recv().is_err() && screen.l2_pings.try_recv().is_err());
+
+        // In each of the fields: source, VLAN, target, timeout.
+        for (field, text) in ["10.0.0.1", "5", "10.0.0.2/24", "500"].into_iter().enumerate() {
+            screen.write(field, text);
+            screen.press_enter();
+            assert_eq!(screen.l2_commands.try_recv(), Ok(L2Command::Start), "{text}");
+            assert!(screen.l2_pings.try_recv().is_ok(), "{text}");
+        }
+    }
+
+    #[test]
     fn the_l2_checkbox_switches_l2_mode_off_and_on() {
         let mut t = test_app();
         t.app.l2_readiness = L2Readiness::NeedsElevation { detail: "asks once.".to_owned() };
