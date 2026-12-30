@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.0-rc13
+
+- L2 Ping: the same source and target can be pinged in several VLANs and with several methods side by side. Before, the new ping replaced the row without a word and kept its old times, so a VLAN without any answer could show a green average.
+- DNS tab: results say which name and type they answer, and make room as soon as something else is asked. Before, old results stayed below an error or a running trace, and unticking "+trace" hid the trace's result.
+- DNS tab: if no server answers a trace, the reasons for IPv4 and IPv6 are both given. Before, a computer without IPv6 only got to see the IPv6 error.
+- Names in the hosts file, such as `localhost`, can be pinged without a DNS server. Before, this failed with "No DNS servers selected".
+- Ping: a long URL no longer pushes "History" out of the window. The lists on the Ping and L2 Ping tabs can be scrolled sideways.
+- After Enter, the input field keeps the keyboard, so a typo can be corrected right away. The fields for saving and opening lists take the keyboard when they open.
+- Ping: while a hostname is being looked up, other targets can be entered. Before, a DNS server that didn't answer locked the field for up to 15 seconds.
+- Clearer messages: adding a DNS server without an address, a TCP ping without a port, and several targets that aren't all IP addresses. Errors go away once what they are about is changed.
+
 ## 0.9.0-rc12
 
 - L2 Ping: this computer's own address as source IP is no longer taken for a duplicate, which also kept the ping from being sent. The computer answers for its own address, for example when the router asks for it, or at a second interface in the same network, and that counted as another device. If another device has the address, it is still a duplicate.
