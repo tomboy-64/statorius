@@ -640,6 +640,18 @@ pub mod test_support {
             self.texts().iter().any(|(t, _)| t.contains(text))
         }
 
+        /// Whether exactly this text is shown with a line through it.
+        #[track_caller]
+        pub fn is_struck_out(&self, text: &str) -> bool {
+            let shapes = &self.0.output().shapes;
+            let mut found = shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape),
+                _ => None,
+            });
+            let shape = found.next().unwrap_or_else(|| panic!("no {text:?} in {:?}", self.texts()));
+            shape.galley.job.sections.iter().all(|s| s.format.strikethrough != egui::Stroke::NONE)
+        }
+
         /// The color of the first text that contains `text`.
         #[track_caller]
         pub fn color(&self, text: &str) -> egui::Color32 {

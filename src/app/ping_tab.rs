@@ -660,7 +660,11 @@ impl StatoriusApp {
                         .on_hover_text(format!("Defaults to {DEFAULT_UDP_PORT} (DNS) if left empty.")));
                 }
                 PingMethodChoice::Http => {
-                    let ssl = egui::Button::new("SSL").selected(self.ping_http_tls);
+                    let mut ssl = egui::RichText::new("SSL");
+                    if !self.ping_http_tls {
+                        ssl = ssl.strikethrough();
+                    }
+                    let ssl = egui::Button::new(ssl).selected(self.ping_http_tls);
                     let hover = "Use HTTPS and check the server's certificate. A bad certificate \
                                  is shown in yellow, the request is made regardless.";
                     if ui.add(ssl).on_hover_text(hover).clicked() {
@@ -1501,6 +1505,16 @@ mod tests {
         t.app.load_ping_targets("test-there-is-no-such-list");
         assert!(t.app.ping_list_io_message.unwrap().0);
         assert!(t.app.ping_list_loads.is_empty());
+    }
+
+    #[test]
+    fn ssl_is_struck_out_while_it_is_off() {
+        let mut screen = Screen::new(test_app());
+        screen.choose(0, "HTTP");
+        for on in [false, true, false] {
+            assert_eq!((screen.app.ping_http_tls, screen.is_struck_out("SSL")), (on, !on));
+            screen.click("SSL");
+        }
     }
 
     #[test]
