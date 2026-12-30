@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0-rc7
+
+- The L2 helper only works for the program that started it. Before, it didn't check whose socket or pipe it connected to: if the program ended while the password prompt was open, another user of the computer could have taken its place and sent L2 pings through the helper.
+- The L2 helper ends the connection if a request is longer than 64 KiB. Before, a request without an end could use up the memory.
+- Windows: Npcap is only loaded from the system directory. Before, if it wasn't in its usual place, Windows also searched the program's own folder and `PATH`, so another program could have put a `wpcap.dll` there that then ran as administrator.
+- `SECURITY.md` says how to report a vulnerability and what runs with elevated privileges. The README says where to put the standalone binary.
+- The release workflow uses fixed versions of its actions and only gives write access to the job that creates the release.
+
 ## 0.9.0-rc6
 
 - Hostnames with an underscore such as `my_nas` can be pinged. Before, they were refused with "Label contains invalid characters".
