@@ -124,7 +124,9 @@ pub enum L2DuplicateOutcome {
 type NeighborCache = HashMap<(Option<u16>, IpAddr), MacAddr>;
 
 /// Start the engine on its own blocking OS thread against the given
-/// (already-resolved) interface. Returns the channel to send jobs to, plus
+/// (already-resolved) interface. Returns the channel to send jobs to (without
+/// a limit, so that `l2_helper` never waits for the engine instead of reading
+/// what the GUI says), plus
 /// a one-shot that fires once the capture handle has either opened or
 /// definitively failed to - `l2_helper` waits for this to settle before
 /// doing anything else downstream (dispatching jobs, starting the DHCP
@@ -132,8 +134,8 @@ type NeighborCache = HashMap<(Option<u16>, IpAddr), MacAddr>;
 /// process's startup.
 pub fn spawn_engine(
     ctx: InterfaceContext,
-) -> (mpsc::Sender<L2Job>, oneshot::Receiver<Result<(), String>>) {
-    let (tx, rx) = mpsc::channel::<L2Job>(64);
+) -> (mpsc::UnboundedSender<L2Job>, oneshot::Receiver<Result<(), String>>) {
+    let (tx, rx) = mpsc::unbounded_channel::<L2Job>();
     let (ready_tx, ready_rx) = oneshot::channel();
     tokio::task::spawn_blocking(move || engine_loop(ctx, rx, ready_tx));
     (tx, ready_rx)
@@ -141,7 +143,7 @@ pub fn spawn_engine(
 
 fn engine_loop(
     mut ctx: InterfaceContext,
-    mut rx: mpsc::Receiver<L2Job>,
+    mut rx: mpsc::UnboundedReceiver<L2Job>,
     ready_tx: oneshot::Sender<Result<(), String>>,
 ) {
     let mut cap = match open_capture(&ctx) {
@@ -237,7 +239,7 @@ pub const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Tells the engine when the interface gets other addresses or gateways, for
 /// example in another network. Runs until the engine ends or this is aborted.
-pub async fn follow_network_changes(ctx: InterfaceContext, jobs: mpsc::Sender<L2Job>, interval: Duration) {
+pub async fn follow_network_changes(ctx: InterfaceContext, jobs: mpsc::UnboundedSender<L2Job>, interval: Duration) {
     let ctx = Arc::new(ctx);
     let mut known: Option<NetworkState> = None;
     loop {
@@ -257,7 +259,7 @@ pub async fn follow_network_changes(ctx: InterfaceContext, jobs: mpsc::Sender<L2
         if let Some((now, context)) = state {
             known = Some(now);
             if let Some(context) = context {
-                if jobs.send(L2Job::NetworkChanged(context)).await.is_err() {
+                if jobs.send(L2Job::NetworkChanged(context)).is_err() {
                     return;
                 }
             }
@@ -1374,7 +1376,7 @@ pub(super) mod veth_tests {
     async fn the_engine_learns_about_new_addresses_and_gateways() {
         let (old, new) = (network(12), network(13));
         let Some(cable) = Cable::new("n", &format!("{old}.1/24"), None) else { return };
-        let (tx, mut jobs) = mpsc::channel(4);
+        let (tx, mut jobs) = mpsc::unbounded_channel();
         let interval = Duration::from_millis(50);
         let following = tokio::spawn(follow_network_changes(cable.context(&format!("{old}.1")), tx, interval));
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1415,12 +1417,12 @@ pub(super) mod veth_tests {
             let (respond_to, outcome) = oneshot::channel();
             let (source_ip, target) = ("10.232.1.1".parse().unwrap(), "10.232.1.2".parse().unwrap());
             let job = L2Job::Ping { source_ip, target, prefix_len: 32, vlan: None, timeout: TIMEOUT, respond_to };
-            assert!(jobs.send(job).await.is_ok());
+            assert!(jobs.send(job).is_ok());
             outcome.await.unwrap()
         };
         let before = ping().await;
         assert!(matches!(&before, L2PingOutcome::Error(e) if e.contains("off-link")), "{before:?}");
-        assert!(jobs.send(L2Job::NetworkChanged(cable.context("10.232.1.1"))).await.is_ok());
+        assert!(jobs.send(L2Job::NetworkChanged(cable.context("10.232.1.1"))).is_ok());
         assert!(succeeded(ping().await));
     }
 

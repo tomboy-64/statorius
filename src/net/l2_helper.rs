@@ -103,7 +103,7 @@ async fn work_for_gui(endpoint: String) {
 async fn serve<R, W>(
     mut reader: l2_ipc::Receiver<R>,
     writer: Arc<Mutex<W>>,
-    job_tx: mpsc::Sender<L2Job>,
+    job_tx: mpsc::UnboundedSender<L2Job>,
     mut dhcp_rx: mpsc::UnboundedReceiver<Result<DhcpMessageWire, String>>,
 ) where
     R: AsyncRead + Unpin,
@@ -151,7 +151,7 @@ async fn serve<R, W>(
                     timeout: std::time::Duration::from_millis(timeout_ms as u64),
                     respond_to: tx,
                 };
-                if job_tx.send(job).await.is_err() {
+                if job_tx.send(job).is_err() {
                     let _ = send(
                         &writer,
                         &L2Message::PingResponse {
@@ -187,7 +187,7 @@ async fn serve<R, W>(
                     timeout: std::time::Duration::from_millis(timeout_ms as u64),
                     respond_to: tx,
                 };
-                if job_tx.send(job).await.is_err() {
+                if job_tx.send(job).is_err() {
                     let _ = send(
                         &writer,
                         &L2Message::ArpPingResponse {
@@ -221,7 +221,7 @@ async fn serve<R, W>(
                     timeout: std::time::Duration::from_millis(timeout_ms as u64),
                     respond_to: tx,
                 };
-                if job_tx.send(job).await.is_err() {
+                if job_tx.send(job).is_err() {
                     let _ = send(
                         &writer,
                         &L2Message::TimestampPingResponse {
@@ -251,7 +251,7 @@ async fn serve<R, W>(
                     timeout: std::time::Duration::from_millis(timeout_ms as u64),
                     respond_to: tx,
                 };
-                if job_tx.send(job).await.is_err() {
+                if job_tx.send(job).is_err() {
                     let _ = send(
                         &writer,
                         &L2Message::DuplicateCheckResponse {
@@ -328,7 +328,7 @@ pub(super) mod tests {
     async fn the_helper_idles_without_a_dhcp_sniffer() {
         let (gui, helper) = tokio::io::duplex(4096);
         let (read_half, write_half) = tokio::io::split(helper);
-        let (job_tx, _jobs) = mpsc::channel(1);
+        let (job_tx, _jobs) = mpsc::unbounded_channel();
         let (_, dhcp_rx) = mpsc::unbounded_channel(); // closed, as if it never started
         let serving = tokio::spawn(serve(
             l2_ipc::receiver(read_half),
