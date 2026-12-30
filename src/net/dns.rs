@@ -34,6 +34,7 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -307,8 +308,13 @@ async fn resolve_on(
     // so mix the addresses of different hosts.
     let mut failure: Option<NetError> = None;
     for candidate in names {
+        let answered = AtomicBool::new(false);
         let lookup = async |resolver: &Resolver<ScopedProvider>| {
-            let found = resolver.lookup_ip(candidate.clone()).await?;
+            let found = resolver.lookup_ip(candidate.clone()).await;
+            if !found.as_ref().is_err_and(no_answer) {
+                answered.store(true, Ordering::Relaxed);
+            }
+            let found = found?;
             Ok(found.iter().collect::<Vec<IpAddr>>())
         };
         match both_families(lookup(&ipv4), lookup(&ipv6)).await {
@@ -319,6 +325,11 @@ async fn resolve_on(
                     failure = Some(e);
                 }
             }
+        }
+        // Servers that are silent for both families, after all the retries,
+        // are so for the other names too.
+        if !answered.into_inner() {
+            break;
         }
     }
     Err(failure.map_or_else(|| without_address(name), |e| describe_failure(name, &e)))
@@ -393,6 +404,11 @@ fn no_records(error: &NetError) -> Option<ResponseCode> {
         NetError::Dns(DnsError::NoRecordsFound(none)) => Some(none.response_code),
         _ => None,
     }
+}
+
+/// Whether no server has said anything at all.
+fn no_answer(error: &NetError) -> bool {
+    matches!(error, NetError::Timeout | NetError::NoConnections | NetError::Io(_))
 }
 
 /// How much a failure says if the names tried fail for different reasons. That
@@ -764,5 +780,34 @@ pub(super) mod tests {
             let reason = resolve_on(port, name, &[LO], corp_search()).await.unwrap_err();
             assert!(reason.contains(want), "{reason}");
         }
+    }
+
+    /// All the retries for one name take 15 s.
+    #[tokio::test]
+    async fn a_silent_server_is_not_asked_for_every_completed_name() {
+        let port = super::super::dns_query::tests::serve_udp(|_| Vec::new()).await;
+        let started = std::time::Instant::now();
+        resolve_on(port, "www.example.com", &[LO], corp_search()).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    /// Some servers never answer queries for AAAA records, which must not keep
+    /// the completed names from being tried.
+    #[tokio::test]
+    async fn a_server_silent_for_one_family_is_asked_for_the_completed_names() {
+        let port = super::super::dns_query::tests::serve_udp(|q| {
+            let name = q.queries[0].name().to_ascii();
+            match (q.queries[0].query_type(), name.as_str()) {
+                (RecordType::A, "www.example.com.corp.example.") => {
+                    let answer = a(&name, [192, 0, 2, 1]);
+                    vec![reply(q, vec![answer]).to_vec().unwrap()]
+                }
+                (RecordType::A, _) => vec![reply(q, Vec::new()).to_vec().unwrap()],
+                _ => Vec::new(),
+            }
+        })
+        .await;
+        let found = resolve_on(port, "www.example.com", &[LO], corp_search()).await;
+        assert_eq!(found, Ok(vec!["192.0.2.1".parse().unwrap()]));
     }
 }
