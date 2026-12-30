@@ -33,8 +33,11 @@ export RUSTUP_TOOLCHAIN=stable
 
 pkgver() {
     cd "$srcdir/$_pkgname"
-    # Uses git tags if present (e.g., 0.6.1.r2.g1a2b3c4), otherwise falls back to revision count
-    git describe --long --tags 2>/dev/null | sed 's/\([^-]*-g\)/r\1/;s/-/./g;s/^v//' || \
+    # Uses git tags if present (e.g., 0.6.1.r2.g1a2b3c4), otherwise falls back to revision count.
+    # A pre-release is attached to its version (0.9.0rc1.r0.g1a2b3c4): with a
+    # dot in between, pacman takes 0.9.0.rc1 for newer than 0.9.0.r0.
+    git describe --long --tags 2>/dev/null | \
+        sed 's/^v//;s/-\([0-9]*\)-\(g[0-9a-f]*\)$/.r\1.\2/;s/-//g' | grep . || \
     printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
