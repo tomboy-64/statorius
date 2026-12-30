@@ -60,7 +60,8 @@ pub struct IcmpSocketBackend {
     client: IcmpClient,
     /// The interface of a link-local IPv6 target; ignored for IPv4.
     scope: u32,
-    /// The kernel chooses its own for unprivileged sockets.
+    /// For raw sockets. With unprivileged ones the kernel chooses the identifier,
+    /// and the socket the sequence numbers.
     ident: u16,
     /// Bytes of payload sent with every echo request - configurable (rather
     /// than fixed) so a target can be pinged with an oversized payload to
@@ -82,7 +83,7 @@ impl PingBackend for IcmpSocketBackend {
         let answer = match &self.client {
             #[cfg(target_os = "linux")]
             IcmpClient::Unprivileged(socket) => {
-                socket.ping(target, self.scope, seq, &payload, ICMP_TIMEOUT).await
+                socket.ping(target, self.scope, &payload, ICMP_TIMEOUT).await
             }
             IcmpClient::Raw(socket) => {
                 socket.ping(target, self.scope, self.ident, seq, &payload, ICMP_TIMEOUT).await
