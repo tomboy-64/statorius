@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0-rc9
+
+- Without a usable network interface, L2 mode says so at once. Before, it asked for administrator rights first and then failed.
+- Linux: closing the window while the password prompt is open closes the prompt too.
+- Windows: if Npcap refuses access although its settings say that everyone has it, the tabs and the tooltip of "L2 mode" announce that the next try asks for administrator rights. Before, the tooltip still said that it needs none.
+
 ## 0.9.0-rc8
 
 - L2 mode asks for administrator rights only when you start an L2 ping or the DHCP capture, and only if the system requires them. One request covers both. If it is declined or the helper stops, L2 mode is off, and there is no other request until you tick "L2 mode" again.
