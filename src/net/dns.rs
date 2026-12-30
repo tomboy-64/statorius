@@ -234,62 +234,120 @@ async fn resolve_on(
         return Err("No DNS servers selected".to_owned());
     }
 
+    if let Ok(ip) = name.parse() {
+        return Ok(vec![ip]);
+    }
+
     let mut name_servers: Vec<NameServerConfig> =
         servers.iter().map(|server| NameServerConfig::udp_and_tcp(server.ip)).collect();
     for connection in name_servers.iter_mut().flat_map(|server| &mut server.connections) {
         connection.port = port;
     }
-    let config = ResolverConfig::from_parts(search.domain, search.search, name_servers);
-
-    // One lookup for each family, as a single one for both only ends once both
-    // are answered.
-    let lookup = |strategy| {
+    let config = ResolverConfig::from_parts(None, Vec::new(), name_servers);
+    let resolver = |strategy| {
         let mut builder = Resolver::builder_with_config(config.clone(), ScopedProvider::new(servers));
         builder.options_mut().ip_strategy = strategy;
-        if let Some(ndots) = search.ndots {
-            builder.options_mut().ndots = ndots;
-        }
-        async move {
-            let resolver = builder.build().map_err(|e| format!("Failed to set up the resolver: {e}"))?;
-            let found = resolver.lookup_ip(name).await.map_err(|e| describe_failure(name, &e))?;
-            Ok(found.iter().collect::<Vec<IpAddr>>())
-        }
+        builder.build().map_err(|e| format!("Failed to set up the resolver: {e}"))
     };
-    let mut ipv4 = pin!(lookup(LookupIpStrategy::Ipv4Only));
-    let mut ipv6 = pin!(lookup(LookupIpStrategy::Ipv6Only));
+    // One lookup for each family, as a single one for both only ends once both
+    // are answered.
+    let ipv4 = resolver(LookupIpStrategy::Ipv4Only)?;
+    let ipv6 = resolver(LookupIpStrategy::Ipv6Only)?;
+
+    // The completed names are gone through here, for both families together:
+    // `hickory_resolver` would go on to the next name for each on its own, and
+    // so mix the addresses of different hosts.
+    let mut failure = without_address(name);
+    for candidate in names_to_try(name, &search)? {
+        let lookup = async |resolver: &Resolver<ScopedProvider>| {
+            let found = resolver.lookup_ip(candidate.clone()).await?;
+            Ok(found.iter().collect::<Vec<IpAddr>>())
+        };
+        match both_families(lookup(&ipv4), lookup(&ipv6)).await {
+            Ok(addresses) if !addresses.is_empty() => return Ok(addresses),
+            Ok(_) => failure = without_address(name),
+            Err(e) => failure = describe_failure(name, &e),
+        }
+    }
+    Err(failure)
+}
+
+/// `name` as it is and with the search domains, fully qualified, in the order
+/// of resolv.conf(5).
+fn names_to_try(name: &str, search: &SearchList) -> Result<Vec<Name>, String> {
+    let mut as_it_is =
+        Name::from_utf8(name).map_err(|e| format!("Could not resolve '{name}': {e}"))?;
+    if as_it_is.is_fqdn() {
+        return Ok(vec![as_it_is]);
+    }
+    let first = as_it_is.is_localhost()
+        || usize::from(as_it_is.num_labels()) > search.ndots.unwrap_or(1);
+    let mut names = Vec::new();
+    for domain in search.domain.iter().chain(&search.search) {
+        // Without those that get too long.
+        if let Ok(completed) = as_it_is.clone().append_domain(domain)
+            && !names.contains(&completed)
+        {
+            names.push(completed);
+        }
+    }
+    as_it_is.set_fqdn(true);
+    names.insert(if first { 0 } else { names.len() }, as_it_is);
+    Ok(names)
+}
+
+/// The different addresses that the two lookups for one name find together.
+async fn both_families(
+    ipv4: impl Future<Output = Result<Vec<IpAddr>, NetError>>,
+    ipv6: impl Future<Output = Result<Vec<IpAddr>, NetError>>,
+) -> Result<Vec<IpAddr>, NetError> {
+    let (mut ipv4, mut ipv6) = (pin!(ipv4), pin!(ipv6));
     let (first, second) = tokio::select! {
         first = &mut ipv4 => {
-            let second = other_family(first.is_ok(), ipv6).await;
+            let second = other_family(settled(&first), ipv6).await;
             (first, second)
         }
         first = &mut ipv6 => {
-            let second = other_family(first.is_ok(), ipv4).await;
+            let second = other_family(settled(&first), ipv4).await;
             (first, second)
         }
     };
-
-    let addrs = match (first, second) {
+    match (first, second) {
         // Many names have no IPv6 address, which says nothing about why there
         // is no IPv4 address either, and the other way round.
-        (Err(no_address), Some(Err(e))) if no_address == without_address(name) => return Err(e),
-        (Err(e), None | Some(Err(_))) => return Err(e),
+        (Err(e), Some(Err(other))) => {
+            Err(if no_records(&e) == Some(ResponseCode::NoError) { other } else { e })
+        }
+        (Err(e), None) => Err(e),
         (first, second) => {
             let mut seen = HashSet::new();
             let all = first.into_iter().chain(second.and_then(Result::ok)).flatten();
-            all.filter(|ip| seen.insert(*ip)).collect::<Vec<_>>()
+            Ok(all.filter(|ip| seen.insert(*ip)).collect())
         }
-    };
-    if addrs.is_empty() {
-        Err(format!("'{name}' resolved to no A/AAAA records"))
-    } else {
-        Ok(addrs)
     }
 }
 
-/// The result of the second lookup; `None` if it takes too long although there
-/// are addresses already.
-async fn other_family<T>(have_addresses: bool, lookup: impl Future<Output = T>) -> Option<T> {
-    if have_addresses {
+/// Whether there is little to expect from the other family: there are addresses
+/// already, or the name doesn't exist.
+fn settled(result: &Result<Vec<IpAddr>, NetError>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(e) => no_records(e) == Some(ResponseCode::NXDomain),
+    }
+}
+
+/// The response code, if the server answered that there are no such records.
+fn no_records(error: &NetError) -> Option<ResponseCode> {
+    match error {
+        NetError::Dns(DnsError::NoRecordsFound(none)) => Some(none.response_code),
+        _ => None,
+    }
+}
+
+/// The result of the second lookup; `None` if it takes too long although the
+/// first one has settled the matter.
+async fn other_family<T>(settled: bool, lookup: impl Future<Output = T>) -> Option<T> {
+    if settled {
         tokio::time::timeout(OTHER_FAMILY_WAIT, lookup).await.ok()
     } else {
         Some(lookup.await)
@@ -297,14 +355,10 @@ async fn other_family<T>(have_addresses: bool, lookup: impl Future<Output = T>) 
 }
 
 fn describe_failure(name: &str, error: &NetError) -> String {
-    let reason = match error {
-        NetError::Dns(DnsError::NoRecordsFound(none)) if none.response_code == ResponseCode::NXDomain => {
-            "the name does not exist".to_owned()
-        }
-        NetError::Dns(DnsError::NoRecordsFound(none)) if none.response_code == ResponseCode::NoError => {
-            return without_address(name);
-        }
-        other => other.to_string(),
+    let reason = match no_records(error) {
+        Some(ResponseCode::NXDomain) => "the name does not exist".to_owned(),
+        Some(ResponseCode::NoError) => return without_address(name),
+        _ => error.to_string(),
     };
     format!("Could not resolve '{name}': {reason}")
 }
@@ -319,6 +373,7 @@ pub(super) mod tests {
     use super::super::dns_query::tests::{a, reply, serve};
     use super::*;
     use hickory_resolver::proto::op::ResponseCode;
+    use hickory_resolver::proto::rr::{RData, Record};
     use std::net::Ipv4Addr;
 
     const LO: DnsServer = DnsServer { ip: IpAddr::V4(Ipv4Addr::LOCALHOST), scope: 0 };
@@ -484,6 +539,97 @@ pub(super) mod tests {
         for name in ["a-fails.a-slow.", "a-fails.aaaa-slow.", "aaaa-fails.a-slow.", "aaaa-fails.aaaa-slow."] {
             let error = resolve_on(port, name, &[LO], SearchList::default()).await.unwrap_err();
             assert!(error.to_lowercase().contains("server fail"), "{error}");
+        }
+    }
+
+    fn corp_search() -> SearchList {
+        SearchList { domain: None, search: vec![Name::from_ascii("corp.example.").unwrap()], ndots: Some(1) }
+    }
+
+    /// The name exists with an IPv4 address only; the wildcard of the
+    /// search domain has an IPv6 address, of another host.
+    #[tokio::test]
+    async fn a_name_that_exists_gets_no_address_of_the_search_domain() {
+        let port = serve([127, 0, 0, 1], 0, |q, _| {
+            let (name, ty) = (q.queries[0].name().to_ascii(), q.queries[0].query_type());
+            let mut m = reply(q, Vec::new());
+            if name == "www.example.com." && ty == RecordType::A {
+                m.answers = vec![a(&name, [192, 0, 2, 1])];
+            } else if name == "www.example.com.corp.example." && ty == RecordType::AAAA {
+                let data = RData::AAAA("2001:db8::bad".parse::<std::net::Ipv6Addr>().unwrap().into());
+                m.answers = vec![Record::from_rdata(Name::from_ascii(&name).unwrap(), 60, data)];
+            }
+            m
+        })
+        .await;
+        let found = resolve_on(port, "www.example.com", &[LO], corp_search()).await;
+        assert_eq!(found, Ok(vec!["192.0.2.1".parse().unwrap()]));
+    }
+
+    /// The same the other way round.
+    #[tokio::test]
+    async fn an_ipv6_only_name_gets_no_ipv4_address_of_another_host() {
+        let port = serve([127, 0, 0, 1], 0, |q, _| {
+            let (name, ty) = (q.queries[0].name().to_ascii(), q.queries[0].query_type());
+            let mut m = reply(q, Vec::new());
+            if name == "v6.example.com." && ty == RecordType::AAAA {
+                let data = RData::AAAA("2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().into());
+                m.answers = vec![Record::from_rdata(Name::from_ascii(&name).unwrap(), 60, data)];
+            } else if name == "v6.example.com.corp.example." && ty == RecordType::A {
+                m.answers = vec![a(&name, [192, 0, 2, 66])];
+            }
+            m
+        })
+        .await;
+        let found = resolve_on(port, "v6.example.com", &[LO], corp_search()).await;
+        assert_eq!(found, Ok(vec!["2001:db8::1".parse().unwrap()]));
+    }
+
+    #[test]
+    fn names_are_completed_in_the_order_of_resolv_conf() {
+        let names = |name: &str, ndots| {
+            let search = ["a.example.", "b.example."].map(|d| Name::from_ascii(d).unwrap()).into();
+            let list = SearchList { domain: Some(Name::from_ascii("a.example.").unwrap()), search, ndots };
+            names_to_try(name, &list).unwrap().iter().map(Name::to_ascii).collect::<Vec<_>>()
+        };
+        assert_eq!(names("nas", Some(1)), ["nas.a.example.", "nas.b.example.", "nas."]);
+        assert_eq!(names("nas.x", None), ["nas.x.", "nas.x.a.example.", "nas.x.b.example."]);
+        assert_eq!(names("nas.x", Some(2)), ["nas.x.a.example.", "nas.x.b.example.", "nas.x."]);
+        assert_eq!(names("nas.", Some(1)), ["nas."]);
+        assert_eq!(names("localhost", Some(1))[0], "localhost.");
+        assert_eq!(names_to_try("nas", &SearchList::default()).unwrap().len(), 1);
+    }
+
+    /// The first search domain doesn't know the name, and the server says
+    /// nothing about IPv6.
+    #[tokio::test]
+    async fn a_server_silent_about_ipv6_does_not_hold_up_the_search_domains() {
+        let port = super::super::dns_query::tests::serve_udp(|q| {
+            if q.queries[0].query_type() != RecordType::A {
+                return Vec::new();
+            }
+            let known = q.queries[0].name().to_ascii() == "nas.home.example.";
+            let mut m = reply(q, Vec::new());
+            if known {
+                m.answers = vec![a("nas.home.example.", [192, 0, 2, 7])];
+            } else {
+                m.metadata.response_code = ResponseCode::NXDomain;
+            }
+            vec![m.to_vec().unwrap()]
+        })
+        .await;
+        let search = ["office.example.", "home.example."].map(|d| Name::from_ascii(d).unwrap()).into();
+        let search = SearchList { domain: None, search, ndots: Some(1) };
+        let started = std::time::Instant::now();
+        assert_eq!(resolve_on(port, "nas", &[LO], search).await, Ok(vec!["192.0.2.7".parse().unwrap()]));
+        assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn an_address_is_its_own_answer() {
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            let found = resolve_on(1, ip, &[LO], SearchList::default()).await;
+            assert_eq!(found, Ok(vec![ip.parse().unwrap()]));
         }
     }
 }
