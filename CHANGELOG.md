@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0-rc2
+
+- ICMP pings on Linux: if a pinger is stopped and started again while its first ping is on its way, a late reply no longer counts for the new ping. Since 0.9.0-pre10, this could show a time that was too short.
+- Ping tab: a failed hostname lookup names the actual reason if the lookup fails for IPv4 and there is just no IPv6 address, or the other way round. Before, it could say that the name has no address.
+- Arch package: pacman takes a final version for newer than its release candidates. The version is now for example `0.9.0rc2.r0.g1a2b3c4`, which pacman takes for older than an installed `0.9.0.rc1.r0…` or `0.9.0.pre12.r0…`, so replacing one of these is reported as a downgrade once.
+- The release workflow also runs the tests of raw ICMP sockets and of the L2 helper as root on Linux. Before, those that need root were skipped there.
+
 ## 0.9.0-rc1
 
 - No changes to the program itself since 0.9.0-pre12.
