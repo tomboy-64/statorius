@@ -32,6 +32,16 @@ pub(super) enum L2InputValidation {
 }
 
 impl StatoriusApp {
+    /// Without L2 mode, what was found out about the source IP doesn't hold any
+    /// longer: it is checked again once L2 mode is back. Called once per frame,
+    /// with any tab open.
+    pub(super) fn forget_l2_input_validation_when_inactive(&mut self) {
+        if !matches!(self.l2_status.get(), L2Status::Active { .. }) {
+            self.l2_input_check_rx = None;
+            self.l2_input_validated_for.clear();
+        }
+    }
+
     /// Poll any in-flight validation check, and (re-)start one if the
     /// source-IP/VLAN fields have changed since the last check. Called once
     /// per frame, only while the L2 Ping tab's form is actually shown.
@@ -755,5 +765,24 @@ mod tests {
         };
         screen.click("X");
         assert!(matches!(screen.l2_pings.try_recv(), Ok(L2PingerCommand::Delete(k)) if k == key));
+    }
+
+    #[test]
+    fn the_source_light_is_checked_again_after_l2_mode_was_off() {
+        let mut t = test_app();
+        t.app.l2_status.set(L2Status::Active { detail: String::new() });
+        t.app.active_tab = super::super::ActiveTab::L2Ping;
+        t.app.l2_pinger_source_input = "192.168.1.50".to_owned();
+        let mut screen = Screen::new(t);
+        let Ok(L2JobRequest::CheckDuplicate { respond_to, .. }) = screen.l2_jobs.try_recv() else { panic!() };
+        respond_to.send(L2DuplicateOutcomeWire::Clear).unwrap();
+        screen.draw();
+        assert!(screen.app.l2_input_validation == L2InputValidation::Clear);
+        screen.app.l2_status.set(L2Status::Inactive);
+        screen.draw();
+        screen.app.l2_status.set(L2Status::Active { detail: String::new() });
+        screen.app.active_tab = super::super::ActiveTab::L2Ping;
+        screen.draw();
+        assert!(screen.l2_jobs.try_recv().is_ok(), "no new check after L2 mode was switched off and on");
     }
 }

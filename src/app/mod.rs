@@ -375,6 +375,7 @@ impl eframe::App for StatoriusApp {
         // Lookups go on while another tab is open.
         self.poll_dns_resolution();
         self.poll_ping_list_load();
+        self.forget_l2_input_validation_when_inactive();
 
         egui::CentralPanel::default().show(ui, |ui| {
             render_tab_bar(
