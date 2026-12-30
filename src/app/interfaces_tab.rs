@@ -402,4 +402,66 @@ mod tests {
         screen.click("Advanced");
         assert!(screen.shows("TX Speed:") && !screen.shows("RX Speed:"));
     }
+
+    /// Every interface in the tab has the gateways of its best default routes,
+    /// as listed by PowerShell. The workflow runs this a second time with
+    /// an IPv6 default route, which its runners don't have by themselves.
+    #[cfg(windows)]
+    #[test]
+    fn the_gateways_are_those_windows_reports() {
+        use std::collections::HashMap;
+        use std::net::IpAddr;
+
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(
+                "$ErrorActionPreference = 'Stop'; Get-NetRoute | \
+                 Where-Object { $_.DestinationPrefix -in '0.0.0.0/0', '::/0' } | \
+                 ForEach-Object { \"$($_.InterfaceIndex) $($_.RouteMetric) $($_.NextHop)\" }",
+            )
+            .output()
+            .unwrap();
+        let routes = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+        // The best gateways per interface and address family: several routes
+        // can have the same metric.
+        let mut expected: HashMap<(u32, bool), (u32, Vec<IpAddr>)> = HashMap::new();
+        for line in routes.lines().filter(|line| !line.trim().is_empty()) {
+            let columns: Vec<&str> = line.split_whitespace().collect();
+            let [index, metric, gateway] = columns[..] else { panic!("{line:?}") };
+            let (metric, gateway): (u32, IpAddr) = (metric.parse().unwrap(), gateway.parse().unwrap());
+            if gateway.is_unspecified() {
+                continue;
+            }
+            let best = expected.entry((index.parse().unwrap(), gateway.is_ipv6())).or_insert((metric, Vec::new()));
+            if metric < best.0 {
+                *best = (metric, Vec::new());
+            }
+            if metric == best.0 {
+                best.1.push(gateway);
+            }
+        }
+
+        let mut found = Vec::new();
+        for adapter in Adapter::list() {
+            let index = adapter.interface.index;
+            let gateways = [adapter.ipv4_gateway.map(IpAddr::V4), adapter.ipv6_gateway.map(IpAddr::V6)];
+            for (gateway, ipv6) in gateways.into_iter().zip([false, true]) {
+                let best = expected.get(&(index, ipv6)).map(|(_, best)| best.as_slice()).unwrap_or_default();
+                match gateway {
+                    Some(gateway) => assert!(best.contains(&gateway), "{index}: {gateway}, not in\n{routes}"),
+                    None => assert!(best.is_empty(), "{index}: no gateway (IPv6: {ipv6}), but\n{routes}"),
+                }
+                found.extend(gateway);
+            }
+        }
+        eprintln!("gateways: {found:?}");
+        if crate::net::on_windows_runner() {
+            assert!(found.iter().any(IpAddr::is_ipv4), "no IPv4 gateway in\n{routes}");
+        }
+        if std::env::var_os("STATORIUS_TEST_IPV6_GATEWAY").is_some() {
+            assert!(found.iter().any(IpAddr::is_ipv6), "no IPv6 gateway in\n{routes}");
+        }
+    }
 }
