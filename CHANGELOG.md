@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0-rc5
+
+- Arch package: it builds with makepkg's default settings again, with link-time optimisation left on. Since 0.9.0-pre3, linking failed with undefined `ring` symbols.
+- About tab: says that significant parts of the code stem from Claude.
+
 ## 0.9.0-rc4
 
 - Hostnames that are completed with search domains: all addresses come from the same name. Since 0.9.0-pre11, a name with only an IPv4 or only an IPv6 address could also get the address of another host, if a search domain has a wildcard entry.
