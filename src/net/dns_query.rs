@@ -134,7 +134,7 @@ pub struct TraceHop {
     pub server: IpAddr,
     pub server_label: Option<String>,
     pub elapsed: Duration,
-    pub result: Result<DnsAnswer, String>,
+    pub answer: DnsAnswer,
 }
 
 #[derive(Debug, Clone)]
@@ -345,7 +345,7 @@ async fn trace_from(
             server,
             server_label: label,
             elapsed,
-            result: Ok(to_dns_answer(&raw.message, raw.message_size, raw.retried_over_tcp)),
+            answer: to_dns_answer(&raw.message, raw.message_size, raw.retried_over_tcp),
         });
 
         // A real answer, or a terminal error (NXDOMAIN and friends), ends
@@ -952,7 +952,7 @@ pub(super) mod tests {
             ]
         );
         assert_eq!(trace.note, None);
-        assert_eq!(trace.hops[2].result.as_ref().unwrap().answers.len(), 1);
+        assert_eq!(trace.hops[2].answer.answers.len(), 1);
 
         // Without a server for the missing address, the trace says so.
         let trace = trace_from(&[("root", LO)], port, "example.com.", RecordType::A, false, &[]).await;
@@ -987,7 +987,7 @@ pub(super) mod tests {
         let run = async |fallback: &[DnsServer]| {
             let trace = trace_from(&[("root", LO)], port, "example.com.", RecordType::A, false, fallback).await;
             let last = trace.hops.last().unwrap();
-            (trace.hops.len(), last.server.to_string(), last.result.as_ref().unwrap().response_code.clone())
+            (trace.hops.len(), last.server.to_string(), last.answer.response_code.clone())
         };
         assert_eq!(run(&[resolver.into()]).await, (2, "127.0.0.4".to_owned(), "NOERROR".to_owned()));
         // If all of them refuse, that is the result.

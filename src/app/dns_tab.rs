@@ -590,12 +590,7 @@ fn render_trace_hop(ui: &mut egui::Ui, hop_number: usize, hop: &TraceHop) {
             ui.label(egui::RichText::new(server_text).strong());
             ui.label(format!("{:.0} ms", hop.elapsed.as_secs_f64() * 1000.0));
         });
-        match &hop.result {
-            Ok(answer) => render_dns_answer(ui, answer),
-            Err(e) => {
-                ui.colored_label(egui::Color32::RED, e);
-            }
-        }
+        render_dns_answer(ui, &hop.answer);
     });
 }
 
@@ -913,22 +908,22 @@ mod tests {
             panic!("no trace")
         };
         assert_eq!(name, "example.com");
-        let hop = |server: &str, label: Option<&str>, result| TraceHop {
+        let hop = |server: &str, label: Option<&str>, answer| TraceHop {
             server: server.parse().unwrap(),
             server_label: label.map(str::to_owned),
             elapsed: Duration::from_millis(5),
-            result,
+            answer,
         };
         let outcome = TraceOutcome {
             hops: vec![
-                hop("198.41.0.4", Some("a.root-servers.net"), Ok(answer("NOERROR", &[]))),
-                hop("192.0.2.1", None, Err("timed out".to_owned())),
+                hop("198.41.0.4", Some("a.root-servers.net"), answer("NOERROR", &[])),
+                hop("192.0.2.1", None, answer("NXDOMAIN", &[])),
             ],
             note: Some("no server left".to_owned()),
         };
         assert!(respond_to.send(outcome).is_ok());
         screen.draw();
-        for text in ["#1  a.root-servers.net (198.41.0.4)", "#2  192.0.2.1", "timed out", "no server left"] {
+        for text in ["#1  a.root-servers.net (198.41.0.4)", "#2  192.0.2.1", "status: NXDOMAIN", "no server left"] {
             assert!(screen.shows(text), "{text}: {:?}", screen.texts());
         }
     }

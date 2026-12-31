@@ -2,8 +2,8 @@
 //! `--l2-helper <endpoint>`, `main()` runs this instead of the GUI: connect
 //! back to the GUI over the local IPC endpoint, resolve the default
 //! interface, bring up the job engine and the passive DHCP sniffer on it
-//! (strictly in that order - see below), and then relay Ping/ArpPing/
-//! DuplicateCheck requests (and stream captured DHCP messages) until told
+//! (strictly in that order - see below), and then relay ping/
+//! duplicate check requests (and stream captured DHCP messages) until told
 //! to shut down.
 //!
 //! On Linux it first gives up everything `pkexec` gave it except raw network
@@ -251,20 +251,18 @@ where
     l2_ipc::send_message(&mut *guard, msg).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) mod tests {
     use super::*;
     use std::time::Duration;
 
     /// Processor time this thread has used.
-    #[cfg(target_os = "linux")]
     pub fn cpu_time() -> Duration {
         let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) }, 0);
         Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_helper_idles_without_a_dhcp_sniffer() {
         let (gui, helper) = tokio::io::duplex(4096);
@@ -286,7 +284,6 @@ pub(super) mod tests {
     }
 
     /// The sniffer on the old interface has already ended.
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_dhcp_capture_starts_again_with_the_engine() {
         use crate::net::dhcp_sniffer::tests::v6_frame;

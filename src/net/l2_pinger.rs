@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 
+use super::{interruptible_sleep, TargetHandle, STOP_POLL_INTERVAL};
 use super::history::History;
 use super::l2_ipc::{L2DuplicateOutcome, L2Neighbor, L2Ping, L2PingOutcome};
 pub use super::l2_ipc::L2PingMethod;
@@ -224,12 +224,6 @@ pub enum L2PingerCommand {
 }
 
 const ROUND_SLEEP: Duration = Duration::from_secs(1);
-const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-struct TargetHandle {
-    stop_flag: Arc<AtomicBool>,
-    task: JoinHandle<()>,
-}
 
 /// Dispatcher loop - structurally identical to `net::ping_worker`: one
 /// continuous-round task per (source, target) pairing, Start/Stop/Delete
@@ -430,18 +424,6 @@ async fn do_ping(job_tx: &mpsc::Sender<L2JobRequest>, ping: L2Ping) -> L2PingOut
         return L2PingOutcome::Error("L2 manager unavailable".to_owned());
     }
     rx.await.unwrap_or_else(|_| L2PingOutcome::Error("L2 manager dropped the request".to_owned()))
-}
-
-async fn interruptible_sleep(duration: Duration, stop_flag: &AtomicBool) {
-    let mut remaining = duration;
-    while remaining > Duration::ZERO {
-        if stop_flag.load(Ordering::Relaxed) {
-            return;
-        }
-        let step = remaining.min(STOP_POLL_INTERVAL);
-        tokio::time::sleep(step).await;
-        remaining = remaining.saturating_sub(step);
-    }
 }
 
 #[cfg(test)]

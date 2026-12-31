@@ -180,14 +180,6 @@ impl StatoriusApp {
                             });
                         }
 
-                        // --- Bond / Teaming Status ---
-                        /*
-                        ui.horizontal(|ui| {
-                            ui.strong("Bond Status:");
-                            ui.label(self.get_bond_status(&iface.name));
-                        });
-                        */
-
                         // --- Advanced Details Toggle ---
                         // Egui automatically scopes this ID to the parent header
                         let inner_open = interface_open_state(&mut self.interfaces_open, index).1;

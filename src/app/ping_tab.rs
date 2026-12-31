@@ -1164,7 +1164,7 @@ fn expand_cidr_v4(base: Ipv4Addr, prefix_len: u8) -> Result<Vec<IpAddr>, String>
     }
 
     let base_u32 = u32::from(base);
-    let mask: u32 = if host_bits >= 32 { 0 } else { !0u32 << host_bits };
+    let mask = !0u32 << host_bits;
     let network = base_u32 & mask;
     let broadcast = network | !mask;
 

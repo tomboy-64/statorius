@@ -240,12 +240,16 @@ pub fn load() -> Result<(), Error> {
 
 // --------------------------------------------------------------- devices
 
+// The probe that needs the flags doesn't exist on Windows.
+#[cfg(any(not(windows), test))]
 const PCAP_IF_LOOPBACK: c_uint = 0x1;
 const ERRBUF_SIZE: usize = 256;
 
+#[cfg(any(not(windows), test))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IfFlags(c_uint);
 
+#[cfg(any(not(windows), test))]
 impl IfFlags {
     pub fn is_loopback(&self) -> bool {
         self.0 & PCAP_IF_LOOPBACK != 0
@@ -260,9 +264,8 @@ pub struct Address {
 #[derive(Debug, Clone)]
 pub struct Device {
     pub name: String,
-    #[allow(dead_code)]
-    pub description: Option<String>,
     pub addresses: Vec<Address>,
+    #[cfg(any(not(windows), test))]
     pub flags: IfFlags,
 }
 
@@ -322,7 +325,6 @@ impl Device {
         while !cur.is_null() {
             let d = unsafe { &*cur };
             let name = unsafe { cstr_to_string(d.name) }.unwrap_or_default();
-            let description = unsafe { cstr_to_string(d.description) };
             let mut addresses = Vec::new();
             let mut a = d.addresses;
             while !a.is_null() {
@@ -334,8 +336,8 @@ impl Device {
             }
             out.push(Device {
                 name,
-                description,
                 addresses,
+                #[cfg(any(not(windows), test))]
                 flags: IfFlags(d.flags),
             });
             cur = d.next;

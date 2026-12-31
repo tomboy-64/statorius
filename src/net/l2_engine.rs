@@ -1028,7 +1028,6 @@ mod tests {
     fn the_name_decides_which_interface_is_opened() {
         let device = |name: &str, ipv4: &str| crate::pcap::Device {
             name: name.to_owned(),
-            description: None,
             addresses: vec![crate::pcap::Address { addr: ipv4.parse().unwrap() }],
             flags: Default::default(),
         };

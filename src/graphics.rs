@@ -624,8 +624,8 @@ pub struct GraphicsPanel {
     fallback_failed: Option<String>,
     /// What the system libraries of each backend looked like at startup.
     probes: Vec<(BackendChoice, LibraryProbe)>,
-    /// `(is_error, message)` for the last save/restart attempt.
-    message: Option<(bool, String)>,
+    /// Why the last attempt to save or restart failed.
+    error: Option<String>,
 }
 
 /// Whether a backend can be used on this machine, as far as known.
@@ -659,7 +659,7 @@ impl GraphicsPanel {
             restricted,
             fallback_failed,
             probes,
-            message: None,
+            error: None,
         }
     }
 
@@ -794,12 +794,12 @@ impl GraphicsPanel {
                 }
             }
             if let Some(picked) = picked {
-                self.message = match picked.save() {
+                self.error = match picked.save() {
                     Ok(()) => {
                         self.choice = picked;
                         None
                     }
-                    Err(e) => Some((true, format!("Could not save the setting: {e}"))),
+                    Err(e) => Some(format!("Could not save the setting: {e}")),
                 };
             }
             ui.weak(
@@ -813,19 +813,15 @@ impl GraphicsPanel {
                     ui.label("Takes effect after a restart.");
                     if ui.button("Restart now").clicked() {
                         if let Err(e) = restart(ui.ctx(), self.fallback_failed.is_some()) {
-                            self.message = Some((true, format!("Could not restart: {e}")));
+                            self.error = Some(format!("Could not restart: {e}"));
                         }
                     }
                 });
             }
         }
 
-        if let Some((is_error, message)) = &self.message {
-            if *is_error {
-                ui.colored_label(egui::Color32::LIGHT_RED, message);
-            } else {
-                ui.label(message);
-            }
+        if let Some(error) = &self.error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
 
         if let Some(info) = &self.info {
@@ -979,7 +975,7 @@ mod tests {
             restricted: false,
             fallback_failed: None,
             probes: vec![(BackendChoice::OpenGl, LibraryProbe::Missing(&["libtest.so"]))],
-            message: None,
+            error: None,
         };
         Screen::of(panel, |ui, panel| panel.ui(ui))
     }

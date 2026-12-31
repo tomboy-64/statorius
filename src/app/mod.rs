@@ -416,40 +416,17 @@ fn render_tab_bar(
     pingers_waiting: bool,
 ) {
     ui.horizontal(|ui| {
-        if ui
-            .selectable_label(*active_tab == ActiveTab::Ping, "Ping")
-            .clicked()
-        {
-            *active_tab = ActiveTab::Ping;
-        }
-
-        for (tab, label) in [(ActiveTab::L2Ping, "L2 Ping"), (ActiveTab::Dhcp, "DHCP")] {
+        for (tab, label) in [
+            (ActiveTab::Ping, "Ping"),
+            (ActiveTab::L2Ping, "L2 Ping"),
+            (ActiveTab::Dhcp, "DHCP"),
+            (ActiveTab::Interfaces, "Interfaces"),
+            (ActiveTab::Dns, "DNS"),
+            (ActiveTab::About, "About"),
+        ] {
             if ui.selectable_label(*active_tab == tab, label).clicked() {
                 *active_tab = tab;
             }
-        }
-
-        // Pure read-only enumeration, no privileges needed either way.
-        if ui
-            .selectable_label(*active_tab == ActiveTab::Interfaces, "Interfaces")
-            .clicked()
-        {
-            *active_tab = ActiveTab::Interfaces;
-        }
-
-        // Also just a local read (resolv.conf / the registry).
-        if ui
-            .selectable_label(*active_tab == ActiveTab::Dns, "DNS")
-            .clicked()
-        {
-            *active_tab = ActiveTab::Dns;
-        }
-
-        if ui
-            .selectable_label(*active_tab == ActiveTab::About, "About")
-            .clicked()
-        {
-            *active_tab = ActiveTab::About;
         }
 
         // Right-aligned in the remaining space of this same row - add the
