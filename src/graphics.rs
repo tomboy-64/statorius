@@ -747,7 +747,7 @@ impl GraphicsPanel {
         if !BackendChoice::selectable().is_empty() {
             ui.add_space(8.0);
             ui.label("Preferred backend:");
-            let mut changed = false;
+            let mut picked = None;
             let availability: Vec<(BackendChoice, Availability)> = BackendChoice::selectable()
                 .iter()
                 .map(|&c| (c, self.availability(c)))
@@ -768,8 +768,7 @@ impl GraphicsPanel {
                             response = response.on_hover_text(reason).on_disabled_hover_text(reason);
                         }
                         if response.clicked() && self.choice != candidate {
-                            self.choice = candidate;
-                            changed = true;
+                            picked = Some(candidate);
                         }
                     }
                 });
@@ -782,10 +781,14 @@ impl GraphicsPanel {
                     );
                 }
             }
-            if changed {
-                self.message = self.choice.save().err().map(|e| {
-                    (true, format!("Could not save the setting: {e}"))
-                });
+            if let Some(picked) = picked {
+                self.message = match picked.save() {
+                    Ok(()) => {
+                        self.choice = picked;
+                        None
+                    }
+                    Err(e) => Some((true, format!("Could not save the setting: {e}"))),
+                };
             }
             ui.weak(
                 "The preferred backend is tried first and the rest follow in the order \
@@ -918,7 +921,14 @@ mod tests {
         screen.click("Auto (Vulkan, then OpenGL)");
         assert!(!screen.shows("Restart now"));
         assert_eq!(BackendChoice::load(), BackendChoice::Auto);
-        let _ = std::fs::remove_dir_all(&dir);
+
+        // A restart wouldn't apply what couldn't be saved.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "a file in place of the directory").unwrap();
+        screen.click("OpenGL");
+        assert!(screen.shows("Could not save the setting:") && !screen.shows("Restart now"));
+        assert_eq!(screen.choice, BackendChoice::Auto);
+        std::fs::remove_file(&dir).unwrap();
     }
 
     /// The section of the About tab on a computer with an adapter for each of
