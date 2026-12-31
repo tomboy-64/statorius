@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0-rc14
+
+- Ping: ICMP pings with different payload sizes to the same target each have their own row, and the row says the size unless it is the default. Before, a new size kept the old times, so a target could show a green average although every large ping timed out.
+- L2 mode keeps working when its network interface disappears and comes back, for example with a dock or a USB adapter, and when another interface becomes the default one, within about 5 seconds and without another request for administrator rights. Before, every L2 ping failed and the DHCP capture stayed off until L2 mode was unticked and ticked again.
+- Large TCP sweeps no longer run out of open files. Before, from about 1000 silent targets on, hosts that answer could show "error", and the list of DNS servers was empty for a while.
+- Input fields keep the keyboard when a line appears above them: on the L2 Ping tab while L2 mode starts, for the name on the DNS tab, and for the file name when a list is saved or opened. Before, the rest of what was typed got lost.
+- Ping: without a network, ICMP pings say "network unreachable" like the other methods. Before, they only said "error".
+- Ping: opening a list looks up 16 hostnames at the same time. Before, it was one after the other, about 15 seconds for 60 names.
+
 ## 0.9.0-rc13
 
 - L2 Ping: the same source and target can be pinged in several VLANs and with several methods side by side. Before, the new ping replaced the row without a word and kept its old times, so a VLAN without any answer could show a green average.
