@@ -133,7 +133,13 @@ async fn run_gui() -> eframe::Result<()> {
         .expect("embedded app icon (ico/statorius-icon.png) is not a valid PNG");
 
     let mut options = eframe::NativeOptions::default();
-    options.viewport = options.viewport.with_icon(icon_data.clone());
+    options.viewport = options
+        .viewport
+        .with_icon(icon_data.clone())
+        // Wide enough for the lists with all their columns and buttons.
+        .with_inner_size([1000.0, 650.0])
+        // Below that, the buttons of the forms would be cut off.
+        .with_min_inner_size([640.0, 400.0]);
 
     // Windows and Linux: left to its own devices, wgpu's automatic backend
     // choice causes visible whole-window flicker on some machines (seen with
