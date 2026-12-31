@@ -1,5 +1,5 @@
 //! The default gateways of an interface, from the system's routing tables.
-//! `default-net` only finds IPv4 gateways, only those that answered an ARP
+//! `netdev` only finds IPv4 gateways, only those that answered an ARP
 //! request, and sends a packet to provoke one.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

@@ -139,7 +139,7 @@ pub fn own_macs() -> Vec<MacAddr> {
     macs.map(|mac| mac.octets().into()).collect()
 }
 
-fn context_of(iface: default_net::Interface) -> Result<InterfaceContext, String> {
+fn context_of(iface: netdev::Interface) -> Result<InterfaceContext, String> {
     let mac_bytes = iface
         .mac_addr
         .as_ref()
@@ -161,7 +161,7 @@ fn context_of(iface: default_net::Interface) -> Result<InterfaceContext, String>
 
     // IPv6 is best-effort: absence just means V6 pings will fail cleanly
     // later, not that the whole interface resolution fails.
-    let ipv6 = iface.ipv6.iter().map(|net| (net.addr, net.prefix_len)).collect();
+    let ipv6 = iface.ipv6.iter().map(|net| (net.addr(), net.prefix_len())).collect();
     let gateway = gateway::find_ipv4(&iface.name, iface.index);
     let ipv6_gateway = gateway::find_ipv6(&iface.name, iface.index);
 
@@ -169,8 +169,8 @@ fn context_of(iface: default_net::Interface) -> Result<InterfaceContext, String>
         name: iface.name,
         index: iface.index,
         mac,
-        ipv4: ipv4_net.addr,
-        prefix_len: ipv4_net.prefix_len,
+        ipv4: ipv4_net.addr(),
+        prefix_len: ipv4_net.prefix_len(),
         gateway,
         ipv6,
         ipv6_gateway,

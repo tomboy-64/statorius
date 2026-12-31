@@ -8,7 +8,7 @@ use crate::net::{gateway, interfaces};
 
 /// A network interface as the tab shows it.
 pub struct Adapter {
-    interface: default_net::Interface,
+    interface: netdev::Interface,
     ipv4_gateway: Option<Ipv4Addr>,
     ipv6_gateway: Option<Ipv6Addr>,
 }
@@ -19,7 +19,7 @@ impl Adapter {
         interfaces::list().into_iter().map(Self::new).collect()
     }
 
-    fn new(interface: default_net::Interface) -> Self {
+    fn new(interface: netdev::Interface) -> Self {
         Self {
             ipv4_gateway: gateway::find_ipv4(&interface.name, interface.index),
             ipv6_gateway: gateway::find_ipv6(&interface.name, interface.index),
@@ -150,7 +150,7 @@ impl StatoriusApp {
                                 ui.label("None");
                             } else {
                                 let v4_list: Vec<String> = iface.ipv4.iter()
-                                    .map(|ip| format!("{}/{}", ip.addr, ip.prefix_len))
+                                    .map(|ip| format!("{}/{}", ip.addr(), ip.prefix_len()))
                                     .collect();
                                 ui.label(v4_list.join(", "));
                             }
@@ -163,7 +163,7 @@ impl StatoriusApp {
                                 ui.label("None");
                             } else {
                                 let v6_list: Vec<String> = iface.ipv6.iter()
-                                    .map(|ip| format!("{}/{}", ip.addr, ip.prefix_len))
+                                    .map(|ip| format!("{}/{}", ip.addr(), ip.prefix_len()))
                                     .collect();
                                 ui.label(v6_list.join(", "));
                             }
@@ -288,14 +288,14 @@ mod tests {
     use super::*;
     use crate::app::ActiveTab;
     use crate::app::test_support::{Screen, test_app};
-    use default_net::Interface;
+    use netdev::Interface;
 
     fn interface(index: u32, name: &str, ipv4: Option<[u8; 4]>) -> Interface {
         let mut iface = Interface::dummy();
         iface.index = index;
         iface.name = name.to_owned();
-        iface.mac_addr = Some(default_net::mac::MacAddr::new(2, 0, 0, 0, 0, index as u8));
-        iface.ipv4 = ipv4.map(|ip| default_net::ip::Ipv4Net::new(ip.into(), 24)).into_iter().collect();
+        iface.mac_addr = Some(netdev::MacAddr::new(2, 0, 0, 0, 0, index as u8));
+        iface.ipv4 = ipv4.map(|ip| netdev::ipnet::Ipv4Net::new(ip.into(), 24).unwrap()).into_iter().collect();
         iface.transmit_speed = Some(2_500_000_000);
         iface
     }

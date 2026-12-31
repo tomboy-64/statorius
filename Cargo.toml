@@ -53,8 +53,9 @@ strip = true        # Automatically strips symbols from the binary
 eframe = "0.36.2" # GUI framework
 tokio = { version = "1.53.2", features = ["full"] } # Async runtime
 surge-ping = "0.9.1" # Async ICMP
-# Useful for retrieving local IPs
-default-net = "0.22.0"
+# Lists the network interfaces. Without its `gateway` feature, which asks the
+# network for the gateways; those come from src/net/gateway.rs.
+netdev = { version = "0.48.2", default-features = false }
 # Loads Npcap (wpcap.dll) / libpcap at runtime - see src/pcap.rs - and probes
 # the Vulkan/EGL loaders for the About tab and the startup error report - see
 # src/graphics.rs. Neither is linked at build time, so the executable starts

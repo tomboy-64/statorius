@@ -292,7 +292,7 @@ impl Follower {
     }
 
     /// Only a change is worth the full look with `resolve_interface`, for which
-    /// `default_net` sends packets on Windows.
+    /// `netdev` sends packets on Windows.
     fn look(&mut self) -> Option<Change> {
         let devices = crate::pcap::Device::list().ok()?;
         if let Some(name) = default_interface(&devices).filter(|name| self.default.as_ref() != Some(name)) {
@@ -367,10 +367,7 @@ fn current_index(_name: &str) -> Option<u32> {
 /// The name of the interface that `l2_frame::resolve_default_interface` would
 /// find, without sending packets.
 fn default_interface(devices: &[crate::pcap::Device]) -> Option<String> {
-    // Only looks up the route.
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("1.1.1.1:80").ok()?;
-    let address = socket.local_addr().ok()?.ip();
+    let address = super::interfaces::default_source().ok()?;
     let device = devices.iter().find(|device| device.addresses.iter().any(|a| a.addr == address))?;
     Some(device.name.strip_prefix(NPCAP_PREFIX).unwrap_or(&device.name).to_owned())
 }
@@ -399,8 +396,8 @@ pub(crate) fn open_capture(ctx: &InterfaceContext) -> Result<crate::pcap::Captur
 }
 
 /// The capture device of the interface. By name first: on Linux and macOS,
-/// `default-net` and `pcap` both report the plain one, e.g. "eth0". On
-/// Windows, `default-net` reports the bare adapter GUID ("{4D36E972-...}"),
+/// `netdev` and `pcap` both report the plain one, e.g. "eth0". On
+/// Windows, `netdev` reports the bare adapter GUID ("{4D36E972-...}"),
 /// and Npcap the same with a prefix ("\\Device\\NPF_{4D36E972-...}").
 ///
 /// The interface's IPv4 address is only the last resort, as several devices
