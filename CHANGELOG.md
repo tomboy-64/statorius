@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0-rc15
+
+- L2 Ping: the list shows the MAC address of each target, or of the gateway if the target is in another network. A change is highlighted, and "History" lists the earlier addresses with times until the ping is deleted or the program ends.
+- L2 Ping: a target that moves to another device is noticed within about 30 seconds even if the old device still answers. Before, the pings kept going to the old one.
+- L2 Ping: the light next to the source IP is checked again when L2 mode moves to another network. Before, it stayed green although the address was in use there.
+- The mouse wheel scrolls a list from anywhere next to it, too. Before, it did nothing to the right of the columns.
+- The window starts larger, so that all columns and buttons of the lists fit, and has a minimum size. Before, a narrow window hid buttons such as "Ping" and "Add".
+
 ## 0.9.0-rc14
 
 - Ping: ICMP pings with different payload sizes to the same target each have their own row, and the row says the size unless it is the default. Before, a new size kept the old times, so a target could show a green average although every large ping timed out.
