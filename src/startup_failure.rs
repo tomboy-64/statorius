@@ -18,23 +18,46 @@ use crate::graphics::{self, BackendChoice};
 enum FailureKind {
     Graphics,
     WindowSystem,
+    /// There is no window system to talk to.
+    NoDisplay,
     Other,
 }
 
 fn kind_of(error: &eframe::Error) -> FailureKind {
     match error {
         eframe::Error::Wgpu(_) => FailureKind::Graphics,
-        eframe::Error::Winit(_) | eframe::Error::WinitEventLoop(_) => FailureKind::WindowSystem,
+        eframe::Error::Winit(_) | eframe::Error::WinitEventLoop(_) if has_display() => FailureKind::WindowSystem,
+        eframe::Error::Winit(_) | eframe::Error::WinitEventLoop(_) => FailureKind::NoDisplay,
         _ => FailureKind::Other,
     }
 }
 
-/// The text shown to the user (dialog and log).
-fn report_text(error: &str, kind: FailureKind, library_report: &str, log: Option<&str>) -> String {
+/// Whether this is a graphical session, judged by the variables that winit
+/// goes by.
+fn has_display() -> bool {
+    let is_set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    cfg!(not(target_os = "linux")) || ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"].into_iter().any(is_set)
+}
+
+/// The text shown to the user (dialog and log). `users_backend` is what the
+/// user set `WGPU_BACKEND` to.
+fn report_text(
+    error: &str,
+    kind: FailureKind,
+    users_backend: Option<&str>,
+    library_report: &str,
+    log: Option<&str>,
+) -> String {
     let mut text = format!("Statorius could not open its window.\n\n{error}\n");
     match kind {
         FailureKind::Graphics => {
             text.push_str("\nNo usable graphics backend was found.\n");
+            if let Some(backend) = users_backend {
+                text.push_str(&format!(
+                    "\nThe environment variable WGPU_BACKEND is set to \"{backend}\", so nothing else \
+                     was tried. Unset it to let Statorius choose.\n"
+                ));
+            }
             if !library_report.is_empty() {
                 text.push('\n');
                 text.push_str(library_report);
@@ -50,6 +73,10 @@ fn report_text(error: &str, kind: FailureKind, library_report: &str, log: Option
                 );
             }
         }
+        FailureKind::NoDisplay => text.push_str(
+            "\nThere is no graphical session: neither WAYLAND_DISPLAY nor DISPLAY is set. Start \
+             Statorius from a desktop, or connect with X11 forwarding (ssh -X).\n",
+        ),
         FailureKind::Other => {}
     }
     if let Some(log) = log {
@@ -78,7 +105,9 @@ pub fn handle(error: &eframe::Error, choice: BackendChoice) -> ! {
         String::new()
     };
     let log_text = log_path.as_ref().map(|p| p.display().to_string());
-    let text = report_text(&error.to_string(), kind, &library_report, log_text.as_deref());
+    let users_backend = graphics::users_backend();
+    let text =
+        report_text(&error.to_string(), kind, users_backend.as_deref(), &library_report, log_text.as_deref());
 
     if let Some(path) = &log_path {
         if let Some(dir) = path.parent() {
@@ -129,6 +158,7 @@ mod tests {
         let text = report_text(
             "Wgpu(NoSuitableAdapterFound)",
             FailureKind::Graphics,
+            None,
             "Vulkan: libvulkan.so.1 not found. Install the Vulkan loader.",
             Some("/home/u/.config/statorius/startup-error.log"),
         );
@@ -136,11 +166,24 @@ mod tests {
         assert!(text.contains("No usable graphics backend"));
         assert!(text.contains("libvulkan.so.1 not found"));
         assert!(text.contains("startup-error.log"));
+        assert!(!text.contains("WGPU_BACKEND"));
+    }
+
+    #[test]
+    fn a_backend_set_by_the_user_is_named() {
+        let text = report_text("boom", FailureKind::Graphics, Some("vulcan"), "", None);
+        assert!(text.contains("WGPU_BACKEND is set to \"vulcan\""), "{text}");
+    }
+
+    #[test]
+    fn a_missing_graphical_session_is_not_blamed_on_libraries() {
+        let text = report_text("boom", FailureKind::NoDisplay, None, "", None);
+        assert!(text.contains("no graphical session") && !text.contains("Install"), "{text}");
     }
 
     #[test]
     fn other_failures_get_no_graphics_hint() {
-        let text = report_text("boom", FailureKind::Other, "", None);
+        let text = report_text("boom", FailureKind::Other, None, "", None);
         assert!(text.contains("boom"));
         assert!(!text.contains("graphics backend"));
     }

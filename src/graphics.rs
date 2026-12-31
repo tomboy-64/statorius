@@ -399,6 +399,14 @@ pub fn relaunch_with(next: GpuApi, failed: &[GpuApi]) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// `WGPU_BACKEND` if the user set it, not the fallback.
+pub fn users_backend() -> Option<String> {
+    if std::env::var_os(FALLBACK_ENV).is_some() {
+        return None;
+    }
+    std::env::var_os("WGPU_BACKEND").map(|value| value.to_string_lossy().into_owned())
+}
+
 // ---------------------------------------------------- library probing
 
 /// Result of looking for the system library a backend needs.
