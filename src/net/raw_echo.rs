@@ -1,6 +1,5 @@
-//! ICMP pings over a raw socket, or what `surge_ping` opens where there are
-//! none. Used on Windows, and on Linux if the system doesn't allow the sockets
-//! of `echo_socket` - see `net::IcmpClients`.
+//! ICMP pings over a raw socket. Used on Windows, and on Linux if the system
+//! doesn't allow the sockets of `echo_socket` - see `net::IcmpClients`.
 //!
 //! `surge_ping` opens the socket and decodes the packets. Its own `Client`
 //! isn't used, because it takes a redirect for the answer to a ping, and only
@@ -64,11 +63,18 @@ impl RawEchoSocket {
     /// Fails if the system doesn't allow such sockets. Needs a tokio runtime.
     pub fn open(ipv6: bool) -> io::Result<Self> {
         let mut config = Config::builder().kind(if ipv6 { ICMP::V6 } else { ICMP::V4 });
+        const SOCK_RAW: i32 = 3;
         if cfg!(target_os = "linux") {
-            const SOCK_RAW: i32 = 3;
             config = config.sock_type_hint(SOCK_RAW.into());
         }
         let socket = AsyncSocket::new(&config.build())?;
+        // Where the system refuses a raw socket, surge-ping opens a ping socket
+        // instead. The kernel puts its own identifier into the requests of
+        // those, so no answer would be recognized.
+        #[cfg(target_os = "linux")]
+        if i32::from(socket.get_type()) != SOCK_RAW {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         let waiting = Waiting::default();
         let sent = Arc::new(Notify::new());
         let reader = tokio::spawn(read_answers(socket.clone(), waiting.clone(), sent.clone()));
