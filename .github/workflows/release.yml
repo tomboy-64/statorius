@@ -135,21 +135,18 @@ jobs:
           }
           exit $result
 
+  # Only compiles. The packages are made from these binaries in the next stage.
   build:
-    name: Build on ${{ matrix.os }}
+    name: Build ${{ matrix.binary }}
     needs: [determine_version, test]
     runs-on: ${{ matrix.os }}
-
-    # Run two jobs in parallel: one on Linux, one on Windows
     strategy:
       matrix:
         include:
           - os: ubuntu-latest
-            artifact_name: statorius-linux-amd64
-            binary_name: statorius
+            binary: statorius-linux-amd64
           - os: windows-latest
-            artifact_name: statorius-windows-amd64.exe
-            binary_name: statorius.exe
+            binary: statorius-windows-amd64.exe
 
     steps:
       - name: Checkout Source Code
@@ -168,96 +165,189 @@ jobs:
       # Npcap/libpcap are loaded at runtime (src/pcap.rs): neither the Npcap
       # SDK nor libpcap-dev is needed to build.
 
+      # Every file of a GitHub release needs a name of its own, so the binary
+      # is named after its platform.
       - name: Build Release Binary
-        run: cargo build --release --locked
-
-      # Version, description, dependencies and file layout come from
-      # [package.metadata.deb] in Cargo.toml (the version is Cargo.toml's
-      # own), so there is nothing to update here per release.
-      - name: Build .deb Package (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          cargo install cargo-deb --locked
-          cargo deb --no-build
-
-      - name: Build MSI Installer (Windows)
-        if: runner.os == 'Windows'
         shell: bash
-        # An MSI version is purely numeric. cargo-wix maps 0.9.0-1 to 0.9.0.1
-        # but refuses 0.9.0-pre1, so a pre-release is reduced to its number.
+        env:
+          BINARY: ${{ matrix.binary }}
+          SUFFIX: ${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           set -euo pipefail
-          cargo install cargo-wix --locked
-          VERSION="${{ needs.determine_version.outputs.version }}"
-          if [[ "$VERSION" == *-* ]]; then
-            NUMBER="${VERSION##*[!0-9]}"
-            cargo wix --nocapture --install-version "${VERSION%%-*}-$((10#${NUMBER:-0}))"
-          else
-            cargo wix --nocapture
-          fi
+          cargo build --release --locked
+          mkdir dist
+          cp "target/release/statorius$SUFFIX" "dist/$BINARY"
 
-      # Upload the finished pure .exe binary as an artifact
       - name: Upload Binary Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.artifact_name }}
-          path: target/release/${{ matrix.binary_name }}
+          name: ${{ matrix.binary }}
+          path: dist/${{ matrix.binary }}
+          if-no-files-found: error
 
-      - name: Upload .deb Artifact (Linux)
-        if: runner.os == 'Linux'
+  # One stage for all packages. It starts once every build above has finished,
+  # and compiles nothing of Statorius itself.
+  package:
+    name: Package ${{ matrix.artifact }}
+    needs: [determine_version, build]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # One package failing shouldn't hide whether the others work.
+      fail-fast: false
+      matrix:
+        include:
+          - kind: arch
+            os: ubuntu-latest
+            artifact: statorius-arch-pkgbuild
+          - kind: deb
+            os: ubuntu-latest
+            artifact: statorius-debian-amd64
+            binary: statorius-linux-amd64
+          - kind: windows
+            os: windows-latest
+            artifact: statorius-windows-installer-amd64
+            binary: statorius-windows-amd64.exe
+            target: x86_64-pc-windows-msvc
+            setup_name: amd64
+            setup_architectures: x64compatible
+    env:
+      VERSION: ${{ needs.determine_version.outputs.version }}
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The packages contain the icons.
+          lfs: ${{ matrix.kind != 'arch' }}
+          # `git describe` below needs the tags.
+          fetch-depth: 0
+
+      - name: Download Binary
+        if: matrix.binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.binary }}
+          path: dist
+
+      - name: Install Rust Toolchain
+        if: matrix.kind != 'arch'
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+        shell: bash
+
+      # The PKGBUILD of this release builds the tagged commit rather than the
+      # newest one. Its version contains the commit and comes from its own
+      # pkgver(), so it is the one makepkg arrives at. Git verifies what it
+      # fetches, so the checksum stays 'SKIP'.
+      - name: Create PKGBUILD (Arch)
+        if: matrix.kind == 'arch'
+        run: |
+          set -euo pipefail
+          COMMIT=$(git rev-parse HEAD)
+          srcdir=$(mktemp -d)
+          ln -s "$PWD" "$srcdir/statorius"
+          PKGVER=$(source arch/PKGBUILD && pkgver)
+          echo "Commit: $COMMIT, pkgver: $PKGVER"
+          if [[ "$PKGVER" != "${VERSION//-/}".r0.g* ]]; then
+            echo "::error::pkgver() gives $PKGVER, which isn't version $VERSION at its tag."
+            exit 1
+          fi
+
+          mkdir -p out
+          sed -e "s/^pkgver=.*/pkgver=$PKGVER/" \
+              -e "/^source=/s|\.git\"|.git#commit=$COMMIT\"|" \
+              arch/PKGBUILD > out/PKGBUILD
+          grep -qx "pkgver=$PKGVER" out/PKGBUILD
+          grep -q "^source=.*#commit=$COMMIT\"" out/PKGBUILD
+          bash -n out/PKGBUILD
+          cat out/PKGBUILD
+
+      # Version, description, dependencies and file layout come from
+      # [package.metadata.deb] in Cargo.toml (the version is Cargo.toml's
+      # own), so there is nothing to update here per release. An artifact
+      # doesn't keep the executable bit.
+      - name: Build .deb Package (Linux)
+        if: matrix.kind == 'deb'
+        env:
+          BINARY: ${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/release out
+          install -m755 "dist/$BINARY" target/release/statorius
+          cargo install cargo-deb --locked
+          cargo deb --no-build --output out/
+
+      # An MSI version is purely numeric. cargo-wix maps 0.9.0-1 to 0.9.0.1
+      # but refuses 0.9.0-pre1, so a pre-release is reduced to its number.
+      - name: Build MSI Installer (Windows)
+        if: matrix.kind == 'windows'
+        shell: bash
+        env:
+          BINARY: ${{ matrix.binary }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p "target/$TARGET/release" out
+          cp "dist/$BINARY" "target/$TARGET/release/statorius.exe"
+          cargo install cargo-wix --locked
+          NUMBER=0
+          INSTALL_VERSION=()
+          if [[ "$VERSION" == *-* ]]; then
+            NUMBER="${VERSION##*[!0-9]}"
+            NUMBER="$((10#${NUMBER:-0}))"
+            INSTALL_VERSION=(--install-version "${VERSION%%-*}-$NUMBER")
+          fi
+          cargo wix --no-build --nocapture --target "$TARGET" --output out/ "${INSTALL_VERSION[@]}"
+          echo "NUMERIC_VERSION=${VERSION%%-*}.$NUMBER" >> "$GITHUB_ENV"
+
+      # The runner image comes with Inno Setup. PowerShell, because Git Bash
+      # would turn the options into paths.
+      - name: Build .exe Installer (Windows)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        env:
+          SETUP_NAME: ${{ matrix.setup_name }}
+          ARCHITECTURES: ${{ matrix.setup_architectures }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = @(Get-ChildItem out -Filter *.msi)
+          if ($msi.Count -ne 1) { throw "Expected one .msi, found $($msi.Count)" }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
+            "/DAppVersion=$env:VERSION" `
+            "/DNumericVersion=$env:NUMERIC_VERSION" `
+            "/DMsiFile=$($msi[0].FullName)" `
+            "/DArchitectures=$env:ARCHITECTURES" `
+            "/O$PWD\out" `
+            "/Fstatorius-$env:VERSION-setup-$env:SETUP_NAME" `
+            wix\setup.iss
+          exit $LASTEXITCODE
+
+      - name: Upload Package Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: statorius-debian-package
-          path: target/debian/*.deb
+          name: ${{ matrix.artifact }}
+          path: out/*
+          if-no-files-found: error
 
-      - name: Upload MSI Artifact (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: statorius-windows-installer
-          path: target/wix/*.msi
-
-  # Once both builds finish, create a GitHub Release and attach the binaries.
-  # Final versions only: a pre-release always has a hyphen (0.9.0-pre1,
-  # 0.9.0-rc1), as Cargo accepts no other spelling and the tag has to match
-  # Cargo.toml.
+  # Once all packages are there, create a GitHub Release with them and the
+  # plain binaries. Final versions only: a pre-release always has a hyphen
+  # (0.9.0-pre1, 0.9.0-rc1), as Cargo accepts no other spelling and the tag has
+  # to match Cargo.toml.
   create_release:
     name: Create GitHub Release
-    needs: [determine_version, build]
+    needs: [determine_version, package]
     if: ${{ !contains(needs.determine_version.outputs.version, '-') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Checkout Source Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
       - name: Download all artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
 
-      # Applies the already-validated version into arch/PKGBUILD's text, and has
-      # it build this release rather than the newest commit. Git verifies what
-      # it fetches, so the checksum stays 'SKIP'.
-      - name: Pin arch/PKGBUILD to this release
-        run: |
-          set -euo pipefail
-          CARGO_VERSION="${{ needs.determine_version.outputs.version }}"
-
-          sed -i "s/^pkgver=.*/pkgver=${CARGO_VERSION}/" arch/PKGBUILD
-          sed -i "/^source=/s|\.git\"|.git#tag=${GITHUB_REF_NAME}\"|" arch/PKGBUILD
-          grep -q "#tag=${GITHUB_REF_NAME}\"" arch/PKGBUILD
-
-          cat arch/PKGBUILD
-
       - name: Create Release
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
-          files: |
-            artifacts/statorius-linux-amd64/*
-            artifacts/statorius-windows-amd64.exe/*
-            artifacts/statorius-windows-installer/*
-            artifacts/statorius-debian-package/*
-            arch/PKGBUILD
+          files: artifacts/*/*
+          fail_on_unmatched_files: true
           generate_release_notes: true

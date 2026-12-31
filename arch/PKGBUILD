@@ -24,7 +24,8 @@ makedepends=('rust' 'cargo' 'git' 'git-lfs')
 provides=("${_pkgname}")
 conflicts=("${_pkgname}")
 
-# The release workflow adds the tag of the release (`#tag=v1.0.0`).
+# The release workflow adds the commit of the release (`#commit=...`) and sets
+# pkgver to what pkgver() below gives for it.
 source=("${_pkgname}::git+https://github.com/tomboy-64/${_pkgname}.git")
 
 sha256sums=('SKIP')

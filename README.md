@@ -54,6 +54,10 @@ cargo build --release
 cargo deb --no-build   # -> target/debian/statorius_<version>-1_amd64.deb
 ```
 
+Arch Linux: `arch/PKGBUILD` builds the newest commit with `makepkg`; the `PKGBUILD` of a release builds exactly that release's commit.
+
+The release workflow also makes two Windows installers, an `.msi` and an `.exe` that shows the license and installs the same `.msi`.
+
 Cross-compiling for Windows from Linux: see [cross_compile_for_windows.md](cross_compile_for_windows.md).
 
 ## Security
