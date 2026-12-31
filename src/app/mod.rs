@@ -246,8 +246,8 @@ pub struct StatoriusApp {
     /// Result of the last target-list save/load attempt, shown the same
     /// way `dns_io_message` is - `(is_error, message)`.
     ping_list_io_message: Option<(bool, String)>,
-    /// The `.ips` files being loaded: the first one is draining its queue of
-    /// hostnames still needing DNS resolution, the others wait for it - see
+    /// The `.ips` files being loaded: the first one's hostnames are
+    /// being looked up, the others wait for it - see
     /// `ping_tab::poll_ping_list_load`.
     ping_list_loads: std::collections::VecDeque<PingListLoadState>,
     /// Set once a `.ips` load finishes with at least one entry that was

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -47,31 +47,40 @@ const NATIVE_NEWLINE: &str = "\r\n";
 #[cfg(not(windows))]
 const NATIVE_NEWLINE: &str = "\n";
 
+/// How many hostnames of a list are looked up at the same time. That's as many
+/// commands as the DNS worker's channel takes.
+const MAX_LIST_LOOKUPS: usize = 16;
+
 /// Progress of an in-flight `.ips` file load. Entries that already parse as
 /// literal IPs are resolved immediately - no DNS round trip needed at all -
-/// while anything else is queued here and resolved one hostname at a time
-/// against the same DNS servers the Ping tab's own single-hostname lookups
-/// use. There's only ever one request in flight per
-/// load, so a whole file of hostnames drains sequentially rather
-/// than fanning out in parallel.
+/// while anything else is resolved, `MAX_LIST_LOOKUPS` at a time, against the
+/// same DNS servers the Ping tab's own single-hostname lookups use.
 pub(super) struct PingListLoadState {
     /// For the final summary message and the error window's title.
     path: PathBuf,
-    /// Hostnames still waiting their turn.
-    queue: VecDeque<String>,
-    /// The one lookup currently running, if any, plus which hostname it's
-    /// for - needed to attribute the reply, and to name it on failure.
-    in_flight: Option<(String, oneshot::Receiver<Result<Vec<IpAddr>, String>>)>,
-    /// Every address collected so far: literal IPs read straight from the
-    /// file (no label), plus whatever the queue has resolved as it drains
-    /// (labelled with the hostname they came from).
-    resolved: Vec<(IpAddr, u32, Option<String>)>,
-    /// `"<entry>: <reason>"` for every line that was neither a valid IP nor
-    /// a hostname that resolved. The reason is always the resolver's own
-    /// error message (or the specific local failure, e.g. a full send
-    /// queue) - never invented here, per the request that these be
-    /// accurate rather than generic.
+    /// Every hostname of the file, in its order.
+    lookups: Vec<(String, ListLookup)>,
+    /// The literal IPs read straight from the file, with their scope.
+    literals: Vec<(IpAddr, u32)>,
+    /// `"<entry>: <reason>"` for every line that was meant as an IP but isn't
+    /// a valid one.
     errors: Vec<String>,
+}
+
+enum ListLookup {
+    Waiting,
+    Running(oneshot::Receiver<Result<Vec<IpAddr>, String>>),
+    /// The addresses, or the resolver's own error message (or the specific
+    /// local failure) - never invented here, per the request that these be
+    /// accurate rather than generic.
+    Done(Result<Vec<IpAddr>, String>),
+}
+
+impl PingListLoadState {
+    /// How many hostnames have no result yet.
+    fn left(&self) -> usize {
+        self.lookups.iter().filter(|(_, lookup)| !matches!(lookup, ListLookup::Done(_))).count()
+    }
 }
 
 /// A hostname from the target box that is being looked up, with the method and
@@ -435,7 +444,7 @@ impl StatoriusApp {
     /// is, and everything else is queued to be resolved as a hostname (both
     /// A and AAAA - see `net::dns::resolve`) by `poll_ping_list_load` over
     /// the following frames. Nothing is actually started as a ping target
-    /// yet - that only happens once the whole file has finished draining,
+    /// yet - that only happens once every hostname has its result,
     /// so a file of several hostnames doesn't start pinging some of them
     /// noticeably before others.
     fn load_ping_targets(&mut self, filename: &str) {
@@ -448,8 +457,8 @@ impl StatoriusApp {
             }
         };
 
-        let mut resolved = Vec::new();
-        let mut queue = VecDeque::new();
+        let mut literals = Vec::new();
+        let mut lookups = Vec::new();
         let mut errors = Vec::new();
         for line in contents.lines() {
             let line = line.trim();
@@ -457,9 +466,9 @@ impl StatoriusApp {
                 continue;
             }
             match scope::parse_literal(line) {
-                Some(Ok((ip, scope))) => resolved.push((ip, scope, None)),
+                Some(Ok((ip, scope))) => literals.push((ip, scope)),
                 Some(Err(reason)) => errors.push(format!("{line}: {reason}")),
-                None => queue.push_back(line.to_owned()),
+                None => lookups.push((line.to_owned(), ListLookup::Waiting)),
             }
         }
 
@@ -467,85 +476,67 @@ impl StatoriusApp {
         self.ping_list_io_message = None;
         self.ping_list_loads.push_back(PingListLoadState {
             path,
-            queue,
-            in_flight: None,
-            resolved,
+            lookups,
+            literals,
             errors,
         });
     }
 
     /// Drives an in-progress `.ips` load, one step per frame (a list opened
-    /// meanwhile waits until this one is done): checks the
-    /// current lookup (if any) for a reply, starts the next queued
-    /// hostname's lookup once the previous one is done, and - once both the
-    /// queue and any in-flight lookup are empty - finalizes the batch:
-    /// every resolved address (literal IPs from the file plus everything
-    /// the queue resolved) is started as a ping target, and if anything
-    /// failed to parse or resolve, `ping_list_errors` is set so the error
-    /// window renders with the specific reason for each.
+    /// meanwhile waits until this one is done): collects the replies, starts
+    /// the next lookups, and - once every hostname has its result - finalizes
+    /// the batch: every address (literal IPs from the file, then the
+    /// hostnames' in the order of the file) is started as a ping target, and
+    /// if anything failed to parse or resolve, `ping_list_errors` is set so the
+    /// error window renders with the specific reason for each.
     pub(super) fn poll_ping_list_load(&mut self) {
-        // Step 1: check the current in-flight lookup, if any, for a reply.
-        if let Some(load) = self.ping_list_loads.front_mut() {
-            if let Some((name, rx)) = &mut load.in_flight {
-                match rx.try_recv() {
-                    Ok(Ok(addrs)) => {
-                        load.resolved
-                            .extend(addrs.into_iter().map(|ip| (ip, 0, Some(name.clone()))));
-                        load.in_flight = None;
-                    }
-                    Ok(Err(reason)) => {
-                        load.errors.push(format!("{name}: {reason}"));
-                        load.in_flight = None;
-                    }
-                    Err(oneshot::error::TryRecvError::Empty) => return,
-                    Err(oneshot::error::TryRecvError::Closed) => {
-                        load.errors
-                            .push(format!("{name}: lookup channel closed unexpectedly"));
-                        load.in_flight = None;
-                    }
+        if self.ping_list_loads.is_empty() {
+            return;
+        }
+        let servers = self.checked_dns_servers();
+        let load = &mut self.ping_list_loads[0];
+        let mut running = 0;
+        for (_, lookup) in &mut load.lookups {
+            let ListLookup::Running(rx) = lookup else { continue };
+            match rx.try_recv() {
+                Ok(outcome) => *lookup = ListLookup::Done(outcome),
+                Err(oneshot::error::TryRecvError::Empty) => running += 1,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    *lookup = ListLookup::Done(Err("lookup channel closed unexpectedly".to_owned()));
                 }
             }
         }
 
-        // Step 2: nothing in flight - start the next queued hostname, if
-        // any. Kept as its own step (rather than nested in step 1's borrow)
-        // since it needs `self.dns_shared`/`dns_selected`/`dns_tx` too.
-        let next_name = match self.ping_list_loads.front_mut() {
-            Some(load) if load.in_flight.is_none() => load.queue.pop_front(),
-            _ => None,
-        };
-        if let Some(name) = next_name {
-            let servers = self.checked_dns_servers();
+        let waiting = load.lookups.iter_mut().filter(|(_, lookup)| matches!(lookup, ListLookup::Waiting));
+        for (name, lookup) in waiting.take(MAX_LIST_LOOKUPS - running) {
             let (respond_to, rx) = oneshot::channel();
-            let command = DnsCommand::Resolve {
-                name: name.clone(),
-                servers,
-                respond_to,
+            let command = DnsCommand::Resolve { name: name.clone(), servers: servers.clone(), respond_to };
+            *lookup = match self.dns_tx.try_send(command) {
+                Ok(()) => ListLookup::Running(rx),
+                // The worker is busy, the next frame tries again.
+                Err(mpsc::error::TrySendError::Full(_)) => break,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    ListLookup::Done(Err("DNS worker unavailable".to_owned()))
+                }
             };
-            let send_ok = self.dns_tx.try_send(command).is_ok();
-
-            let load = self
-                .ping_list_loads
-                .front_mut()
-                .expect("just matched Some above");
-            if send_ok {
-                load.in_flight = Some((name, rx));
-            } else {
-                load.errors.push(format!("{name}: DNS worker unavailable"));
-            }
-            return;
         }
 
-        // Step 3: queue drained and nothing in flight - finalize, if
-        // there's actually a load in progress at all.
-        let done = matches!(
-            self.ping_list_loads.front(),
-            Some(load) if load.in_flight.is_none() && load.queue.is_empty()
-        );
-        if done {
-            let load = self.ping_list_loads.pop_front().expect("checked Some above");
+        if load.left() == 0 {
+            let load = self.ping_list_loads.pop_front().expect("checked above");
+            let mut resolved: Vec<(IpAddr, u32, Option<String>)> =
+                load.literals.into_iter().map(|(ip, scope)| (ip, scope, None)).collect();
+            let mut errors = load.errors;
+            for (name, lookup) in load.lookups {
+                match lookup {
+                    ListLookup::Done(Ok(addrs)) => {
+                        resolved.extend(addrs.into_iter().map(|ip| (ip, 0, Some(name.clone()))));
+                    }
+                    ListLookup::Done(Err(reason)) => errors.push(format!("{name}: {reason}")),
+                    ListLookup::Waiting | ListLookup::Running(_) => unreachable!("nothing is left"),
+                }
+            }
             let mut failures = Vec::new();
-            for (target, scope, label) in &load.resolved {
+            for (target, scope, label) in &resolved {
                 let request = PingRequest {
                     target: *target,
                     scope: *scope,
@@ -562,12 +553,11 @@ impl StatoriusApp {
                 false,
                 format!(
                     "Loaded {} target(s) from {}",
-                    load.resolved.len(),
+                    resolved.len(),
                     load.path.display()
                 ),
             ));
 
-            let mut errors = load.errors;
             errors.extend(failures);
             if !errors.is_empty() {
                 self.ping_list_errors.get_or_insert_default().extend(errors);
@@ -782,8 +772,7 @@ impl StatoriusApp {
         }
 
         if !self.ping_list_loads.is_empty() {
-            let left = |load: &PingListLoadState| load.queue.len() + load.in_flight.is_some() as usize;
-            let remaining: usize = self.ping_list_loads.iter().map(left).sum();
+            let remaining: usize = self.ping_list_loads.iter().map(PingListLoadState::left).sum();
             ui.weak(format!("loading target list\u{2026} ({remaining} left)"));
         }
 
@@ -1405,6 +1394,7 @@ mod tests {
         std::fs::write(&file.path, "good.example\r\n\r\n  192.0.2.1  \nfe80::1\nbad.example\n").unwrap();
         let mut t = test_app();
         t.app.load_ping_targets(&file.name);
+        t.app.poll_ping_list_load();
         for (expected, answer) in
             [("good.example", Ok(vec![ip("192.0.2.9")])), ("bad.example", Err("NXDOMAIN".to_owned()))]
         {
@@ -1552,6 +1542,44 @@ mod tests {
         }
         assert_eq!(started(&mut t), ["192.0.2.1 ICMP", "192.0.2.9 ICMP", "192.0.2.2 ICMP"]);
         assert_eq!(t.app.ping_list_errors.unwrap().len(), 2);
+    }
+
+    /// The channel of the test takes 8 lookups, that of the program as many as
+    /// run at the same time.
+    #[test]
+    fn a_list_looks_up_several_names_at_once() {
+        let file = ListFile::new("many.ips");
+        let names: Vec<String> = (0..20).map(|n| format!("{n}.example\n")).collect();
+        std::fs::write(&file.path, names.concat()).unwrap();
+        let mut t = test_app();
+        t.app.load_ping_targets(&file.name);
+        let mut lookups = Vec::new();
+        for expected in [8, 16, 16] {
+            t.app.poll_ping_list_load();
+            while let Ok(DnsCommand::Resolve { respond_to, .. }) = t.lookups.try_recv() {
+                lookups.push(respond_to);
+            }
+            assert_eq!(lookups.len(), expected);
+        }
+        // The answers come in any order, a slow one holds up no other lookup.
+        let answer = |n: usize, respond_to: oneshot::Sender<_>| {
+            respond_to.send(Ok(vec![ip(&format!("192.0.2.{n}"))])).unwrap();
+        };
+        let first = lookups.remove(0);
+        for (n, lookup) in lookups.drain(..).enumerate().rev() {
+            answer(n + 1, lookup);
+        }
+        t.app.poll_ping_list_load();
+        for n in 16..20 {
+            let Ok(DnsCommand::Resolve { respond_to, .. }) = t.lookups.try_recv() else { panic!("no lookup") };
+            answer(n, respond_to);
+        }
+        t.app.poll_ping_list_load();
+        assert!(started(&mut t).is_empty(), "started before the list was complete");
+        answer(0, first);
+        t.app.poll_ping_list_load();
+        assert_eq!(started(&mut t), (0..20).map(|n| format!("192.0.2.{n} ICMP")).collect::<Vec<_>>());
+        assert_eq!(t.app.ping_list_errors, None);
     }
 
     #[test]
