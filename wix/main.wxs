@@ -65,7 +65,7 @@
             <Component Id="ApplicationShortcut" Guid="93c95ab2-4c3a-4c13-ad63-acf5c5ef55da">
                 <Shortcut Id="ApplicationStartMenuShortcut"
                           Name="statorius"
-                          Description="A brief description of statorius"
+                          Description="Network probing toolbox"
                           Target="[APPLICATIONFOLDER]bin\statorius.exe"
                           WorkingDirectory="APPLICATIONFOLDER"
                           Icon="AppIcon.ico"/>

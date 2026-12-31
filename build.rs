@@ -117,7 +117,7 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon(ico_path.to_str().expect("OUT_DIR path is not valid UTF-8"));
         if let Err(e) = res.compile() {
-            eprintln!("cargo:warning=failed to embed Windows icon resource: {e}");
+            println!("cargo:warning=failed to embed Windows icon resource: {e}");
         }
     }
 }
