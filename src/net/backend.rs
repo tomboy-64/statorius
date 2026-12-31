@@ -97,7 +97,7 @@ impl PingBackend for IcmpSocketBackend {
                 PingResult::Rejected { short, detail }
             }
             Ok(None) => PingResult::Timeout,
-            Err(e) => PingResult::Error(e.to_string()),
+            Err(e) => icmp_failure(&e),
         }
     }
 }
@@ -150,8 +150,8 @@ fn explain_icmp_error(v6: bool, ty: u8, code: u8, from: &str) -> (String, String
 }
 
 /// Maps an I/O error that is really "the network told us no" (an ICMP
-/// unreachable surfaced by the OS as `EHOSTUNREACH`/`ENETUNREACH`/...) to
-/// `(short, detail)`. `None` for anything else - the caller decides whether
+/// unreachable surfaced by the OS as `EHOSTUNREACH`/`ENETUNREACH`/..., or the
+/// OS's own answer when it has no route) to `(short, detail)`. `None` for anything else - the caller decides whether
 /// that is a plain local error.
 fn classify_unreachable(e: &std::io::Error) -> Option<(String, String)> {
     use std::io::ErrorKind;
@@ -168,7 +168,15 @@ fn classify_unreachable(e: &std::io::Error) -> Option<(String, String)> {
             _ => return None,
         },
     };
-    Some((short.to_owned(), format!("{short} (ICMP from the path, as reported by the OS: {e})")))
+    Some((short.to_owned(), format!("{short} (no route here, or ICMP from the path; reported by the OS: {e})")))
+}
+
+/// What it says about the target if an echo request couldn't be sent.
+fn icmp_failure(e: &std::io::Error) -> PingResult {
+    match classify_unreachable(e) {
+        Some((short, detail)) => PingResult::Rejected { short, detail },
+        None => PingResult::Error(e.to_string()),
+    }
 }
 
 /// What a failed TCP connection attempt to `port` says about the target.
@@ -333,6 +341,16 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(socket_addr(LO, 80, 7).to_string(), "127.0.0.1:80");
+    }
+
+    #[test]
+    fn without_a_route_every_method_says_so() {
+        let error = || std::io::Error::from(std::io::ErrorKind::NetworkUnreachable);
+        for result in [icmp_failure(&error()), connect_failure(error(), 80), udp_failure(error(), 53)] {
+            assert!(matches!(&result, PingResult::Rejected { short, .. } if short == "network unreachable"), "{result:?}");
+        }
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(icmp_failure(&other), PingResult::Error(_)));
     }
 
     #[tokio::test]
