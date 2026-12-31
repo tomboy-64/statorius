@@ -13,6 +13,7 @@ mod echo_socket;
 pub(crate) mod gateway;
 pub(crate) mod history;
 pub(crate) mod http_ping;
+pub(crate) mod interfaces;
 mod l2_engine;
 mod l2_frame;
 pub(crate) mod l2_helper;

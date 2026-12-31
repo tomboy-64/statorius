@@ -38,7 +38,7 @@ pub fn parse_zone(zone: &str) -> Result<u32, String> {
             Ok(index)
         };
     }
-    default_net::get_interfaces()
+    super::interfaces::list()
         .into_iter()
         .find(|i| i.name == zone || i.friendly_name.as_deref() == Some(zone))
         .map(|i| i.index)
@@ -52,7 +52,7 @@ pub fn zone_name(index: u32) -> String {
     static KNOWN: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
     let mut known = KNOWN.lock().unwrap();
     let name = known.entry(index).or_insert_with(|| {
-        default_net::get_interfaces()
+        super::interfaces::list()
             .into_iter()
             .find(|i| i.index == index)
             .map(|i| i.friendly_name.unwrap_or(i.name))
@@ -160,10 +160,10 @@ mod tests {
     /// Whatever an interface prints as must parse back to the same index.
     #[test]
     fn zone_names_round_trip() {
-        for iface in default_net::get_interfaces() {
+        for iface in crate::net::interfaces::list() {
             let name = zone_name(iface.index);
             // Two interfaces can share a friendly name; only check unique ones.
-            let same = default_net::get_interfaces()
+            let same = crate::net::interfaces::list()
                 .iter()
                 .filter(|i| i.friendly_name.clone().unwrap_or_else(|| i.name.clone()) == name)
                 .count();

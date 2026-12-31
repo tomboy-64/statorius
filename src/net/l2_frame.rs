@@ -35,7 +35,7 @@ use pnet_packet::ipv6::{Ipv6Packet, MutableIpv6Packet};
 use pnet_packet::udp::UdpPacket;
 use pnet_packet::{ethernet::EtherType, ethernet::MutableEthernetPacket};
 
-use super::gateway;
+use super::{gateway, interfaces};
 
 pub const ETH_HEADER_LEN: usize = 14;
 pub const VLAN_TAG_LEN: usize = 4;
@@ -118,36 +118,24 @@ pub fn same_network_v6((ours, prefix_len): (Ipv6Addr, u8), other: Ipv6Addr) -> b
 }
 
 /// Resolve the machine's default network interface (name, MAC, IPv4/IPv6
-/// address+prefix, gateways) via `default-net`. This is what "which
+/// address+prefix, gateways). This is what "which
 /// interface do we actually send raw frames on" comes down to: always the
 /// default one, never a user-selected interface.
 pub fn resolve_default_interface() -> Result<InterfaceContext, String> {
-    let iface = default_net::get_default_interface()
+    let iface = interfaces::default()
         .map_err(|e| format!("Could not determine the default network interface: {e}"))?;
     context_of(iface)
 }
 
 /// The current state of the interface with this name.
 pub fn resolve_interface(name: &str) -> Result<InterfaceContext, String> {
-    let mut interfaces = default_net::get_interfaces().into_iter();
+    let mut interfaces = interfaces::list().into_iter();
     context_of(interfaces.find(|iface| iface.name == name).ok_or_else(|| format!("No interface '{name}'"))?)
 }
 
 /// The MAC addresses of all interfaces of this computer.
-#[cfg(target_os = "linux")]
 pub fn own_macs() -> Vec<MacAddr> {
-    // Not with `default_net`, which sends packets to find the gateways.
-    let Ok(interfaces) = std::fs::read_dir("/sys/class/net") else { return Vec::new() };
-    interfaces
-        .filter_map(|interface| std::fs::read_to_string(interface.ok()?.path().join("address")).ok())
-        .filter_map(|address| address.trim().parse().ok())
-        .collect()
-}
-
-/// The MAC addresses of all interfaces of this computer.
-#[cfg(not(target_os = "linux"))]
-pub fn own_macs() -> Vec<MacAddr> {
-    let macs = default_net::get_interfaces().into_iter().filter_map(|interface| interface.mac_addr);
+    let macs = interfaces::list().into_iter().filter_map(|interface| interface.mac_addr);
     macs.map(|mac| mac.octets().into()).collect()
 }
 

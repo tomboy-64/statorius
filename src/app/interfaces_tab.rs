@@ -4,7 +4,7 @@ use eframe::egui;
 use tokio::sync::oneshot;
 
 use super::StatoriusApp;
-use crate::net::gateway;
+use crate::net::{gateway, interfaces};
 
 /// A network interface as the tab shows it.
 pub struct Adapter {
@@ -16,7 +16,7 @@ pub struct Adapter {
 impl Adapter {
     /// All interfaces of this computer. Can take a moment.
     pub fn list() -> Vec<Self> {
-        default_net::get_interfaces().into_iter().map(Self::new).collect()
+        interfaces::list().into_iter().map(Self::new).collect()
     }
 
     fn new(interface: default_net::Interface) -> Self {
@@ -250,7 +250,7 @@ impl StatoriusApp {
 }
 
 /// Returns a mutable reference to `open[index]`, growing `open` first if
-/// `index` is out of bounds. `default_net`'s OS-assigned interface indices
+/// `index` is out of bounds. The system's interface indices
 /// aren't small/contiguous, and `interfaces` can legitimately be populated
 /// (at startup, or by a background refresh) before `interfaces_open` has
 /// ever been sized to match - so every access goes through here rather
@@ -364,7 +364,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             screen.draw();
         }
-        assert_eq!(screen.app.interfaces.len(), default_net::get_interfaces().len());
+        assert_eq!(screen.app.interfaces.len(), interfaces::list().len());
     }
 
     #[test]

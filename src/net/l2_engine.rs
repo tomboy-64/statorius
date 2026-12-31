@@ -387,7 +387,7 @@ impl Follower {
     }
 
     /// Only a change is worth the full look with `resolve_interface`, for which
-    /// `default_net` sends packets.
+    /// `default_net` sends packets on Windows.
     fn look(&mut self) -> Option<Change> {
         let devices = crate::pcap::Device::list().ok()?;
         if let Some(name) = default_interface(&devices).filter(|name| self.default.as_ref() != Some(name)) {
