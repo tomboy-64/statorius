@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0-rc18
+
+- No changes to the program itself since 0.9.0-rc17.
+- ARM64 packages for Linux and Windows. On Windows, the L2 features need Npcap there, too.
+- Windows: an `.exe` installer in addition to the `.msi`. Both install the same thing, so either one updates an installation made with the other.
+- Arch package: the `PKGBUILD` of a release builds exactly the commit of that release, and its version contains it, for example `0.9.0rc18.r0.g1a2b3c4`. It allows ARM64 as well.
+- The plain executables have their platform in the name, for example `statorius-linux-arm64`.
+
 ## 0.9.0-rc17
 
 - Windows: listing the network interfaces no longer asks the gateway for its MAC address each time, which happened every second while the Interfaces tab was open. Adapters without a MAC address, such as those of some VPNs, say so instead of showing zeros.
