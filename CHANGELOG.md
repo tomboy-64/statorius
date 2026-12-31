@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0-rc16
+
+- Interfaces tab on Linux: listing the interfaces no longer sends packets. Before, one went to 1.1.1.1 at the start and every second while the tab was open. Type and speed are also shown without an internet connection, and further addresses with a label such as `eth0:1` are listed with their interface.
+- Graphics: "Auto" prefers a graphics card on OpenGL over software rendering on Vulkan. Before, a computer whose card has no Vulkan driver could end up drawing on the processor.
+- Graphics: if the setting can't be saved, it stays as it was. Before, the new one looked chosen and a restart was offered, which didn't apply it.
+- If the window can't be opened, the message says so when `WGPU_BACKEND` is set, or when there is no graphical session. Before, it only talked about missing libraries.
+- Linux desktops can match the window to its menu entry, for its name and icon.
+- Windows: the Start menu entry has a proper description.
+
 ## 0.9.0-rc15
 
 - L2 Ping: the list shows the MAC address of each target, or of the gateway if the target is in another network. A change is highlighted, and "History" lists the earlier addresses with times until the ping is deleted or the program ends.
