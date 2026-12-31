@@ -19,8 +19,8 @@
 //! address" resolution request `resolve_mac_v4` sends when actually routing a
 //! ping.
 //!
-//! `L2Job` is the extension point for scan methods: each variant (e.g.
-//! `ArpPing`) is handled by its own `do_*` function, reusing `l2_frame`'s
+//! `L2PingMethod` is the extension point for scan methods: each one is
+//! handled by its own `do_*` function, reusing `l2_frame`'s
 //! Ethernet/VLAN/IPv4/IPv6 building blocks and this one-at-a-time
 //! processing loop - only the L4 build/match logic is specific to a method.
 
@@ -32,7 +32,7 @@ use pnet_base::MacAddr;
 use tokio::sync::{mpsc, oneshot};
 
 use super::gateway;
-use super::l2_ipc::L2Neighbor;
+use super::l2_ipc::{L2DuplicateOutcome, L2Neighbor, L2Ping, L2PingMethod, L2PingOutcome};
 use super::l2_frame::{
     self, build_arp_probe, build_arp_reply, build_arp_request, build_ethernet_frame,
     build_icmp_echo_request, build_icmp_timestamp_request, build_icmpv6_echo_request,
@@ -52,41 +52,7 @@ use super::l2_frame::{
 /// `l2_manager`/`l2_pinger` - address-family-agnostic; only this file
 /// actually branches on which family it is.
 pub enum L2Job {
-    /// Ping `target`, using `source_ip` as the packet's source address (the
-    /// address the user intends to send *from* - not necessarily this
-    /// interface's own configured address). `prefix_len` is the size of the
-    /// target's network, which decides whether `target` is asked directly or
-    /// through the gateway - see `next_hop_v4`.
-    Ping {
-        source_ip: IpAddr,
-        target: IpAddr,
-        prefix_len: u8,
-        vlan: Option<u16>,
-        timeout: Duration,
-        respond_to: oneshot::Sender<L2PingOutcome>,
-    },
-    /// Same idea as `Ping`, but a bare ARP (V4) / Neighbor Solicitation
-    /// (V6) exchange instead of a full ICMP echo - see `do_arp_ping`.
-    ArpPing {
-        source_ip: IpAddr,
-        target: IpAddr,
-        vlan: Option<u16>,
-        timeout: Duration,
-        respond_to: oneshot::Sender<L2PingOutcome>,
-    },
-    /// Same idea as `Ping`, but an ICMP Timestamp request/reply (type
-    /// 13/14) instead of echo - IPv4-only, no ICMPv6 equivalent (see
-    /// `l2_frame`'s dedicated section). Useful as a second data point:
-    /// some stacks/firewalls let one ICMP type through while blocking
-    /// another.
-    TimestampPing {
-        source_ip: IpAddr,
-        target: IpAddr,
-        prefix_len: u8,
-        vlan: Option<u16>,
-        timeout: Duration,
-        respond_to: oneshot::Sender<L2PingOutcome>,
-    },
+    Ping { ping: L2Ping, respond_to: oneshot::Sender<L2PingOutcome> },
     /// Check whether `candidate` (an address the user is considering using
     /// as a source) is already claimed by someone else on the network.
     CheckDuplicate {
@@ -100,24 +66,6 @@ pub enum L2Job {
     /// Work on this interface from now on: another one, or the same after it
     /// was gone. The capture that is open is of no use then.
     Reopen { ctx: InterfaceContext, respond_to: oneshot::Sender<Result<(), String>> },
-}
-
-#[derive(Debug, Clone)]
-pub enum L2PingOutcome {
-    Success { rtt: Duration, neighbor: L2Neighbor },
-    /// `neighbor` is there if the MAC address was found just before, so the
-    /// target (or gateway) is present although the ping got no answer.
-    Timeout { neighbor: Option<L2Neighbor> },
-    Error(String),
-}
-
-#[derive(Debug, Clone)]
-pub enum L2DuplicateOutcome {
-    /// Zero or one distinct MAC answered - nothing to flag.
-    Clear,
-    /// More than one distinct MAC answered for the same IP.
-    Duplicate { macs: Vec<String> },
-    Error(String),
 }
 
 /// (VLAN, IP) -> MAC, so a continuously-pinged target doesn't need a fresh
@@ -227,60 +175,17 @@ fn engine_loop(
 
     while let Some(job) = rx.blocking_recv() {
         match job {
-            L2Job::Ping {
-                source_ip,
-                target,
-                prefix_len,
-                vlan,
-                timeout,
-                respond_to,
-            } => {
+            L2Job::Ping { ping, respond_to } => {
+                let L2Ping { source_ip, target, prefix_len, vlan, timeout, method } = ping;
                 let ident = next_identifier;
                 next_identifier = next_identifier.wrapping_add(1);
-                let outcome = do_ping(
-                    &mut cap,
-                    &ctx,
-                    &mut neighbor_cache,
-                    source_ip,
-                    target,
-                    prefix_len,
-                    vlan,
-                    ident,
-                    timeout,
-                );
-                let _ = respond_to.send(outcome);
-            }
-            L2Job::ArpPing {
-                source_ip,
-                target,
-                vlan,
-                timeout,
-                respond_to,
-            } => {
-                let outcome = do_arp_ping(&mut cap, &ctx, source_ip, target, vlan, timeout);
-                let _ = respond_to.send(outcome);
-            }
-            L2Job::TimestampPing {
-                source_ip,
-                target,
-                prefix_len,
-                vlan,
-                timeout,
-                respond_to,
-            } => {
-                let ident = next_identifier;
-                next_identifier = next_identifier.wrapping_add(1);
-                let outcome = do_timestamp_ping(
-                    &mut cap,
-                    &ctx,
-                    &mut neighbor_cache,
-                    source_ip,
-                    target,
-                    prefix_len,
-                    vlan,
-                    ident,
-                    timeout,
-                );
+                let outcome = match method {
+                    L2PingMethod::ArpNdp => do_arp_ping(&mut cap, &ctx, source_ip, target, vlan, timeout),
+                    L2PingMethod::Icmp | L2PingMethod::Timestamp => {
+                        let ping = if method == L2PingMethod::Icmp { do_ping } else { do_timestamp_ping };
+                        ping(&mut cap, &ctx, &mut neighbor_cache, source_ip, target, prefix_len, vlan, ident, timeout)
+                    }
+                };
                 let _ = respond_to.send(outcome);
             }
             L2Job::CheckDuplicate {
@@ -619,21 +524,37 @@ fn resolve_mac_v4(
         return Ok(Resolved { mac, confirmed: false });
     }
 
+    let answer = ask_mac_v4(cap, ctx, asker, target, vlan, timeout).map_err(Unresolved::Error)?;
+    update_cache(cache, key, answer.map(|(mac, _)| mac))
+}
+
+/// Asks for the MAC address of `target` with ARP. Also says how long the first
+/// answer took.
+fn ask_mac_v4(
+    cap: &mut crate::pcap::Capture<crate::pcap::Active>,
+    ctx: &InterfaceContext,
+    asker: Ipv4Addr,
+    target: Ipv4Addr,
+    vlan: Option<u16>,
+    timeout: Duration,
+) -> Result<Option<(MacAddr, Duration)>, String> {
     let arp_payload = build_arp_request(ctx.mac, asker, target);
     let frame = build_ethernet_frame(BROADCAST_MAC, ctx.mac, vlan, 0x0806, &arp_payload);
-    cap.sendpacket(frame)
-        .map_err(|e| Unresolved::Error(format!("Failed to send ARP request: {e}")))?;
+    let sent_at = Instant::now();
+    cap.sendpacket(frame).map_err(|e| format!("Failed to send ARP request: {e}"))?;
+    Ok(read_until(cap, sent_at + timeout, |data| {
+        let (sender_ip, sender_mac) = arp_reply_in(data, vlan)?;
+        (sender_ip == target).then(|| (sender_mac, sent_at.elapsed()))
+    }))
+}
 
-    let deadline = Instant::now() + timeout;
-    let mac = read_until(cap, deadline, |data| {
-        let link = parse_link(data)?;
-        if link.vlan != vlan || !l2_frame::is_arp_ethertype(link.ethertype) {
-            return None;
-        }
-        let (sender_ip, sender_mac) = parse_arp_reply(&data[link.payload_offset..])?;
-        (sender_ip == target).then_some(sender_mac)
-    });
-    update_cache(cache, key, mac)
+/// Sender of the ARP reply in this frame, if it is one.
+fn arp_reply_in(data: &[u8], vlan: Option<u16>) -> Option<(Ipv4Addr, MacAddr)> {
+    let link = parse_link(data)?;
+    if link.vlan != vlan || !l2_frame::is_arp_ethertype(link.ethertype) {
+        return None;
+    }
+    parse_arp_reply(&data[link.payload_offset..])
 }
 
 /// `resolve_mac_v4` for IPv6, with NDP.
@@ -651,39 +572,59 @@ fn resolve_mac_v6(
         return Ok(Resolved { mac, confirmed: false });
     }
 
-    let solicited_node = solicited_node_multicast(target);
-    let dst_mac = multicast_mac_for_ipv6(solicited_node);
+    let answer = ask_mac_v6(cap, ctx, asker, target, vlan, timeout).map_err(Unresolved::Error)?;
+    update_cache(cache, key, answer.map(|(mac, _)| mac))
+}
 
-    let ns_payload = build_neighbor_solicitation(ctx.mac, asker, target);
+/// `ask_mac_v4` for IPv6, with NDP.
+fn ask_mac_v6(
+    cap: &mut crate::pcap::Capture<crate::pcap::Active>,
+    ctx: &InterfaceContext,
+    asker: Ipv6Addr,
+    target: Ipv6Addr,
+    vlan: Option<u16>,
+    timeout: Duration,
+) -> Result<Option<(MacAddr, Duration)>, String> {
+    let sent_at = Instant::now();
+    send_solicitation(cap, ctx, asker, target, vlan)?;
+    Ok(read_until(cap, sent_at + timeout, |data| {
+        let (advertised, mac) = advertisement_in(data, vlan)?;
+        (advertised == target).then(|| (mac, sent_at.elapsed()))
+    }))
+}
+
+fn send_solicitation(
+    cap: &mut crate::pcap::Capture<crate::pcap::Active>,
+    ctx: &InterfaceContext,
+    asker: Ipv6Addr,
+    target: Ipv6Addr,
+    vlan: Option<u16>,
+) -> Result<(), String> {
+    let solicited_node = solicited_node_multicast(target);
     let ip_packet = build_ipv6_packet(
         asker,
         solicited_node,
         l2_frame::icmpv6_protocol(),
         l2_frame::ndp_hop_limit(),
-        &ns_payload,
+        &build_neighbor_solicitation(ctx.mac, asker, target),
     );
-    let frame = build_ethernet_frame(dst_mac, ctx.mac, vlan, 0x86DD, &ip_packet);
-    cap.sendpacket(frame)
-        .map_err(|e| Unresolved::Error(format!("Failed to send Neighbor Solicitation: {e}")))?;
+    let frame = build_ethernet_frame(multicast_mac_for_ipv6(solicited_node), ctx.mac, vlan, 0x86DD, &ip_packet);
+    cap.sendpacket(frame).map_err(|e| format!("Failed to send Neighbor Solicitation: {e}"))
+}
 
-    let deadline = Instant::now() + timeout;
-    let mac = read_until(cap, deadline, |data| {
-        let link = parse_link(data)?;
-        if link.vlan != vlan || !l2_frame::is_ipv6_ethertype(link.ethertype) {
-            return None;
-        }
-        let ip = parse_ipv6(&data[link.payload_offset..])?;
-        if ip.protocol != l2_frame::icmpv6_protocol() {
-            return None;
-        }
-        let l4 = &data[link.payload_offset + ip.l4_offset..];
-        let (advertised, mac) = parse_neighbor_advertisement(l4)?;
-        if advertised != target {
-            return None;
-        }
-        mac
-    });
-    update_cache(cache, key, mac)
+/// The address and MAC address in the Neighbor Advertisement in this frame, if
+/// it is one. The option with the MAC address may be missing.
+fn advertisement_in(data: &[u8], vlan: Option<u16>) -> Option<(Ipv6Addr, MacAddr)> {
+    let link = parse_link(data)?;
+    if link.vlan != vlan || !l2_frame::is_ipv6_ethertype(link.ethertype) {
+        return None;
+    }
+    let ip = parse_ipv6(&data[link.payload_offset..])?;
+    if ip.protocol != l2_frame::icmpv6_protocol() {
+        return None;
+    }
+    let (advertised, mac) = parse_neighbor_advertisement(&data[link.payload_offset + ip.l4_offset..])?;
+    Some((advertised, mac.unwrap_or(link.source)))
 }
 
 fn do_ping(
@@ -700,7 +641,7 @@ fn do_ping(
     cap.discard_waiting(); // or there may be no room for the answer
     match (source_ip, target) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            do_ping_v4(cap, ctx, neighbor_cache, src, dst, prefix_len, vlan, identifier, timeout)
+            do_ping_v4(cap, ctx, neighbor_cache, ECHO, src, dst, prefix_len, vlan, identifier, timeout)
         }
         (IpAddr::V6(src), IpAddr::V6(dst)) => {
             do_ping_v6(cap, ctx, neighbor_cache, src, dst, prefix_len, vlan, identifier, timeout)
@@ -711,10 +652,26 @@ fn do_ping(
     }
 }
 
+/// The kind of ICMP message that is sent, and what its reply looks like.
+struct IcmpMessage {
+    name: &'static str,
+    build: fn(u16, u16) -> Vec<u8>,
+    parse_reply: fn(&[u8]) -> Option<(u16, u16)>,
+}
+
+const ECHO: IcmpMessage =
+    IcmpMessage { name: "echo", build: build_icmp_echo_request, parse_reply: parse_icmp_echo_reply };
+const TIMESTAMP: IcmpMessage = IcmpMessage {
+    name: "timestamp request",
+    build: build_icmp_timestamp_request,
+    parse_reply: parse_icmp_timestamp_reply,
+};
+
 fn do_ping_v4(
     cap: &mut crate::pcap::Capture<crate::pcap::Active>,
     ctx: &InterfaceContext,
     neighbor_cache: &mut NeighborCache,
+    message: IcmpMessage,
     source_ip: Ipv4Addr,
     target: Ipv4Addr,
     prefix_len: u8,
@@ -731,13 +688,13 @@ fn do_ping_v4(
         Err(e) => return unresolved(e, resolve_target.into(), target.into()),
     };
 
-    let icmp_payload = build_icmp_echo_request(identifier, 0);
+    let icmp_payload = (message.build)(identifier, 0);
     let ip_packet = build_ipv4_packet(source_ip, target, l2_frame::icmp_protocol(), identifier, &icmp_payload);
     let frame = build_ethernet_frame(resolved.mac, ctx.mac, vlan, 0x0800, &ip_packet);
 
     let sent_at = Instant::now();
     if let Err(e) = cap.sendpacket(frame) {
-        return L2PingOutcome::Error(format!("Failed to send ICMP echo: {e}"));
+        return L2PingOutcome::Error(format!("Failed to send ICMP {}: {e}", message.name));
     }
 
     // The reply is addressed to whatever we claimed as our source, not
@@ -789,7 +746,7 @@ fn do_ping_v4(
                     continue;
                 }
                 let l4 = &packet.data[link.payload_offset + ip.l4_offset..];
-                if let Some((reply_ident, _seq)) = parse_icmp_echo_reply(l4) {
+                if let Some((reply_ident, _seq)) = (message.parse_reply)(l4) {
                     if reply_ident == identifier {
                         return L2PingOutcome::Success {
                             rtt: sent_at.elapsed(),
@@ -917,12 +874,6 @@ fn do_ping_v6(
 /// section) - unlike `do_ping`/`do_arp_ping`, there's no `_v6` sibling to
 /// dispatch to here; a V6 source/target is simply rejected up front rather
 /// than silently doing the wrong thing.
-///
-/// Otherwise identical in shape to `do_ping_v4`: resolve the target's MAC,
-/// send one request, wait for a matching reply while proxy-answering any
-/// ARP request asking about our claimed `source_ip` (see `do_ping_v4`'s
-/// comment on why that's needed) - only the frame content and the reply
-/// matcher differ.
 fn do_timestamp_ping(
     cap: &mut crate::pcap::Capture<crate::pcap::Active>,
     ctx: &InterfaceContext,
@@ -940,85 +891,13 @@ fn do_timestamp_ping(
             "ICMP Timestamp has no IPv6 equivalent - use ICMP echo for an IPv6 target".to_owned(),
         );
     };
-
-    let (resolve_target, asker) = match next_hop_v4(ctx, source_ip, target, prefix_len) {
-        Ok(hop) => hop,
-        Err(e) => return L2PingOutcome::Error(e),
-    };
-    let resolved = match resolve_mac_v4(cap, ctx, neighbor_cache, asker, resolve_target, vlan, timeout) {
-        Ok(resolved) => resolved,
-        Err(e) => return unresolved(e, resolve_target.into(), target.into()),
-    };
-
-    let icmp_payload = build_icmp_timestamp_request(identifier, 0);
-    let ip_packet =
-        build_ipv4_packet(source_ip, target, l2_frame::icmp_protocol(), identifier, &icmp_payload);
-    let frame = build_ethernet_frame(resolved.mac, ctx.mac, vlan, 0x0800, &ip_packet);
-
-    let sent_at = Instant::now();
-    if let Err(e) = cap.sendpacket(frame) {
-        return L2PingOutcome::Error(format!("Failed to send ICMP timestamp request: {e}"));
-    }
-
-    let deadline = sent_at + timeout;
-    while Instant::now() < deadline {
-        match cap.next_packet() {
-            Ok(packet) => {
-                let Some(link) = parse_link(packet.data) else {
-                    continue;
-                };
-                if link.vlan != vlan {
-                    continue;
-                }
-
-                if l2_frame::is_arp_ethertype(link.ethertype) {
-                    if let Some((req_ip, req_mac, asking_about)) =
-                        parse_arp_request(&packet.data[link.payload_offset..])
-                    {
-                        if asking_about == source_ip {
-                            let reply_payload =
-                                build_arp_reply(ctx.mac, source_ip, req_mac, req_ip);
-                            let reply_frame = build_ethernet_frame(
-                                req_mac,
-                                ctx.mac,
-                                vlan,
-                                0x0806,
-                                &reply_payload,
-                            );
-                            let _ = cap.sendpacket(reply_frame);
-                        }
-                    }
-                    continue;
-                }
-
-                if !l2_frame::is_ipv4_ethertype(link.ethertype) {
-                    continue;
-                }
-                let Some(ip) = parse_ipv4(&packet.data[link.payload_offset..]) else {
-                    continue;
-                };
-                if ip.source != target || ip.destination != source_ip {
-                    continue;
-                }
-                let l4 = &packet.data[link.payload_offset + ip.l4_offset..];
-                if let Some((reply_ident, _seq)) = parse_icmp_timestamp_reply(l4) {
-                    if reply_ident == identifier {
-                        return L2PingOutcome::Success {
-                            rtt: sent_at.elapsed(),
-                            neighbor: resolved.neighbor(resolve_target.into(), target.into()),
-                        };
-                    }
-                }
-            }
-            Err(crate::pcap::Error::TimeoutExpired) => continue,
-            Err(_) => continue,
-        }
-    }
-    // Maybe another device has this address by now, so ask again next time.
-    neighbor_cache.remove(&(vlan, IpAddr::V4(resolve_target)));
-    resolved.timeout(resolve_target.into(), target.into())
+    do_ping_v4(cap, ctx, neighbor_cache, TIMESTAMP, source_ip, target, prefix_len, vlan, identifier, timeout)
 }
 
+/// Reachability check with ARP or NDP: how long `target` takes to say what its
+/// MAC address is. Asks as `source_ip`, so this interface needs no address of
+/// its own. Never goes through a gateway or the cache: a target that isn't on
+/// this segment times out, which is the right answer here.
 fn do_arp_ping(
     cap: &mut crate::pcap::Capture<crate::pcap::Active>,
     ctx: &InterfaceContext,
@@ -1028,118 +907,17 @@ fn do_arp_ping(
     timeout: Duration,
 ) -> L2PingOutcome {
     cap.discard_waiting(); // or there may be no room for the answer
-    match (source_ip, target) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) => do_arp_ping_v4(cap, ctx, src, dst, vlan, timeout),
-        (IpAddr::V6(src), IpAddr::V6(dst)) => do_arp_ping_v6(cap, ctx, src, dst, vlan, timeout),
-        _ => L2PingOutcome::Error(
-            "Source IP and target IP must be the same address family".to_owned(),
-        ),
-    }
-}
-
-/// ARP-based reachability check: send an ARP request for `target`, claiming
-/// to be `source_ip`, and time how long a reply takes - the same
-/// "who-has/is-at" exchange `resolve_mac_v4` uses internally to learn a MAC
-/// before routing a ping, but run here as a first-class, directly-timed
-/// result of its own rather than a caching side-effect. Deliberately
-/// doesn't touch `neighbor_cache` or route through a gateway the way
-/// `do_ping_v4` does for an off-link target: ARP itself has no such
-/// concept - it's always a direct broadcast on the local segment, so a
-/// target that isn't actually on this segment simply times out here,
-/// which is the correct, meaningful answer for an ARP ping specifically
-/// (as opposed to a full ICMP ping, which can still succeed off-link via
-/// the gateway).
-fn do_arp_ping_v4(
-    cap: &mut crate::pcap::Capture<crate::pcap::Active>,
-    ctx: &InterfaceContext,
-    source_ip: Ipv4Addr,
-    target: Ipv4Addr,
-    vlan: Option<u16>,
-    timeout: Duration,
-) -> L2PingOutcome {
-    let arp_payload = build_arp_request(ctx.mac, source_ip, target);
-    let frame = build_ethernet_frame(BROADCAST_MAC, ctx.mac, vlan, 0x0806, &arp_payload);
-
-    let sent_at = Instant::now();
-    if let Err(e) = cap.sendpacket(frame) {
-        return L2PingOutcome::Error(format!("Failed to send ARP request: {e}"));
-    }
-
-    let deadline = sent_at + timeout;
-    let found = read_until(cap, deadline, |data| {
-        let link = parse_link(data)?;
-        if link.vlan != vlan || !l2_frame::is_arp_ethertype(link.ethertype) {
-            return None;
+    let answer = match (source_ip, target) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => ask_mac_v4(cap, ctx, src, dst, vlan, timeout),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => ask_mac_v6(cap, ctx, src, dst, vlan, timeout),
+        _ => Err("Source IP and target IP must be the same address family".to_owned()),
+    };
+    match answer {
+        Ok(Some((mac, rtt))) => {
+            L2PingOutcome::Success { rtt, neighbor: L2Neighbor { mac: mac.to_string(), gateway: None } }
         }
-        let (sender_ip, sender_mac) = parse_arp_reply(&data[link.payload_offset..])?;
-        (sender_ip == target).then_some(sender_mac)
-    });
-
-    match found {
-        Some(mac) => L2PingOutcome::Success {
-            rtt: sent_at.elapsed(),
-            neighbor: L2Neighbor { mac: mac.to_string(), gateway: None },
-        },
-        None => L2PingOutcome::Timeout { neighbor: None },
-    }
-}
-
-/// Same idea as `do_arp_ping_v4`, using a Neighbor Solicitation/
-/// Advertisement exchange instead - IPv6 has no ARP, NDP is the direct
-/// analog, and (like a solicited-node multicast NS in general) this is
-/// still inherently local-segment-only, same reasoning as the v4 side.
-/// Doesn't require this interface to have any IPv6 address of its own
-/// configured, unlike `resolve_mac_v6`: `source_ip` (which may be a
-/// candidate address, not this interface's real one) is what goes on the
-/// wire as the solicitation's source, not `ctx.ipv6`.
-fn do_arp_ping_v6(
-    cap: &mut crate::pcap::Capture<crate::pcap::Active>,
-    ctx: &InterfaceContext,
-    source_ip: Ipv6Addr,
-    target: Ipv6Addr,
-    vlan: Option<u16>,
-    timeout: Duration,
-) -> L2PingOutcome {
-    let solicited_node = solicited_node_multicast(target);
-    let dst_mac = multicast_mac_for_ipv6(solicited_node);
-
-    let ns_payload = build_neighbor_solicitation(ctx.mac, source_ip, target);
-    let ip_packet = build_ipv6_packet(
-        source_ip,
-        solicited_node,
-        l2_frame::icmpv6_protocol(),
-        l2_frame::ndp_hop_limit(),
-        &ns_payload,
-    );
-    let frame = build_ethernet_frame(dst_mac, ctx.mac, vlan, 0x86DD, &ip_packet);
-
-    let sent_at = Instant::now();
-    if let Err(e) = cap.sendpacket(frame) {
-        return L2PingOutcome::Error(format!("Failed to send Neighbor Solicitation: {e}"));
-    }
-
-    let deadline = sent_at + timeout;
-    let found = read_until(cap, deadline, |data| {
-        let link = parse_link(data)?;
-        if link.vlan != vlan || !l2_frame::is_ipv6_ethertype(link.ethertype) {
-            return None;
-        }
-        let ip = parse_ipv6(&data[link.payload_offset..])?;
-        if ip.protocol != l2_frame::icmpv6_protocol() {
-            return None;
-        }
-        let l4 = &data[link.payload_offset + ip.l4_offset..];
-        let (advertised, mac) = parse_neighbor_advertisement(l4)?;
-        // The option with the MAC address may be missing.
-        (advertised == target).then(|| mac.unwrap_or(link.source))
-    });
-
-    match found {
-        Some(mac) => L2PingOutcome::Success {
-            rtt: sent_at.elapsed(),
-            neighbor: L2Neighbor { mac: mac.to_string(), gateway: None },
-        },
-        None => L2PingOutcome::Timeout { neighbor: None },
+        Ok(None) => L2PingOutcome::Timeout { neighbor: None },
+        Err(e) => L2PingOutcome::Error(e),
     }
 }
 
@@ -1196,30 +974,27 @@ fn do_duplicate_check_v4(
         return L2DuplicateOutcome::Error(format!("Failed to send ARP probe: {e}"));
     }
 
-    let mut seen: Vec<MacAddr> = Vec::new();
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        match cap.next_packet() {
-            Ok(packet) => {
-                let Some(link) = parse_link(packet.data) else {
-                    continue;
-                };
-                if link.vlan != vlan || !l2_frame::is_arp_ethertype(link.ethertype) {
-                    continue;
-                }
-                let Some((sender_ip, sender_mac)) = parse_arp_reply(&packet.data[link.payload_offset..])
-                else {
-                    continue;
-                };
-                if sender_ip == candidate && !seen.contains(&sender_mac) {
-                    seen.push(sender_mac);
-                }
-            }
-            Err(crate::pcap::Error::TimeoutExpired) => continue,
-            Err(_) => continue,
-        }
-    }
+    collect_macs(cap, ctx, timeout, |data| {
+        let (sender_ip, mac) = arp_reply_in(data, vlan)?;
+        (sender_ip == candidate).then_some(mac)
+    })
+}
 
+/// Collects the MAC addresses that `mac_in` finds until the time is up.
+fn collect_macs(
+    cap: &mut crate::pcap::Capture<crate::pcap::Active>,
+    ctx: &InterfaceContext,
+    timeout: Duration,
+    mac_in: impl Fn(&[u8]) -> Option<MacAddr>,
+) -> L2DuplicateOutcome {
+    let mut seen: Vec<MacAddr> = Vec::new();
+    read_until(cap, Instant::now() + timeout, |data| {
+        let mac = mac_in(data)?;
+        if !seen.contains(&mac) {
+            seen.push(mac);
+        }
+        None::<()>
+    });
     duplicate_outcome(ctx, seen)
 }
 
@@ -1236,53 +1011,13 @@ fn do_duplicate_check_v6(
     vlan: Option<u16>,
     timeout: Duration,
 ) -> L2DuplicateOutcome {
-    let solicited_node = solicited_node_multicast(candidate);
-    let dst_mac = multicast_mac_for_ipv6(solicited_node);
-
-    let ns_payload = build_neighbor_solicitation(ctx.mac, Ipv6Addr::UNSPECIFIED, candidate);
-    let ip_packet = build_ipv6_packet(
-        Ipv6Addr::UNSPECIFIED,
-        solicited_node,
-        l2_frame::icmpv6_protocol(),
-        l2_frame::ndp_hop_limit(),
-        &ns_payload,
-    );
-    let frame = build_ethernet_frame(dst_mac, ctx.mac, vlan, 0x86DD, &ip_packet);
-    if let Err(e) = cap.sendpacket(frame) {
-        return L2DuplicateOutcome::Error(format!("Failed to send Neighbor Solicitation: {e}"));
+    if let Err(e) = send_solicitation(cap, ctx, Ipv6Addr::UNSPECIFIED, candidate, vlan) {
+        return L2DuplicateOutcome::Error(e);
     }
-
-    let mut seen: Vec<MacAddr> = Vec::new();
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        match cap.next_packet() {
-            Ok(packet) => {
-                let Some(link) = parse_link(packet.data) else {
-                    continue;
-                };
-                if link.vlan != vlan || !l2_frame::is_ipv6_ethertype(link.ethertype) {
-                    continue;
-                }
-                let Some(ip) = parse_ipv6(&packet.data[link.payload_offset..]) else {
-                    continue;
-                };
-                if ip.protocol != l2_frame::icmpv6_protocol() {
-                    continue;
-                }
-                let l4 = &packet.data[link.payload_offset + ip.l4_offset..];
-                let Some((advertised, Some(mac))) = parse_neighbor_advertisement(l4) else {
-                    continue;
-                };
-                if advertised == candidate && !seen.contains(&mac) {
-                    seen.push(mac);
-                }
-            }
-            Err(crate::pcap::Error::TimeoutExpired) => continue,
-            Err(_) => continue,
-        }
-    }
-
-    duplicate_outcome(ctx, seen)
+    collect_macs(cap, ctx, timeout, |data| {
+        let (advertised, mac) = advertisement_in(data, vlan)?;
+        (advertised == candidate).then_some(mac)
+    })
 }
 
 #[cfg(test)]
@@ -1351,6 +1086,10 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 pub(super) mod veth_tests {
     use super::*;
+
+    fn icmp(source_ip: IpAddr, target: IpAddr, prefix_len: u8, timeout: Duration) -> L2Ping {
+        L2Ping { source_ip, target, prefix_len, vlan: None, timeout, method: L2PingMethod::Icmp }
+    }
     use crate::net::l2_frame::tests::icmpv6_checksum_is_valid;
     use crate::pcap::{Active, Capture, Device};
     use std::process::Command;
@@ -1667,7 +1406,7 @@ pub(super) mod veth_tests {
             let (respond_to, outcome) = oneshot::channel();
             let address = |last: u8| format!("{net}.{last}").parse().unwrap();
             let (source_ip, target, timeout) = (address(1), address(2), TIMEOUT);
-            let job = L2Job::Ping { source_ip, target, prefix_len: 24, vlan: None, timeout, respond_to };
+            let job = L2Job::Ping { ping: icmp(source_ip, target, 24, timeout), respond_to };
             assert!(jobs.send(job).is_ok());
             outcome.await.unwrap()
         };
@@ -1758,7 +1497,7 @@ pub(super) mod veth_tests {
         let ping = async || {
             let (respond_to, outcome) = oneshot::channel();
             let (source_ip, target) = ("10.232.1.1".parse().unwrap(), "10.232.1.2".parse().unwrap());
-            let job = L2Job::Ping { source_ip, target, prefix_len: 32, vlan: None, timeout: TIMEOUT, respond_to };
+            let job = L2Job::Ping { ping: icmp(source_ip, target, 32, TIMEOUT), respond_to };
             assert!(jobs.send(job).is_ok());
             outcome.await.unwrap()
         };

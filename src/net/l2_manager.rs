@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::dhcp_state::DhcpState;
 use super::l2::L2Readiness;
 use super::l2_ipc::{
-    self, L2DuplicateOutcomeWire, L2Message, L2PingOutcomeWire, ServerStream,
+    self, L2DuplicateOutcome, L2Message, L2Ping, L2PingOutcome, ServerStream,
 };
 
 /// Only `Standby` allows starting the helper, and starting it ends `Standby`.
@@ -87,136 +87,25 @@ pub enum L2Command {
 /// wants to perform a raw ping or duplicate check (today: `l2_pinger`).
 /// Fails immediately (not queued) if L2 isn't `Active` right now.
 pub enum L2JobRequest {
-    /// Ping `target` from `source_ip` - the address the caller intends to
-    /// send from, not necessarily this interface's own configured address.
-    Ping {
-        source_ip: IpAddr,
-        target: IpAddr,
-        prefix_len: u8,
-        vlan: Option<u16>,
-        timeout: Duration,
-        respond_to: oneshot::Sender<L2PingOutcomeWire>,
-    },
-    /// Same idea as `Ping`, but a bare ARP (V4) / Neighbor Solicitation
-    /// (V6) exchange instead of a full ICMP echo.
-    ArpPing {
-        source_ip: IpAddr,
-        target: IpAddr,
-        vlan: Option<u16>,
-        timeout: Duration,
-        respond_to: oneshot::Sender<L2PingOutcomeWire>,
-    },
-    /// Same idea as `Ping`, but an ICMP Timestamp request/reply instead of
-    /// echo - IPv4-only, see `l2_engine::do_timestamp_ping`.
-    TimestampPing {
-        source_ip: IpAddr,
-        target: IpAddr,
-        prefix_len: u8,
-        vlan: Option<u16>,
-        timeout: Duration,
-        respond_to: oneshot::Sender<L2PingOutcomeWire>,
-    },
+    Ping { ping: L2Ping, respond_to: oneshot::Sender<L2PingOutcome> },
     /// Check whether `candidate` (a source address under consideration,
     /// *not* a ping target) is already claimed by someone else.
     CheckDuplicate {
         candidate: IpAddr,
         vlan: Option<u16>,
         timeout: Duration,
-        respond_to: oneshot::Sender<L2DuplicateOutcomeWire>,
+        respond_to: oneshot::Sender<L2DuplicateOutcome>,
     },
 }
 
 impl L2JobRequest {
-    fn fail_not_active(self) {
-        let message = "L2 mode is not active".to_owned();
-        match self {
-            L2JobRequest::Ping { respond_to, .. } => {
-                let _ = respond_to.send(L2PingOutcomeWire::Error(message));
-            }
-            L2JobRequest::ArpPing { respond_to, .. } => {
-                let _ = respond_to.send(L2PingOutcomeWire::Error(message));
-            }
-            L2JobRequest::TimestampPing { respond_to, .. } => {
-                let _ = respond_to.send(L2PingOutcomeWire::Error(message));
-            }
-            L2JobRequest::CheckDuplicate { respond_to, .. } => {
-                let _ = respond_to.send(L2DuplicateOutcomeWire::Error(message));
-            }
-        }
-    }
-
     fn into_message_and_reply(self, id: u64) -> (L2Message, PendingReply) {
         match self {
-            L2JobRequest::Ping {
-                source_ip,
-                target,
-                prefix_len,
-                vlan,
-                timeout,
-                respond_to,
-            } => (
-                L2Message::PingRequest {
-                    id,
-                    source_ip,
-                    target,
-                    prefix_len,
-                    vlan,
-                    timeout_ms: timeout.as_millis() as u32,
-                },
-                PendingReply::Ping(respond_to),
-            ),
-            L2JobRequest::ArpPing {
-                source_ip,
-                target,
-                vlan,
-                timeout,
-                respond_to,
-            } => (
-                L2Message::ArpPingRequest {
-                    id,
-                    source_ip,
-                    target,
-                    vlan,
-                    timeout_ms: timeout.as_millis() as u32,
-                },
-                // Reuses `PendingReply::Ping` - an ARP ping's reply is
-                // handled identically to an ICMP ping's once it's a
-                // `L2PingOutcomeWire` in hand; only the wire message tag
-                // that produced it differs (see the `incoming` match in
-                // `l2_manager_task`).
-                PendingReply::Ping(respond_to),
-            ),
-            L2JobRequest::TimestampPing {
-                source_ip,
-                target,
-                prefix_len,
-                vlan,
-                timeout,
-                respond_to,
-            } => (
-                L2Message::TimestampPingRequest {
-                    id,
-                    source_ip,
-                    target,
-                    prefix_len,
-                    vlan,
-                    timeout_ms: timeout.as_millis() as u32,
-                },
-                // Same reasoning as `ArpPing` above.
-                PendingReply::Ping(respond_to),
-            ),
-            L2JobRequest::CheckDuplicate {
-                candidate,
-                vlan,
-                timeout,
-                respond_to,
-            } => (
-                L2Message::DuplicateCheckRequest {
-                    id,
-                    candidate,
-                    vlan,
-                    timeout_ms: timeout.as_millis() as u32,
-                },
+            L2JobRequest::Ping { ping, respond_to } => {
+                (L2Message::PingRequest { id, ping }, PendingReply::Ping(respond_to))
+            }
+            L2JobRequest::CheckDuplicate { candidate, vlan, timeout, respond_to } => (
+                L2Message::DuplicateCheckRequest { id, candidate, vlan, timeout },
                 PendingReply::Duplicate(respond_to),
             ),
         }
@@ -224,18 +113,18 @@ impl L2JobRequest {
 }
 
 enum PendingReply {
-    Ping(oneshot::Sender<L2PingOutcomeWire>),
-    Duplicate(oneshot::Sender<L2DuplicateOutcomeWire>),
+    Ping(oneshot::Sender<L2PingOutcome>),
+    Duplicate(oneshot::Sender<L2DuplicateOutcome>),
 }
 
 impl PendingReply {
     fn fail(self, message: String) {
         match self {
             PendingReply::Ping(tx) => {
-                let _ = tx.send(L2PingOutcomeWire::Error(message));
+                let _ = tx.send(L2PingOutcome::Error(message));
             }
             PendingReply::Duplicate(tx) => {
-                let _ = tx.send(L2DuplicateOutcomeWire::Error(message));
+                let _ = tx.send(L2DuplicateOutcome::Error(message));
             }
         }
     }
@@ -352,11 +241,11 @@ async fn run_manager(
 
             maybe_job = job_rx.recv() => {
                 let Some(job) = maybe_job else { break };
+                let id = next_id;
+                next_id += 1;
+                let (message, reply) = job.into_message_and_reply(id);
                 match &mut session {
                     Some(sess) => {
-                        let id = next_id;
-                        next_id += 1;
-                        let (message, reply) = job.into_message_and_reply(id);
                         match l2_ipc::send_message(&mut sess.write_half, &message).await {
                             Ok(()) => {
                                 pending.insert(id, reply);
@@ -366,7 +255,7 @@ async fn run_manager(
                             }
                         }
                     }
-                    None => job.fail_not_active(),
+                    None => reply.fail("L2 mode is not active".to_owned()),
                 }
             }
 
@@ -377,20 +266,6 @@ async fn run_manager(
             incoming = async { helper_rx.as_mut().unwrap().recv().await }, if helper_rx.is_some() => {
                 match incoming {
                     Some(L2Message::PingResponse { id, outcome }) => {
-                        if let Some(PendingReply::Ping(tx)) = pending.remove(&id) {
-                            let _ = tx.send(outcome);
-                        }
-                    }
-                    Some(L2Message::ArpPingResponse { id, outcome }) => {
-                        // Same `PendingReply::Ping` slot a `PingResponse`
-                        // would resolve - see the comment in
-                        // `into_message_and_reply` above.
-                        if let Some(PendingReply::Ping(tx)) = pending.remove(&id) {
-                            let _ = tx.send(outcome);
-                        }
-                    }
-                    Some(L2Message::TimestampPingResponse { id, outcome }) => {
-                        // Same reasoning as `ArpPingResponse` above.
                         if let Some(PendingReply::Ping(tx)) = pending.remove(&id) {
                             let _ = tx.send(outcome);
                         }
@@ -632,6 +507,7 @@ fn spawn_elevated(_exe: &Path, _endpoint: &str) -> Result<Option<Child>, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::l2_ipc::L2PingMethod;
 
     /// The endpoint is named after the process, so only one test at a time
     /// can use it.
@@ -669,21 +545,22 @@ mod tests {
             self.status.get()
         }
 
-        async fn ping(&self) -> oneshot::Receiver<L2PingOutcomeWire> {
+        async fn ping(&self) -> oneshot::Receiver<L2PingOutcome> {
             let (respond_to, rx) = oneshot::channel();
-            let job = L2JobRequest::Ping {
+            let ping = L2Ping {
                 source_ip: "10.0.0.1".parse().unwrap(),
                 target: "10.0.0.2".parse().unwrap(),
                 prefix_len: 24,
                 vlan: Some(5),
                 timeout: Duration::from_millis(250),
-                respond_to,
+                method: L2PingMethod::Icmp,
             };
+            let job = L2JobRequest::Ping { ping, respond_to };
             assert!(self.jobs.send(job).await.is_ok());
             rx
         }
 
-        async fn check_duplicate(&self) -> oneshot::Receiver<L2DuplicateOutcomeWire> {
+        async fn check_duplicate(&self) -> oneshot::Receiver<L2DuplicateOutcome> {
             let (respond_to, rx) = oneshot::channel();
             let job = L2JobRequest::CheckDuplicate {
                 candidate: "10.0.0.1".parse().unwrap(),
@@ -735,8 +612,8 @@ mod tests {
         (manager, helper)
     }
 
-    fn is_error(outcome: Result<L2PingOutcomeWire, oneshot::error::RecvError>, text: &str) -> bool {
-        matches!(outcome, Ok(L2PingOutcomeWire::Error(e)) if e.contains(text))
+    fn is_error(outcome: Result<L2PingOutcome, oneshot::error::RecvError>, text: &str) -> bool {
+        matches!(outcome, Ok(L2PingOutcome::Error(e)) if e.contains(text))
     }
 
     #[tokio::test]
@@ -749,26 +626,25 @@ mod tests {
             (manager.ping().await, manager.ping().await, manager.check_duplicate().await);
         let mut ids = Vec::new();
         for _ in 0..2 {
-            let Some(L2Message::PingRequest { id, prefix_len: 24, vlan: Some(5), timeout_ms: 250, .. }) =
-                helper.receive().await
-            else {
+            let Some(L2Message::PingRequest { id, ping }) = helper.receive().await else {
                 panic!("not the ping that was asked for")
             };
+            assert_eq!((ping.prefix_len, ping.vlan, ping.timeout), (24, Some(5), Duration::from_millis(250)));
             ids.push(id);
         }
         let Some(L2Message::DuplicateCheckRequest { id, .. }) = helper.receive().await else {
             panic!("not the duplicate check that was asked for")
         };
         // Answered in another order than asked, with a stray answer before.
-        helper.send(L2Message::PingResponse { id: 999, outcome: L2PingOutcomeWire::Timeout { neighbor: None } }).await;
-        helper.send(L2Message::DuplicateCheckResponse { id, outcome: L2DuplicateOutcomeWire::Clear }).await;
+        helper.send(L2Message::PingResponse { id: 999, outcome: L2PingOutcome::Timeout { neighbor: None } }).await;
+        helper.send(L2Message::DuplicateCheckResponse { id, outcome: L2DuplicateOutcome::Clear }).await;
         helper
-            .send(L2Message::PingResponse { id: ids[1], outcome: L2PingOutcomeWire::Success { rtt_us: 2, neighbor: l2_ipc::L2Neighbor { mac: String::new(), gateway: None } } })
+            .send(L2Message::PingResponse { id: ids[1], outcome: L2PingOutcome::Success { rtt: Duration::from_micros(2), neighbor: l2_ipc::L2Neighbor { mac: String::new(), gateway: None } } })
             .await;
-        helper.send(L2Message::PingResponse { id: ids[0], outcome: L2PingOutcomeWire::Timeout { neighbor: None } }).await;
-        assert!(matches!(check.await, Ok(L2DuplicateOutcomeWire::Clear)));
-        assert!(matches!(second.await, Ok(L2PingOutcomeWire::Success { rtt_us: 2, .. })));
-        assert!(matches!(first.await, Ok(L2PingOutcomeWire::Timeout { neighbor: None })));
+        helper.send(L2Message::PingResponse { id: ids[0], outcome: L2PingOutcome::Timeout { neighbor: None } }).await;
+        assert!(matches!(check.await, Ok(L2DuplicateOutcome::Clear)));
+        assert!(matches!(second.await, Ok(L2PingOutcome::Success { rtt, .. }) if rtt == Duration::from_micros(2)));
+        assert!(matches!(first.await, Ok(L2PingOutcome::Timeout { neighbor: None })));
     }
 
     #[tokio::test]
@@ -871,7 +747,7 @@ mod tests {
         }
         manager.status_when(declined).await;
         for _ in 0..50 {
-            assert!(!matches!(manager.ping().await.await, Ok(L2PingOutcomeWire::Success { .. })));
+            assert!(!matches!(manager.ping().await.await, Ok(L2PingOutcome::Success { .. })));
             manager.commands.send(L2Command::Start).await.unwrap();
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1073,36 +949,23 @@ mod tests {
         let addr = |last: u8| format!("{net}.{last}").parse::<IpAddr>().unwrap();
         let (us, helper, free) = (addr(1), addr(2), addr(99));
         let timeout = Duration::from_millis(500);
-        type Job = fn(IpAddr, IpAddr, Duration, oneshot::Sender<L2PingOutcomeWire>) -> L2JobRequest;
-        let jobs: [Job; 3] = [
-            |source_ip, target, timeout, respond_to| {
-                L2JobRequest::Ping { source_ip, target, prefix_len: 24, vlan: None, timeout, respond_to }
-            },
-            |source_ip, target, timeout, respond_to| {
-                L2JobRequest::ArpPing { source_ip, target, vlan: None, timeout, respond_to }
-            },
-            |source_ip, target, timeout, respond_to| {
-                L2JobRequest::TimestampPing { source_ip, target, prefix_len: 24, vlan: None, timeout, respond_to }
-            },
-        ];
-        for (n, job) in jobs.into_iter().enumerate() {
-            let (respond_to, answer) = oneshot::channel();
-            assert!(manager.jobs.send(job(helper, us, timeout, respond_to)).await.is_ok());
-            let outcome = answer.await.unwrap();
-            assert!(matches!(outcome, L2PingOutcomeWire::Success { .. }), "job {n}: {outcome:?}");
-            let (respond_to, answer) = oneshot::channel();
-            assert!(manager.jobs.send(job(helper, free, timeout, respond_to)).await.is_ok());
-            let outcome = answer.await.unwrap();
-            assert!(!matches!(outcome, L2PingOutcomeWire::Success { .. }), "job {n}: {outcome:?}");
+        for method in [L2PingMethod::Icmp, L2PingMethod::ArpNdp, L2PingMethod::Timestamp] {
+            for (target, there) in [(us, true), (free, false)] {
+                let (respond_to, answer) = oneshot::channel();
+                let ping = L2Ping { source_ip: helper, target, prefix_len: 24, vlan: None, timeout, method };
+                assert!(manager.jobs.send(L2JobRequest::Ping { ping, respond_to }).await.is_ok());
+                let outcome = answer.await.unwrap();
+                assert_eq!(matches!(outcome, L2PingOutcome::Success { .. }), there, "{method:?}: {outcome:?}");
+            }
         }
         for (candidate, taken) in [(us, true), (free, false)] {
             let (respond_to, answer) = oneshot::channel();
             let job = L2JobRequest::CheckDuplicate { candidate, vlan: None, timeout, respond_to };
             assert!(manager.jobs.send(job).await.is_ok());
             match answer.await.unwrap() {
-                L2DuplicateOutcomeWire::Duplicate { macs } => assert!(taken && macs.len() == 1, "{macs:?}"),
-                L2DuplicateOutcomeWire::Clear => assert!(!taken),
-                L2DuplicateOutcomeWire::Error(e) => panic!("{e}"),
+                L2DuplicateOutcome::Duplicate { macs } => assert!(taken && macs.len() == 1, "{macs:?}"),
+                L2DuplicateOutcome::Clear => assert!(!taken),
+                L2DuplicateOutcome::Error(e) => panic!("{e}"),
             }
         }
 

@@ -5,6 +5,7 @@
 
 use std::io;
 use std::net::IpAddr;
+use std::time::Duration;
 #[cfg(unix)]
 use std::path::PathBuf;
 
@@ -30,55 +31,10 @@ pub enum L2Message {
     /// GUI -> Helper: please exit gracefully.
     Shutdown,
 
-    /// GUI -> Helper: perform one ICMP-over-L2 echo, from `source_ip` to
-    /// `target` - `source_ip` is the address the user intends to send from,
-    /// not necessarily this interface's own configured address, and
-    /// `prefix_len` the size of the target's network.
-    PingRequest {
-        id: u64,
-        source_ip: IpAddr,
-        target: IpAddr,
-        prefix_len: u8,
-        vlan: Option<u16>,
-        timeout_ms: u32,
-    },
+    /// GUI -> Helper: perform one ping.
+    PingRequest { id: u64, ping: L2Ping },
     /// Helper -> GUI: result of a `PingRequest` with the same `id`.
-    PingResponse { id: u64, outcome: L2PingOutcomeWire },
-
-    /// GUI -> Helper: same idea as `PingRequest`, but a bare ARP (V4) /
-    /// Neighbor Solicitation (V6) exchange instead of a full ICMP echo -
-    /// see `l2_engine::do_arp_ping`. Same field shape as `PingRequest`
-    /// deliberately, since the only difference is which job variant the
-    /// helper dispatches to.
-    ArpPingRequest {
-        id: u64,
-        source_ip: IpAddr,
-        target: IpAddr,
-        vlan: Option<u16>,
-        timeout_ms: u32,
-    },
-    /// Helper -> GUI: result of an `ArpPingRequest` with the same `id` -
-    /// reuses `L2PingOutcomeWire` unchanged, since an ARP/NDP ping's
-    /// possible outcomes (success-with-timing / timeout / error) are
-    /// identical in shape to an ICMP ping's.
-    ArpPingResponse { id: u64, outcome: L2PingOutcomeWire },
-
-    /// GUI -> Helper: same shape as `PingRequest`, but an ICMP Timestamp
-    /// request/reply (type 13/14) instead of echo - see
-    /// `l2_engine::do_timestamp_ping`. IPv4-only; the helper reports an
-    /// `Error` outcome if either address is IPv6 rather than silently
-    /// falling back to echo.
-    TimestampPingRequest {
-        id: u64,
-        source_ip: IpAddr,
-        target: IpAddr,
-        prefix_len: u8,
-        vlan: Option<u16>,
-        timeout_ms: u32,
-    },
-    /// Helper -> GUI: result of a `TimestampPingRequest` with the same
-    /// `id` - reuses `L2PingOutcomeWire` unchanged, same as `ArpPingResponse`.
-    TimestampPingResponse { id: u64, outcome: L2PingOutcomeWire },
+    PingResponse { id: u64, outcome: L2PingOutcome },
 
     /// GUI -> Helper: check whether more than one host answers for
     /// `candidate` - a source address the user is considering using, not a
@@ -87,12 +43,12 @@ pub enum L2Message {
         id: u64,
         candidate: IpAddr,
         vlan: Option<u16>,
-        timeout_ms: u32,
+        timeout: Duration,
     },
     /// Helper -> GUI: result of a `DuplicateCheckRequest` with the same `id`.
     DuplicateCheckResponse {
         id: u64,
-        outcome: L2DuplicateOutcomeWire,
+        outcome: L2DuplicateOutcome,
     },
 
     /// Helper -> GUI: the passive DHCP sniffer (separate from the main L2
@@ -112,12 +68,52 @@ pub enum L2Message {
     DhcpEvent(DhcpMessageWire),
 }
 
-/// Wire-friendly mirror of `l2_engine::L2PingOutcome` (microseconds
-/// instead of `Duration`, which isn't serde-friendly by default).
+/// One ping, from `source_ip` to `target`. `source_ip` is the address the user
+/// intends to send from, not necessarily this interface's own. `prefix_len` is
+/// the size of the target's network, which decides whether `target` is asked
+/// directly or through the gateway, see `l2_engine::next_hop_v4`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct L2Ping {
+    pub source_ip: IpAddr,
+    pub target: IpAddr,
+    pub prefix_len: u8,
+    pub vlan: Option<u16>,
+    pub timeout: Duration,
+    pub method: L2PingMethod,
+}
+
+/// Which flavor of reachability check a pairing performs each round, once
+/// the mandatory duplicate-check on `source_ip` (which always happens,
+/// regardless of this) has passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum L2PingMethod {
+    /// A full ICMP-over-L2 echo request/reply - the default.
+    Icmp,
+    /// A bare ARP (V4) / Neighbor Solicitation (V6) exchange instead -
+    /// faster and simpler than a full echo, and doesn't require the target
+    /// to run an IP stack that answers ICMP at all, just to be present on
+    /// the segment. See `l2_engine::do_arp_ping`.
+    ArpNdp,
+    /// An ICMP Timestamp request/reply (type 13/14) instead of echo -
+    /// IPv4-only, no IPv6 equivalent. See `l2_engine::do_timestamp_ping`.
+    Timestamp,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum L2PingOutcomeWire {
-    Success { rtt_us: u64, neighbor: L2Neighbor },
+pub enum L2PingOutcome {
+    Success { rtt: Duration, neighbor: L2Neighbor },
+    /// `neighbor` is there if the MAC address was found just before, so the
+    /// target (or gateway) is present although the ping got no answer.
     Timeout { neighbor: Option<L2Neighbor> },
+    Error(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum L2DuplicateOutcome {
+    /// Zero or one distinct MAC answered - nothing to flag.
+    Clear,
+    /// More than one distinct MAC answered for the same IP.
+    Duplicate { macs: Vec<String> },
     Error(String),
 }
 
@@ -128,14 +124,6 @@ pub struct L2Neighbor {
     /// Set if the ping went through this gateway, so `mac` is the gateway's:
     /// the MAC address of a target behind it can't be seen.
     pub gateway: Option<IpAddr>,
-}
-
-/// Wire-friendly mirror of `l2_engine::L2DuplicateOutcome`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum L2DuplicateOutcomeWire {
-    Clear,
-    Duplicate { macs: Vec<String> },
-    Error(String),
 }
 
 /// The concrete stream type on the GUI side - the IPC *server*, always: the
@@ -402,18 +390,21 @@ mod tests {
             L2Message::Ready { detail: "two\nlines \u{e4}".to_owned() },
             L2Message::PingRequest {
                 id: u64::MAX,
-                source_ip: ip("10.0.0.1"),
-                target: ip("10.0.0.2"),
-                prefix_len: 24,
-                vlan: Some(7),
-                timeout_ms: 1000,
+                ping: L2Ping {
+                    source_ip: ip("10.0.0.1"),
+                    target: ip("10.0.0.2"),
+                    prefix_len: 24,
+                    vlan: Some(7),
+                    timeout: Duration::from_millis(1000),
+                    method: L2PingMethod::Timestamp,
+                },
             },
-            L2Message::DuplicateCheckRequest { id: 2, candidate: ip("2001:db8::1"), vlan: None, timeout_ms: 1 },
-            L2Message::PingResponse { id: 1, outcome: L2PingOutcomeWire::Success { rtt_us: 3, neighbor: neighbor.clone() } },
-            L2Message::PingResponse { id: 2, outcome: L2PingOutcomeWire::Timeout { neighbor: Some(neighbor) } },
+            L2Message::DuplicateCheckRequest { id: 2, candidate: ip("2001:db8::1"), vlan: None, timeout: Duration::from_millis(1) },
+            L2Message::PingResponse { id: 1, outcome: L2PingOutcome::Success { rtt: Duration::from_nanos(322_263), neighbor: neighbor.clone() } },
+            L2Message::PingResponse { id: 2, outcome: L2PingOutcome::Timeout { neighbor: Some(neighbor) } },
             L2Message::DuplicateCheckResponse {
                 id: 2,
-                outcome: L2DuplicateOutcomeWire::Duplicate { macs: vec!["02:00:00:00:00:01".to_owned()] },
+                outcome: L2DuplicateOutcome::Duplicate { macs: vec!["02:00:00:00:00:01".to_owned()] },
             },
             L2Message::DhcpSnifferStatus { error: Some("no".to_owned()) },
             L2Message::Shutdown,

@@ -5,7 +5,7 @@ use eframe::egui;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::net::l2::L2Readiness;
-use crate::net::l2_ipc::L2DuplicateOutcomeWire;
+use crate::net::l2_ipc::L2DuplicateOutcome;
 use crate::net::l2_manager::{L2Command, L2JobRequest, L2Status, SharedL2Status, readiness_after};
 use crate::net::l2_pinger::{L2PingEntry, L2Phase, L2PingerCommand, L2PingerKey, L2PingMethod};
 
@@ -71,13 +71,13 @@ impl StatoriusApp {
                 Ok(outcome) => {
                     self.l2_input_check_rx = None;
                     self.l2_input_validation = match outcome {
-                        L2DuplicateOutcomeWire::Clear => L2InputValidation::Clear,
-                        L2DuplicateOutcomeWire::Duplicate { macs } => {
+                        L2DuplicateOutcome::Clear => L2InputValidation::Clear,
+                        L2DuplicateOutcome::Duplicate { macs } => {
                             L2InputValidation::Duplicate(macs)
                         }
                         // Inconclusive - the field itself parses fine, but we
                         // couldn't confirm it's clear, so don't claim green.
-                        L2DuplicateOutcomeWire::Error(reason) => {
+                        L2DuplicateOutcome::Error(reason) => {
                             L2InputValidation::Unchecked(reason, Instant::now())
                         }
                     };
@@ -716,7 +716,7 @@ mod tests {
     use super::*;
     use crate::app::ActiveTab;
     use crate::app::test_support::{Screen, test_app};
-    use crate::net::l2_ipc::{L2DuplicateOutcomeWire, L2Neighbor};
+    use crate::net::l2_ipc::{L2DuplicateOutcome, L2Neighbor};
     use crate::state::PingResult;
 
     #[test]
@@ -840,8 +840,8 @@ mod tests {
     fn the_source_address_is_checked_while_typing() {
         let mut screen = l2_tab();
         for (address, outcome, clear) in [
-            ("10.0.0.1", L2DuplicateOutcomeWire::Clear, true),
-            ("10.0.0.2", L2DuplicateOutcomeWire::Duplicate { macs: vec!["02:00:00:00:00:09".to_owned()] }, false),
+            ("10.0.0.1", L2DuplicateOutcome::Clear, true),
+            ("10.0.0.2", L2DuplicateOutcome::Duplicate { macs: vec!["02:00:00:00:00:09".to_owned()] }, false),
         ] {
             screen.write(0, address);
             assert!(matches!(screen.app.l2_input_validation, L2InputValidation::Checking));
@@ -886,7 +886,7 @@ mod tests {
             t.l2_jobs.try_recv().ok()
         };
         let Some(L2JobRequest::CheckDuplicate { respond_to, .. }) = check(&mut t.app) else { panic!() };
-        respond_to.send(L2DuplicateOutcomeWire::Error("cable unplugged".to_owned())).unwrap();
+        respond_to.send(L2DuplicateOutcome::Error("cable unplugged".to_owned())).unwrap();
         assert!(check(&mut t.app).is_none());
         let L2InputValidation::Unchecked(reason, at) = &mut t.app.l2_input_validation else { panic!() };
         assert_eq!(reason, "cable unplugged");
@@ -948,7 +948,7 @@ mod tests {
         t.app.l2_pinger_source_input = "192.168.1.50".to_owned();
         let mut screen = Screen::new(t);
         let Ok(L2JobRequest::CheckDuplicate { respond_to, .. }) = screen.l2_jobs.try_recv() else { panic!() };
-        respond_to.send(L2DuplicateOutcomeWire::Clear).unwrap();
+        respond_to.send(L2DuplicateOutcome::Clear).unwrap();
         screen.draw();
         assert!(screen.l2_jobs.try_recv().is_err(), "checked twice in the same network");
         screen.app.l2_status.set(ready());
@@ -956,7 +956,7 @@ mod tests {
         let Ok(L2JobRequest::CheckDuplicate { respond_to, .. }) = screen.l2_jobs.try_recv() else {
             panic!("no new check in another network")
         };
-        respond_to.send(L2DuplicateOutcomeWire::Duplicate { macs: vec!["02:00:00:00:00:09".to_owned()] }).unwrap();
+        respond_to.send(L2DuplicateOutcome::Duplicate { macs: vec!["02:00:00:00:00:09".to_owned()] }).unwrap();
         screen.draw();
         assert!(matches!(screen.app.l2_input_validation, L2InputValidation::Duplicate(_)));
     }
@@ -1008,7 +1008,7 @@ mod tests {
         t.app.l2_pinger_source_input = "192.168.1.50".to_owned();
         let mut screen = Screen::new(t);
         let Ok(L2JobRequest::CheckDuplicate { respond_to, .. }) = screen.l2_jobs.try_recv() else { panic!() };
-        respond_to.send(L2DuplicateOutcomeWire::Clear).unwrap();
+        respond_to.send(L2DuplicateOutcome::Clear).unwrap();
         screen.draw();
         assert!(screen.app.l2_input_validation == L2InputValidation::Clear);
         screen.app.l2_status.set(L2Status::Off);

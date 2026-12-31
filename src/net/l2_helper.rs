@@ -20,9 +20,9 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 
 use super::dhcp::DhcpMessageWire;
 use super::dhcp_sniffer;
-use super::l2_engine::{self, Change, L2DuplicateOutcome, L2Job, L2PingOutcome};
+use super::l2_engine::{self, Change, L2Job};
 use super::l2_frame::{self, InterfaceContext};
-use super::l2_ipc::{self, L2DuplicateOutcomeWire, L2Message, L2PingOutcomeWire};
+use super::l2_ipc::{self, L2DuplicateOutcome, L2Message, L2PingOutcome};
 
 /// The helper process, from its start on. Not `async`, as privileges can only be
 /// given up for all threads while there is just one.
@@ -207,148 +207,25 @@ async fn serve<R, W>(
             incoming = l2_ipc::recv_message(&mut reader) => {
         match incoming {
             Ok(Some(L2Message::Shutdown)) | Ok(None) => break,
-            Ok(Some(L2Message::PingRequest {
-                        id,
-                        source_ip,
-                        target,
-                        prefix_len,
-                        vlan,
-                        timeout_ms,
-                    })) => {
-                let (tx, rx) = oneshot::channel();
-                let job = L2Job::Ping {
-                    source_ip,
-                    target,
-                    prefix_len,
-                    vlan,
-                    timeout: std::time::Duration::from_millis(timeout_ms as u64),
-                    respond_to: tx,
-                };
-                if job_tx.send(job).is_err() {
-                    let _ = send(
-                        &writer,
-                        &L2Message::PingResponse {
-                            id,
-                            outcome: L2PingOutcomeWire::Error("L2 engine unavailable".to_owned()),
-                        },
-                    )
-                        .await;
-                    continue;
-                }
+            Ok(Some(L2Message::PingRequest { id, ping })) => {
+                let (respond_to, rx) = oneshot::channel();
+                let _ = job_tx.send(L2Job::Ping { ping, respond_to });
                 // Each request's own wait happens on its own spawned task, so
                 // a slow ping never blocks reading the *next* incoming
                 // request off the connection - only the engine's single
                 // dedicated thread enforces "one ping in flight at a time".
                 let writer = writer.clone();
                 tokio::spawn(async move {
-                    let outcome = ping_outcome_to_wire(rx.await);
+                    let outcome = rx.await.unwrap_or_else(|_| L2PingOutcome::Error(NO_ENGINE.to_owned()));
                     let _ = send(&writer, &L2Message::PingResponse { id, outcome }).await;
                 });
             }
-            Ok(Some(L2Message::ArpPingRequest {
-                        id,
-                        source_ip,
-                        target,
-                        vlan,
-                        timeout_ms,
-                    })) => {
-                let (tx, rx) = oneshot::channel();
-                let job = L2Job::ArpPing {
-                    source_ip,
-                    target,
-                    vlan,
-                    timeout: std::time::Duration::from_millis(timeout_ms as u64),
-                    respond_to: tx,
-                };
-                if job_tx.send(job).is_err() {
-                    let _ = send(
-                        &writer,
-                        &L2Message::ArpPingResponse {
-                            id,
-                            outcome: L2PingOutcomeWire::Error("L2 engine unavailable".to_owned()),
-                        },
-                    )
-                        .await;
-                    continue;
-                }
+            Ok(Some(L2Message::DuplicateCheckRequest { id, candidate, vlan, timeout })) => {
+                let (respond_to, rx) = oneshot::channel();
+                let _ = job_tx.send(L2Job::CheckDuplicate { candidate, vlan, timeout, respond_to });
                 let writer = writer.clone();
                 tokio::spawn(async move {
-                    let outcome = ping_outcome_to_wire(rx.await);
-                    let _ = send(&writer, &L2Message::ArpPingResponse { id, outcome }).await;
-                });
-            }
-            Ok(Some(L2Message::TimestampPingRequest {
-                        id,
-                        source_ip,
-                        target,
-                        prefix_len,
-                        vlan,
-                        timeout_ms,
-                    })) => {
-                let (tx, rx) = oneshot::channel();
-                let job = L2Job::TimestampPing {
-                    source_ip,
-                    target,
-                    prefix_len,
-                    vlan,
-                    timeout: std::time::Duration::from_millis(timeout_ms as u64),
-                    respond_to: tx,
-                };
-                if job_tx.send(job).is_err() {
-                    let _ = send(
-                        &writer,
-                        &L2Message::TimestampPingResponse {
-                            id,
-                            outcome: L2PingOutcomeWire::Error("L2 engine unavailable".to_owned()),
-                        },
-                    )
-                        .await;
-                    continue;
-                }
-                let writer = writer.clone();
-                tokio::spawn(async move {
-                    let outcome = ping_outcome_to_wire(rx.await);
-                    let _ = send(&writer, &L2Message::TimestampPingResponse { id, outcome }).await;
-                });
-            }
-            Ok(Some(L2Message::DuplicateCheckRequest {
-                        id,
-                        candidate,
-                        vlan,
-                        timeout_ms,
-                    })) => {
-                let (tx, rx) = oneshot::channel();
-                let job = L2Job::CheckDuplicate {
-                    candidate,
-                    vlan,
-                    timeout: std::time::Duration::from_millis(timeout_ms as u64),
-                    respond_to: tx,
-                };
-                if job_tx.send(job).is_err() {
-                    let _ = send(
-                        &writer,
-                        &L2Message::DuplicateCheckResponse {
-                            id,
-                            outcome: L2DuplicateOutcomeWire::Error(
-                                "L2 engine unavailable".to_owned(),
-                            ),
-                        },
-                    )
-                        .await;
-                    continue;
-                }
-                let writer = writer.clone();
-                tokio::spawn(async move {
-                    let outcome = match rx.await {
-                        Ok(L2DuplicateOutcome::Clear) => L2DuplicateOutcomeWire::Clear,
-                        Ok(L2DuplicateOutcome::Duplicate { macs }) => {
-                            L2DuplicateOutcomeWire::Duplicate { macs }
-                        }
-                        Ok(L2DuplicateOutcome::Error(e)) => L2DuplicateOutcomeWire::Error(e),
-                        Err(_) => {
-                            L2DuplicateOutcomeWire::Error("engine dropped the request".to_owned())
-                        }
-                    };
+                    let outcome = rx.await.unwrap_or_else(|_| L2DuplicateOutcome::Error(NO_ENGINE.to_owned()));
                     let _ = send(&writer, &L2Message::DuplicateCheckResponse { id, outcome }).await;
                 });
             }
@@ -363,17 +240,8 @@ async fn serve<R, W>(
     }
 }
 
-/// The engine's answer to any kind of ping, as sent to the GUI.
-fn ping_outcome_to_wire(outcome: Result<L2PingOutcome, oneshot::error::RecvError>) -> L2PingOutcomeWire {
-    match outcome {
-        Ok(L2PingOutcome::Success { rtt, neighbor }) => {
-            L2PingOutcomeWire::Success { rtt_us: rtt.as_micros() as u64, neighbor }
-        }
-        Ok(L2PingOutcome::Timeout { neighbor }) => L2PingOutcomeWire::Timeout { neighbor },
-        Ok(L2PingOutcome::Error(e)) => L2PingOutcomeWire::Error(e),
-        Err(_) => L2PingOutcomeWire::Error("engine dropped the request".to_owned()),
-    }
-}
+/// The answer to a request the engine drops, also because it has ended.
+const NO_ENGINE: &str = "L2 engine unavailable";
 
 async fn send<W>(writer: &Arc<Mutex<W>>, msg: &L2Message) -> std::io::Result<()>
 where
@@ -447,13 +315,5 @@ pub(super) mod tests {
         assert!(matches!(next().await, L2Message::DhcpEvent(_)));
         drop(changes_tx);
         sniffing.await.unwrap();
-    }
-
-    #[test]
-    fn round_trip_times_below_a_millisecond_reach_the_gui() {
-        let neighbor = l2_ipc::L2Neighbor { mac: String::new(), gateway: None };
-        let rtt = Duration::from_nanos(322_263);
-        let outcome = ping_outcome_to_wire(Ok(L2PingOutcome::Success { rtt, neighbor }));
-        assert!(matches!(outcome, L2PingOutcomeWire::Success { rtt_us: 322, .. }), "{outcome:?}");
     }
 }

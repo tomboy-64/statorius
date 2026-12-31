@@ -7,7 +7,7 @@ use crate::net::dns::{DnsCommand, SharedDnsServers};
 use crate::net::dns_server::DnsServer;
 use crate::net::dns_query::{QueryOutcome, TraceOutcome};
 use crate::net::l2::L2Readiness;
-use crate::net::l2_ipc::L2DuplicateOutcomeWire;
+use crate::net::l2_ipc::L2DuplicateOutcome;
 use crate::net::l2_manager::{L2Command, L2JobRequest, SharedL2Status};
 use crate::net::l2_pinger::{L2PingMethod, L2PingerCommand, L2PingerState};
 use crate::state::{PingKey, SharedState, WorkerCommand};
@@ -120,7 +120,7 @@ pub struct StatoriusApp {
     /// matching the live input, instead of re-checking every single frame.
     l2_input_validated_for: String,
     l2_input_validation: L2InputValidation,
-    l2_input_check_rx: Option<oneshot::Receiver<L2DuplicateOutcomeWire>>,
+    l2_input_check_rx: Option<oneshot::Receiver<L2DuplicateOutcome>>,
 
     // --- L2 Pingers: channels/state ---
     l2_pinger_tx: mpsc::Sender<L2PingerCommand>,
