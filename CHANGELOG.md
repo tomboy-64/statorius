@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.1-pre1
+
+- New MTU tab: finds the largest packet that reaches a target without being fragmented, and the matching MSS. One scan per click, without administrator rights.
+- It also works where the ICMP messages about packets that are too big are blocked, and tells packet loss and congestion apart from a size limit.
+- Pings and TCP segments measure the way to the target. With a TCP port whose service sends enough, such as HTTPS, the way back is measured too (Linux only).
+- The tab shows every step while it scans, names the hop where the limit is, and explains what it found, for example black holes, routers that state a wrong MTU, or an MSS that doesn't fit the path. The report can be copied as text.
+
 ## 0.9.0
 
 - No changes to the program itself since 0.9.0-rc18.
