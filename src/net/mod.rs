@@ -344,7 +344,6 @@ mod tests {
             for payload_size in [56, 3000] {
                 let method = PingMethod::Icmp { payload_size };
                 let key = method.key(target, 0);
-                // The sizes share a row, so one has to be over before the next.
                 tx.send(start(target, method)).unwrap();
                 let rows = rows_when(&state, |r| r.iter().any(|e| e.attempts == 1 && !e.running)).await;
                 assert_eq!(rows.len(), 1, "{target}, {payload_size} bytes");

@@ -50,8 +50,8 @@ pub enum PingProto {
 }
 
 /// Identity of one pinger: target address (+ interface for a link-local IPv6
-/// address) + protocol (+ port, `0` for ICMP; + TLS, host name and path for HTTP, + query
-/// for DNS). The same address can therefore have an ICMP, a TCP and a UDP pinger side by side, and e.g.
+/// address) + protocol (+ port, `0` for ICMP; + payload size for ICMP, + TLS, host name and
+/// path for HTTP, + query for DNS). The same address can therefore have an ICMP, a TCP and a UDP pinger side by side, and e.g.
 /// TCP/22 next to TCP/443; (re)starting with an identical key restarts that
 /// pinger instead of adding another.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -62,6 +62,9 @@ pub struct PingKey {
     pub scope: u32,
     pub proto: PingProto,
     pub port: u16,
+    /// ICMP only, `0` otherwise: small packets often get through where large
+    /// ones don't, so the results of one size say nothing about another.
+    pub payload_size: usize,
     /// HTTP only: virtual hosts share an address and port, so what is asked
     /// for tells pingers apart as well.
     pub http: Option<Arc<HttpRequest>>,
@@ -89,6 +92,10 @@ impl PingMethod {
             | PingMethod::Http { port, .. }
             | PingMethod::Dns { port, .. } => *port,
         };
+        let payload_size = match self {
+            PingMethod::Icmp { payload_size } => *payload_size,
+            _ => 0,
+        };
         let http = match self {
             PingMethod::Http { request, .. } => Some(request.clone()),
             _ => None,
@@ -97,14 +104,15 @@ impl PingMethod {
             PingMethod::Dns { query, .. } => Some(query.clone()),
             _ => None,
         };
-        PingKey { target, scope, proto: self.proto(), port, http, dns }
+        PingKey { target, scope, proto: self.proto(), port, payload_size, http, dns }
     }
 
-    /// Short label for the list: `ICMP`, `TCP/443`, `UDP/53`, `HTTP/80`,
+    /// Short label for the list: `ICMP`, `ICMP (1400 bytes)`, `TCP/443`, `UDP/53`, `HTTP/80`,
     /// `HTTPS/443`, `DNS/53`, `DNS/53 TCP`.
     pub fn label(&self) -> String {
         match self {
-            PingMethod::Icmp { .. } => "ICMP".to_owned(),
+            PingMethod::Icmp { payload_size: DEFAULT_ICMP_PAYLOAD_SIZE } => "ICMP".to_owned(),
+            PingMethod::Icmp { payload_size } => format!("ICMP ({payload_size} bytes)"),
             PingMethod::Tcp { port } => format!("TCP/{port}"),
             PingMethod::Udp { port } => format!("UDP/{port}"),
             PingMethod::Http { port, request } if request.tls() => format!("HTTPS/{port}"),
@@ -315,8 +323,7 @@ impl SharedState {
         match map.get_mut(&key) {
             Some(entry) => {
                 // Same key = same pinger restarted; take over whatever
-                // isn't part of the key (ICMP payload size, count, label).
-                entry.method = method;
+                // isn't part of the key (count, label).
                 entry.count = count;
                 entry.label = label;
                 if entry.successes == 0 {
@@ -408,13 +415,23 @@ mod tests {
         st.ensure_target(IP, 0, PingMethod::Tcp { port: 22 }, None, None);
         assert_eq!(st.snapshot().len(), 4);
 
-        // Same key again: no new row, ICMP payload size is taken over.
-        st.ensure_target(IP, 0, PingMethod::Icmp { payload_size: 1400 }, None, None);
+        // Same key again: no new row.
+        st.ensure_target(IP, 0, PingMethod::Icmp { payload_size: 56 }, None, None);
         st.ensure_target(IP, 0, PingMethod::Tcp { port: 443 }, None, None);
-        let snap = st.snapshot();
-        assert_eq!(snap.len(), 4);
-        let icmp = snap.iter().find(|e| e.key.proto == PingProto::Icmp).unwrap();
-        assert!(matches!(icmp.method, PingMethod::Icmp { payload_size: 1400 }));
+        assert_eq!(st.snapshot().len(), 4);
+    }
+
+    /// Times of small pings say nothing about large ones.
+    #[test]
+    fn icmp_pingers_are_told_apart_by_payload_size() {
+        let st = SharedState::new();
+        let icmp = |payload_size| PingMethod::Icmp { payload_size };
+        st.ensure_target(IP, 0, icmp(56), None, None);
+        st.record_result(&icmp(56).key(IP, 0), PingResult::Success(Duration::from_millis(1)));
+        st.ensure_target(IP, 0, icmp(8000), None, None);
+        let rows = st.snapshot();
+        let attempts: Vec<_> = rows.iter().map(|e| (e.method.label(), e.attempts)).collect();
+        assert_eq!(attempts, [("ICMP".to_owned(), 1), ("ICMP (8000 bytes)".to_owned(), 0)]);
     }
 
     #[test]
