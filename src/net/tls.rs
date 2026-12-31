@@ -254,6 +254,40 @@ struct Trust {
     checked: Instant,
 }
 
+/// The settings of every connection, and where the certificate of the last one
+/// is recorded.
+fn client_config(versions: &[&'static rustls::SupportedProtocolVersion]) -> (ClientConfig, Arc<Mutex<Option<Presented>>>) {
+    let provider = crypto_provider();
+    let presented = Arc::new(Mutex::new(None));
+    let recorder =
+        Recorder { algorithms: provider.signature_verification_algorithms, presented: presented.clone() };
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .expect("ring supports TLS 1.2 and 1.3")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(recorder))
+        .with_no_client_auth();
+    // A resumed session comes without a certificate.
+    config.resumption = Resumption::disabled();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    (config, presented)
+}
+
+/// The first message of a handshake with `host`, which a server answers with
+/// its certificate. A TLS 1.3 server may ask for other keys first, which can't
+/// happen with `only_tls12`.
+pub fn client_hello(host: &str, only_tls12: bool) -> Vec<u8> {
+    // A name that TLS doesn't accept is left out, like an address is.
+    let unnamed = || ServerName::IpAddress(std::net::Ipv4Addr::UNSPECIFIED.into());
+    let name = ServerName::try_from(host.to_owned()).unwrap_or_else(|_| unnamed());
+    let versions: &[_] = if only_tls12 { &[&rustls::version::TLS12] } else { rustls::DEFAULT_VERSIONS };
+    let mut hello = Vec::new();
+    if let Ok(mut connection) = rustls::ClientConnection::new(Arc::new(client_config(versions).0), name) {
+        let _ = connection.write_tls(&mut hello);
+    }
+    hello
+}
+
 /// TLS connections of one pinger, asking for one name.
 pub struct TlsClient {
     connector: TlsConnector,
@@ -264,19 +298,7 @@ pub struct TlsClient {
 
 impl TlsClient {
     pub fn new(name: ServerName<'static>) -> Self {
-        let provider = crypto_provider();
-        let presented = Arc::new(Mutex::new(None));
-        let recorder =
-            Recorder { algorithms: provider.signature_verification_algorithms, presented: presented.clone() };
-        let mut config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("ring supports TLS 1.2 and 1.3")
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(recorder))
-            .with_no_client_auth();
-        // A resumed session comes without a certificate.
-        config.resumption = Resumption::disabled();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let (config, presented) = client_config(rustls::DEFAULT_VERSIONS);
         Self { connector: TlsConnector::from(Arc::new(config)), name, presented, trust: None }
     }
 

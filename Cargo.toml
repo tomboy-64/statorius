@@ -107,7 +107,8 @@ libc = "0.2"
 
 # Windows-only: ShellExecuteW's "runas" verb, to UAC-elevate the L2 helper,
 # the IPv6 routing table - see src/net/ipv6_gateway.rs -, the system directory
-# (src/pcap.rs) and the process at the other end of a pipe (src/net/l2_ipc.rs)
+# (src/pcap.rs), the process at the other end of a pipe (src/net/l2_ipc.rs),
+# and the probes of the MTU scan (src/net/mtu/windows.rs)
 [target.'cfg(windows)'.dependencies]
 windows-sys = {
     version = "0.61.2",
@@ -116,6 +117,7 @@ windows-sys = {
         "Win32_NetworkManagement_IpHelper",
         "Win32_NetworkManagement_Ndis",
         "Win32_Networking_WinSock",
+        "Win32_System_IO",
         "Win32_System_Pipes",
         "Win32_System_Registry",
         "Win32_System_SystemInformation",

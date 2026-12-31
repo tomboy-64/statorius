@@ -126,7 +126,7 @@ impl RawEchoSocket {
     }
 }
 
-fn echo_request(ipv6: bool, ident: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+pub fn echo_request(ipv6: bool, ident: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
     let mut request = vec![0; ICMP_HEADER_LEN + payload.len()];
     request[0] = if ipv6 { 128 } else { 8 };
     request[4..6].copy_from_slice(&ident.to_be_bytes());

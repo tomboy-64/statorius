@@ -21,6 +21,7 @@ pub(crate) mod l2_ipc;
 pub(crate) mod l2_manager;
 pub(crate) mod l2_pinger;
 pub(crate) mod l2;
+pub(crate) mod mtu;
 mod raw_echo;
 pub(crate) mod scope;
 pub(crate) mod tls;
