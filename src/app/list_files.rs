@@ -42,9 +42,11 @@ pub fn filename(typed: &str, extension: &str) -> Result<String, String> {
 /// The row that asks for the name of a list to save or open, while `name` is
 /// `Some`. Returns the name once the user confirms it with `button` or Enter;
 /// "Cancel" closes the row. If it was `just_opened`, it gets the keyboard. Both
-/// clear the `message` about the last attempt.
+/// clear the `message` about the last attempt. `id` is the field's own: it
+/// keeps the keyboard when something appears above it.
 pub fn ask_name(
     ui: &mut egui::Ui,
+    id: &str,
     label: &str,
     button: &str,
     name: &mut Option<String>,
@@ -55,7 +57,8 @@ pub fn ask_name(
     let (confirmed, cancelled) = ui
         .horizontal(|ui| {
             ui.label(label);
-            let field = ui.add(egui::TextEdit::singleline(typed).desired_width(200.0).hint_text("filename"));
+            let field = egui::TextEdit::singleline(typed).id(egui::Id::new(id));
+            let field = ui.add(field.desired_width(200.0).hint_text("filename"));
             if just_opened {
                 field.request_focus();
             }

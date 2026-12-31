@@ -763,7 +763,7 @@ impl StatoriusApp {
             ui.colored_label(egui::Color32::RED, err);
         }
 
-        let save_now = list_files::ask_name(ui, "Save as:", "Save", &mut self.ping_list_save_input, open_save, &mut self.ping_list_io_message);
+        let save_now = list_files::ask_name(ui, "ping_list_save", "Save as:", "Save", &mut self.ping_list_save_input, open_save, &mut self.ping_list_io_message);
         if let Some(name) = save_now {
             self.save_ping_targets(&name, false);
         }
@@ -776,7 +776,7 @@ impl StatoriusApp {
             }
         }
 
-        let load_now = list_files::ask_name(ui, "Open:", "Open", &mut self.ping_list_load_input, open_load, &mut self.ping_list_io_message);
+        let load_now = list_files::ask_name(ui, "ping_list_open", "Open:", "Open", &mut self.ping_list_load_input, open_load, &mut self.ping_list_io_message);
         if let Some(name) = load_now {
             self.load_ping_targets(&name);
         }
@@ -1949,5 +1949,19 @@ mod tests {
             assert_eq!(lines, 2, "{text} once as a result and once in the timeline");
         }
         assert_eq!(screen.color("timeout"), RED);
+    }
+
+    #[test]
+    fn a_failed_lookup_does_not_interrupt_typing_a_file_name() {
+        let mut screen = Screen::new(test_app());
+        screen.write(0, "slow.example");
+        screen.press_enter();
+        let Ok(DnsCommand::Resolve { respond_to, .. }) = screen.lookups.try_recv() else { panic!("no lookup") };
+        screen.click("\u{1F4BE}");
+        screen.type_text("my");
+        assert!(respond_to.send(Err("no answer".to_owned())).is_ok());
+        screen.draw();
+        screen.type_text("list");
+        assert_eq!(screen.app.ping_list_save_input.as_deref(), Some("mylist"));
     }
 }

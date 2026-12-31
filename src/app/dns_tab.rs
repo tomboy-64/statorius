@@ -108,7 +108,7 @@ impl StatoriusApp {
             ui.colored_label(egui::Color32::RED, err);
         }
 
-        let save_now = list_files::ask_name(ui, "Save as:", "Save", &mut self.dns_save_input, open_save, &mut self.dns_io_message);
+        let save_now = list_files::ask_name(ui, "dns_save", "Save as:", "Save", &mut self.dns_save_input, open_save, &mut self.dns_io_message);
         if let Some(name) = save_now {
             self.save_dns_servers(&name, false);
         }
@@ -121,7 +121,7 @@ impl StatoriusApp {
             }
         }
 
-        let load_now = list_files::ask_name(ui, "Open:", "Open", &mut self.dns_load_input, open_load, &mut self.dns_io_message);
+        let load_now = list_files::ask_name(ui, "dns_open", "Open:", "Open", &mut self.dns_load_input, open_load, &mut self.dns_io_message);
         if let Some(name) = load_now {
             self.load_dns_servers(&name);
         }
@@ -352,6 +352,7 @@ impl StatoriusApp {
             // Stays enabled while busy, as it would lose the keyboard otherwise.
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.dns_query_input)
+                    .id(egui::Id::new("dns_query_name"))
                     .desired_width(200.0)
                     .hint_text(hint),
             );
@@ -985,5 +986,18 @@ mod tests {
         assert_eq!(selected(&screen.app), ["192.0.2.53"]);
         let (is_error, message) = screen.app.dns_io_message.clone().unwrap();
         assert!(is_error && message.contains("no server addresses"), "{message}");
+    }
+
+    #[test]
+    fn a_new_server_does_not_interrupt_typing_a_name() {
+        let mut screen = Screen::new(test_app());
+        screen.click("DNS");
+        screen.write(1, "www");
+        let mut servers = screen.app.dns_shared.get();
+        servers.push(std::net::IpAddr::from([192, 0, 2, 1]).into());
+        screen.app.dns_shared.set(servers);
+        screen.draw();
+        screen.type_text(".example");
+        assert_eq!(screen.app.dns_query_input, "www.example");
     }
 }

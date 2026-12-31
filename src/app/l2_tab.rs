@@ -260,11 +260,14 @@ impl StatoriusApp {
         }
 
         let method = self.l2_pinger_method;
+        // Their ids are fixed, so that they keep the keyboard when the notices
+        // above them change, e.g. because Enter has started the helper.
         let mut fields = Vec::new();
         ui.horizontal(|ui| {
             ui.label("Source IP:");
             fields.push(ui.add(
                 egui::TextEdit::singleline(&mut self.l2_pinger_source_input)
+                    .id(egui::Id::new("l2_pinger_source"))
                     .desired_width(140.0)
                     .hint_text("192.168.1.50 or 2001:db8::50"),
             ));
@@ -275,6 +278,7 @@ impl StatoriusApp {
             ui.label("VLAN:");
             fields.push(ui.add(
                 egui::TextEdit::singleline(&mut self.l2_pinger_vlan_input)
+                    .id(egui::Id::new("l2_pinger_vlan"))
                     .desired_width(50.0)
                     .hint_text("none"),
             ));
@@ -282,6 +286,7 @@ impl StatoriusApp {
             ui.label("Target IP/mask:");
             fields.push(ui.add(
                 egui::TextEdit::singleline(&mut self.l2_pinger_target_input)
+                    .id(egui::Id::new("l2_pinger_target"))
                     .desired_width(150.0)
                     .hint_text("192.168.1.5/24 or 2001:db8::1/64"),
             ));
@@ -289,6 +294,7 @@ impl StatoriusApp {
             ui.label("Timeout (ms):");
             fields.push(ui.add(
                 egui::TextEdit::singleline(&mut self.l2_pinger_timeout_input)
+                    .id(egui::Id::new("l2_pinger_timeout"))
                     .desired_width(60.0)
                     .hint_text(DEFAULT_TIMEOUT_MS.to_string()),
             ));
@@ -903,5 +909,19 @@ mod tests {
         screen.app.active_tab = super::super::ActiveTab::L2Ping;
         screen.draw();
         assert!(screen.l2_jobs.try_recv().is_ok(), "no new check after L2 mode was switched off and on");
+    }
+
+    #[test]
+    fn the_field_keeps_the_keyboard_while_the_helper_starts() {
+        let mut t = test_app();
+        t.app.active_tab = ActiveTab::L2Ping;
+        let mut screen = Screen::new(t);
+        screen.write(0, "10.0.0.1");
+        screen.write(2, "10.0.0.2/24");
+        screen.press_enter();
+        screen.app.l2_status.set(L2Status::Starting);
+        screen.draw();
+        screen.type_text("X");
+        assert!(screen.app.l2_pinger_target_input.contains('X'), "{}", screen.app.l2_pinger_target_input);
     }
 }
