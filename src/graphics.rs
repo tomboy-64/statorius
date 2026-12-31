@@ -22,7 +22,8 @@
 //!
 //! The selection is always a *preference*, never a hard restriction: the
 //! chosen backend is tried first, then Vulkan, then OpenGL, then everything
-//! else, so a machine where the chosen backend doesn't work still gets a
+//! else, all of them with a graphics card before any with software rendering,
+//! so a machine where the chosen backend doesn't work still gets a
 //! window instead of failing at startup with "no adapter found" (with no GUI
 //! to change the setting back). An explicit `WGPU_BACKEND` environment
 //! variable overrides all of it, for troubleshooting.
@@ -191,10 +192,8 @@ fn selector(choice: BackendChoice) -> NativeAdapterSelectorMethod {
     )
 }
 
-/// Only adapters that can present to the window are considered; the backend
-/// decides first (see `BackendChoice::backend_rank`), and within a backend a
-/// discrete GPU beats an integrated one, then virtual, other, and finally
-/// software (CPU) adapters.
+/// Only adapters that can present to the window are considered, see
+/// `adapter_rank` for which of them is best.
 fn select_adapter(
     choice: BackendChoice,
     adapters: &[wgpu::Adapter],
@@ -205,14 +204,7 @@ fn select_adapter(
         .filter(|a| surface.map_or(true, |s| a.is_surface_supported(s)))
         .min_by_key(|a| {
             let info = a.get_info();
-            let device_rank = match info.device_type {
-                DeviceType::DiscreteGpu => 0,
-                DeviceType::IntegratedGpu => 1,
-                DeviceType::VirtualGpu => 2,
-                DeviceType::Cpu => 4,
-                _ => 3,
-            };
-            (choice.backend_rank(info.backend), device_rank)
+            adapter_rank(choice, info.backend, info.device_type)
         })
         .cloned()
         .ok_or_else(|| "No graphics adapter can present to the window".to_owned())?;
@@ -220,6 +212,26 @@ fn select_adapter(
     // surface creation) can be retried on the *next* backend.
     record_selected(selected.get_info().backend);
     Ok(selected)
+}
+
+/// Lower is better. The chosen backend comes first whatever it runs on.
+/// Otherwise a graphics card on any backend beats software rendering, which is
+/// slow: Mesa's Vulkan drivers include one that works on every computer. Then
+/// the backend decides, and within it a discrete GPU beats an integrated one,
+/// then virtual and other ones.
+fn adapter_rank(choice: BackendChoice, backend: Backend, device_type: DeviceType) -> (bool, bool, u8, u8) {
+    let device_rank = match device_type {
+        DeviceType::DiscreteGpu => 0,
+        DeviceType::IntegratedGpu => 1,
+        DeviceType::VirtualGpu => 2,
+        _ => 3,
+    };
+    (
+        choice.wanted_backend() != Some(backend),
+        device_type == DeviceType::Cpu,
+        choice.backend_rank(backend),
+        device_rank,
+    )
 }
 
 // ----------------------------------------------------------- fallback
@@ -792,7 +804,7 @@ impl GraphicsPanel {
             }
             ui.weak(
                 "The preferred backend is tried first and the rest follow in the order \
-                 Vulkan, OpenGL, others, so a backend that doesn't work here falls back \
+                 Vulkan, OpenGL, others, and software rendering last, so a backend that doesn't work here falls back \
                  instead of preventing startup.",
             );
 
@@ -884,6 +896,22 @@ mod tests {
         assert!(dx12.backend_rank(Backend::Dx12) < dx12.backend_rank(Backend::Vulkan));
         // The rest keeps the Auto order behind it.
         assert!(dx12.backend_rank(Backend::Vulkan) < dx12.backend_rank(Backend::Gl));
+    }
+
+    #[test]
+    fn software_rendering_is_the_last_resort_unless_chosen() {
+        let best = |choice, adapters: &[(Backend, DeviceType)]| {
+            *adapters.iter().min_by_key(|(backend, device)| adapter_rank(choice, *backend, *device)).unwrap()
+        };
+        let software = (Backend::Vulkan, DeviceType::Cpu);
+        let card = (Backend::Gl, DeviceType::Other);
+        assert_eq!(best(BackendChoice::Auto, &[software, card]), card);
+        assert_eq!(best(BackendChoice::Vulkan, &[card, software]), software);
+        assert_eq!(best(BackendChoice::Dx12, &[software, card]), card);
+        assert_eq!(best(BackendChoice::Auto, &[(Backend::Gl, DeviceType::Cpu), software]), software);
+        let (discrete, integrated) =
+            ((Backend::Vulkan, DeviceType::DiscreteGpu), (Backend::Vulkan, DeviceType::IntegratedGpu));
+        assert_eq!(best(BackendChoice::Auto, &[card, integrated, discrete]), discrete);
     }
 
     #[test]
