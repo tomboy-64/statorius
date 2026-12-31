@@ -136,6 +136,9 @@ async fn run_gui() -> eframe::Result<()> {
     options.viewport = options
         .viewport
         .with_icon(icon_data.clone())
+        // The name of the .desktop file, by which Linux desktops find the
+        // name and the icon that belong to the window.
+        .with_app_id("statorius")
         // Wide enough for the lists with all their columns and buttons.
         .with_inner_size([1000.0, 650.0])
         // Below that, the buttons of the forms would be cut off.
