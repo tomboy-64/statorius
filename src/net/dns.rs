@@ -103,7 +103,7 @@ pub struct SharedDnsServers(Arc<Mutex<Vec<DnsServer>>>);
 
 impl SharedDnsServers {
     pub fn new() -> Self {
-        Self(Arc::new(Mutex::new(list_system_dns_servers())))
+        Self(Arc::new(Mutex::new(list_system_dns_servers().unwrap_or_default())))
     }
 
     /// Every DNS server the OS currently has configured, as of the last
@@ -126,32 +126,40 @@ impl Default for SharedDnsServers {
 /// Every DNS server address the OS currently has configured (e.g.
 /// `/etc/resolv.conf` on Linux, the registry on Windows) - deduplicated,
 /// order preserved. Cheap enough to call on every refresh tick: this only
-/// re-reads local configuration, no network I/O. An unreadable/unparsable
+/// re-reads local configuration, no network I/O. A missing/unparsable
 /// configuration is treated as "no servers" rather than an error the UI
 /// has to do anything special with - the DNS tab just shows an empty
 /// list, and resolution then fails the same way it would with none
-/// selected.
-fn list_system_dns_servers() -> Vec<DnsServer> {
+/// selected. `None` if it couldn't be read just now, e.g. because too many
+/// files are open: that says nothing about the servers.
+fn list_system_dns_servers() -> Option<Vec<DnsServer>> {
     let mut seen = HashSet::new();
-    let mut servers = read_system_dns_servers();
+    let mut servers = read_system_dns_servers()?;
     servers.retain(|server| seen.insert(*server));
-    servers
+    Some(servers)
 }
 
 /// `hickory_resolver` drops the interface of a link-local server.
 #[cfg(unix)]
-fn read_system_dns_servers() -> Vec<DnsServer> {
-    std::fs::read("/etc/resolv.conf")
-        .map(|contents| super::dns_server::in_resolv_conf(&String::from_utf8_lossy(&contents)))
-        .unwrap_or_default()
+fn read_system_dns_servers() -> Option<Vec<DnsServer>> {
+    servers_in_file("/etc/resolv.conf".as_ref())
+}
+
+#[cfg(unix)]
+fn servers_in_file(resolv_conf: &std::path::Path) -> Option<Vec<DnsServer>> {
+    match std::fs::read(resolv_conf) {
+        Ok(contents) => Some(super::dns_server::in_resolv_conf(&String::from_utf8_lossy(&contents))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(_) => None,
+    }
 }
 
 #[cfg(not(unix))]
-fn read_system_dns_servers() -> Vec<DnsServer> {
+fn read_system_dns_servers() -> Option<Vec<DnsServer>> {
     let Ok((config, _opts)) = read_system_conf() else {
-        return Vec::new();
+        return Some(Vec::new());
     };
-    config.name_servers().iter().map(|ns| ns.ip.into()).collect()
+    Some(config.name_servers().iter().map(|ns| ns.ip.into()).collect())
 }
 
 /// Background task: keeps `shared` refreshed every `REFRESH_INTERVAL`, and
@@ -167,7 +175,9 @@ pub async fn dns_worker(mut rx: mpsc::Receiver<DnsCommand>, shared: SharedDnsSer
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                shared.set(list_system_dns_servers());
+                if let Some(servers) = list_system_dns_servers() {
+                    shared.set(servers);
+                }
             }
             command = rx.recv() => {
                 let Some(command) = command else { break };
@@ -812,5 +822,13 @@ pub(super) mod tests {
         .await;
         let found = resolve_on(port, "www.example.com", &[LO], corp_search()).await;
         assert_eq!(found, Ok(vec!["192.0.2.1".parse().unwrap()]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_missing_configuration_means_no_servers() {
+        let directory = std::env::temp_dir();
+        assert_eq!(servers_in_file(&directory.join("statorius-there-is-no-such-file")), Some(Vec::new()));
+        assert_eq!(servers_in_file(&directory), None, "not a file that can be read");
     }
 }

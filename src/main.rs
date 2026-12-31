@@ -39,7 +39,24 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    #[cfg(unix)]
+    allow_many_open_files();
     run_gui()
+}
+
+/// Every TCP connection attempt is an open file, and a sweep of a large network
+/// has many at the same time. Programs usually start with a limit of 1024, but
+/// may raise it.
+#[cfg(unix)]
+fn allow_many_open_files() {
+    /// The most that macOS accepts.
+    const ENOUGH: libc::rlim_t = 10_240;
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 && limit.rlim_cur < ENOUGH {
+        limit.rlim_cur = ENOUGH.min(limit.rlim_max);
+        // If this fails, there is just less room.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    }
 }
 
 #[tokio::main]
@@ -174,4 +191,15 @@ async fn run_gui() -> eframe::Result<()> {
         startup_failure::handle(error, backend_choice);
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn many_files_can_be_open() {
+        super::allow_many_open_files();
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        assert!(limit.rlim_cur >= limit.rlim_max.min(10_240), "{}", limit.rlim_cur);
+    }
 }
