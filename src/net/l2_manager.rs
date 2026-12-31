@@ -44,7 +44,7 @@ pub enum L2Status {
 }
 
 #[derive(Clone, Default)]
-pub struct SharedL2Status(Arc<Mutex<L2Status>>);
+pub struct SharedL2Status(Arc<Mutex<(L2Status, u64)>>);
 
 impl SharedL2Status {
     pub fn new() -> Self {
@@ -52,11 +52,22 @@ impl SharedL2Status {
     }
 
     pub fn get(&self) -> L2Status {
-        self.0.lock().unwrap().clone()
+        self.0.lock().unwrap().0.clone()
+    }
+
+    /// Another number whenever the helper reports that it is ready, which it
+    /// does again after a change of the network. What was found out about
+    /// addresses before that may not hold any longer.
+    pub fn network(&self) -> u64 {
+        self.0.lock().unwrap().1
     }
 
     pub(crate) fn set(&self, status: L2Status) {
-        *self.0.lock().unwrap() = status;
+        let mut current = self.0.lock().unwrap();
+        if matches!(status, L2Status::Active { .. }) {
+            current.1 += 1;
+        }
+        current.0 = status;
     }
 }
 
@@ -399,7 +410,7 @@ async fn run_manager(
                     Some(L2Message::DhcpSnifferStatus { error }) => {
                         dhcp_state.set_sniffer_error(error);
                     }
-                    // The helper works on another interface now.
+                    // The helper works in another network now.
                     Some(L2Message::Ready { detail }) => status.set(L2Status::Active { detail }),
                     Some(_) => {} // Failed/Shutdown aren't sent to us here
                     None => {
@@ -717,8 +728,10 @@ mod tests {
         helper.send(L2Message::Ready { detail: "ready".to_owned() }).await;
         let status = manager.status_when(|s| matches!(s, L2Status::Active { .. })).await;
         assert!(matches!(status, L2Status::Active { detail } if detail == "ready"));
+        let network = manager.status.network();
         helper.send(L2Message::Ready { detail: "moved".to_owned() }).await;
         manager.status_when(|s| matches!(s, L2Status::Active { detail } if detail == "moved")).await;
+        assert_ne!(manager.status.network(), network);
         (manager, helper)
     }
 

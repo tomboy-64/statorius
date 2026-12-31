@@ -314,13 +314,13 @@ pub const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Tells the engine when the interface gets other addresses or gateways, for
 /// example in another network, and lets it move when the interface comes back
-/// after it was gone, or when another one becomes the default. Each interface
-/// that was opened that way is also sent to `reopened`. Runs until the engine
+/// after it was gone, or when another one becomes the default. Each change is
+/// also sent to `changes` once the engine knows about it. Runs until the engine
 /// ends or this is aborted.
 pub async fn follow_network_changes(
     ctx: InterfaceContext,
     jobs: mpsc::UnboundedSender<L2Job>,
-    reopened: mpsc::UnboundedSender<InterfaceContext>,
+    changes: mpsc::UnboundedSender<Change>,
     interval: Duration,
 ) {
     let Ok(mut follower) = tokio::task::spawn_blocking(move || Follower::new(ctx)).await else { return };
@@ -335,9 +335,10 @@ pub async fn follow_network_changes(
         match change {
             None => {}
             Some(Change::Network(ctx)) => {
-                if jobs.send(L2Job::NetworkChanged(ctx)).is_err() {
+                if jobs.send(L2Job::NetworkChanged(ctx.clone())).is_err() {
                     return;
                 }
+                let _ = changes.send(Change::Network(ctx));
             }
             Some(Change::Interface(ctx)) => {
                 let (respond_to, opened) = oneshot::channel();
@@ -346,7 +347,7 @@ pub async fn follow_network_changes(
                 }
                 match opened.await {
                     Ok(Ok(())) => {
-                        let _ = reopened.send(ctx);
+                        let _ = changes.send(Change::Interface(ctx));
                     }
                     Ok(Err(e)) => {
                         eprintln!("l2-helper: {e}");
@@ -359,7 +360,7 @@ pub async fn follow_network_changes(
     }
 }
 
-enum Change {
+pub enum Change {
     /// The same interface has other addresses or gateways.
     Network(InterfaceContext),
     /// Another interface, or the same one again.
@@ -1682,7 +1683,8 @@ pub(super) mod veth_tests {
         assert!(ip(&format!("-n {ns} link set {far} up")));
         assert!(ip(&format!("addr add {near_ipv4} dev {near}")));
         assert!(ip(&format!("link set {near} up")));
-        let ctx = tokio::time::timeout(Duration::from_secs(5), reopened.recv()).await.unwrap().unwrap();
+        let change = tokio::time::timeout(Duration::from_secs(5), reopened.recv()).await.unwrap();
+        let Some(Change::Interface(ctx)) = change else { panic!("not opened again") };
         assert_eq!((&ctx.name, ctx.mac), (near, mac_of(near)));
         assert!(succeeded(ping().await));
         following.abort();

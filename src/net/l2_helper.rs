@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 
 use super::dhcp::DhcpMessageWire;
 use super::dhcp_sniffer;
-use super::l2_engine::{self, L2DuplicateOutcome, L2Job, L2PingOutcome};
+use super::l2_engine::{self, Change, L2DuplicateOutcome, L2Job, L2PingOutcome};
 use super::l2_frame::{self, InterfaceContext};
 use super::l2_ipc::{self, L2DuplicateOutcomeWire, L2Message, L2PingOutcomeWire};
 
@@ -109,16 +109,16 @@ async fn work_for_gui(endpoint: String) {
         eprintln!("l2-helper: failed to report status to the GUI");
         return;
     }
-    let (reopened_tx, reopened) = mpsc::unbounded_channel();
+    let (changes_tx, changes) = mpsc::unbounded_channel();
     let following = l2_engine::follow_network_changes(
         ctx,
         job_tx.clone(),
-        reopened_tx,
+        changes_tx,
         l2_engine::NETWORK_CHECK_INTERVAL,
     );
     tokio::spawn(following);
     let (news_tx, news) = mpsc::unbounded_channel();
-    tokio::spawn(sniff(dhcp_rx, reopened, news_tx));
+    tokio::spawn(sniff(dhcp_rx, changes, news_tx));
     serve(reader, writer, job_tx, news).await;
 }
 
@@ -126,12 +126,12 @@ fn opened(ctx: &InterfaceContext) -> String {
     format!("Opened '{}' in promiscuous mode.", ctx.name)
 }
 
-/// Passes what the DHCP sniffer sees on to the GUI, and starts another one on
-/// each interface the engine moves to, as the one before may be deaf. Ends with
-/// the helper.
+/// Passes what the DHCP sniffer sees on to the GUI, and says so when the network
+/// is another one. Starts another sniffer on each interface the engine moves to,
+/// as the one before may be deaf. Ends with the helper.
 async fn sniff(
     mut dhcp_rx: mpsc::UnboundedReceiver<Result<DhcpMessageWire, String>>,
-    mut reopened: mpsc::UnboundedReceiver<InterfaceContext>,
+    mut changes: mpsc::UnboundedReceiver<Change>,
     news: mpsc::UnboundedSender<L2Message>,
 ) {
     let mut sniffing = true;
@@ -149,8 +149,15 @@ async fn sniff(
                     continue;
                 }
             },
-            ctx = reopened.recv() => {
-                let Some(ctx) = ctx else { return };
+            change = changes.recv() => {
+                let ctx = match change {
+                    None => return,
+                    Some(Change::Network(ctx)) => {
+                        let _ = news.send(L2Message::Ready { detail: opened(&ctx) });
+                        continue;
+                    }
+                    Some(Change::Interface(ctx)) => ctx,
+                };
                 let detail = opened(&ctx);
                 let (rx, ready) = dhcp_sniffer::spawn_dhcp_sniffer(ctx);
                 (dhcp_rx, sniffing) = (rx, true);
@@ -420,21 +427,25 @@ pub(super) mod tests {
         let net = network(23);
         let Some(cable) = Cable::new("g", &format!("{net}.1/24"), None) else { return };
         let (dead, dhcp_rx) = mpsc::unbounded_channel();
-        let (reopened_tx, reopened) = mpsc::unbounded_channel();
+        let (changes_tx, changes) = mpsc::unbounded_channel();
         let (news_tx, mut news) = mpsc::unbounded_channel();
-        let sniffing = tokio::spawn(sniff(dhcp_rx, reopened, news_tx));
+        let sniffing = tokio::spawn(sniff(dhcp_rx, changes, news_tx));
         let mut next = async || tokio::time::timeout(Duration::from_secs(5), news.recv()).await.unwrap().unwrap();
         dead.send(Err("the interface is gone".to_owned())).unwrap();
         assert!(matches!(next().await, L2Message::DhcpSnifferStatus { error: Some(_) }));
         drop(dead);
-        reopened_tx.send(cable.context(&format!("{net}.1"))).unwrap();
+        let ctx = || cable.context(&format!("{net}.1"));
+        // Other addresses are no reason to capture anew, but the GUI has to know.
+        changes_tx.send(Change::Network(ctx())).unwrap();
+        assert!(matches!(next().await, L2Message::Ready { .. }));
+        changes_tx.send(Change::Interface(ctx())).unwrap();
         assert!(matches!(next().await, L2Message::Ready { detail } if detail.contains(&cable.near)));
         assert!(matches!(next().await, L2Message::DhcpSnifferStatus { error: None }));
         // Broadcast by the other end of the cable.
         let mut far = open_capture(&InterfaceContext { name: cable.far.clone(), ..cable.context("0.0.0.0") }).unwrap();
         far.sendpacket(&*v6_frame(None, 546, 547, &[1, 0, 0, 1, 0, 8, 0, 2, 0, 0])).unwrap();
         assert!(matches!(next().await, L2Message::DhcpEvent(_)));
-        drop(reopened_tx);
+        drop(changes_tx);
         sniffing.await.unwrap();
     }
 

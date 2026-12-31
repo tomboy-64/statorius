@@ -63,7 +63,7 @@ impl StatoriusApp {
     }
 
     /// Poll any in-flight validation check, and (re-)start one if the
-    /// source-IP/VLAN fields have changed since the last check. Called once
+    /// source-IP/VLAN fields or the network have changed since the last check. Called once
     /// per frame, only while the L2 Ping tab's form is actually shown.
     fn update_l2_input_validation(&mut self) {
         if let Some(rx) = &mut self.l2_input_check_rx {
@@ -92,9 +92,10 @@ impl StatoriusApp {
         }
 
         let key = format!(
-            "{}|{}",
+            "{}|{}|{}",
             self.l2_pinger_source_input.trim(),
-            self.l2_pinger_vlan_input.trim()
+            self.l2_pinger_vlan_input.trim(),
+            self.l2_status.network(),
         );
         let retry = matches!(&self.l2_input_validation,
             L2InputValidation::Unchecked(_, at) if at.elapsed() >= CHECK_RETRY_INTERVAL);
@@ -935,6 +936,29 @@ mod tests {
         };
         screen.click("X");
         assert!(matches!(screen.l2_pings.try_recv(), Ok(L2PingerCommand::Delete(k)) if k == key));
+    }
+
+    /// What is free in one network may be taken in the next.
+    #[test]
+    fn the_source_light_is_checked_again_in_another_network() {
+        let mut t = test_app();
+        let ready = || L2Status::Active { detail: "Opened 'eth0' in promiscuous mode.".to_owned() };
+        t.app.l2_status.set(ready());
+        t.app.active_tab = super::super::ActiveTab::L2Ping;
+        t.app.l2_pinger_source_input = "192.168.1.50".to_owned();
+        let mut screen = Screen::new(t);
+        let Ok(L2JobRequest::CheckDuplicate { respond_to, .. }) = screen.l2_jobs.try_recv() else { panic!() };
+        respond_to.send(L2DuplicateOutcomeWire::Clear).unwrap();
+        screen.draw();
+        assert!(screen.l2_jobs.try_recv().is_err(), "checked twice in the same network");
+        screen.app.l2_status.set(ready());
+        screen.draw();
+        let Ok(L2JobRequest::CheckDuplicate { respond_to, .. }) = screen.l2_jobs.try_recv() else {
+            panic!("no new check in another network")
+        };
+        respond_to.send(L2DuplicateOutcomeWire::Duplicate { macs: vec!["02:00:00:00:00:09".to_owned()] }).unwrap();
+        screen.draw();
+        assert!(matches!(screen.app.l2_input_validation, L2InputValidation::Duplicate(_)));
     }
 
     #[test]
