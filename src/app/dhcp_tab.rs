@@ -41,8 +41,8 @@ impl StatoriusApp {
                 format!("DHCP capture isn't running: {error}"),
             );
             ui.weak(
-                "L2 pinging and other L2 features are unaffected - this only \
-                 affects the DHCP tab specifically.",
+                "The capture starts again by itself when the network interface is back \
+                 or another one takes over. If it doesn't, untick and tick L2 mode.",
             );
             ui.separator();
         }

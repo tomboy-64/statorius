@@ -26,7 +26,6 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pnet_base::MacAddr;
@@ -97,6 +96,9 @@ pub enum L2Job {
     },
     /// The addresses or gateways of the interface are others now.
     NetworkChanged(InterfaceContext),
+    /// Work on this interface from now on: another one, or the same after it
+    /// was gone. The capture that is open is of no use then.
+    Reopen { ctx: InterfaceContext, respond_to: oneshot::Sender<Result<(), String>> },
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +146,10 @@ pub fn spawn_engine(
     (tx, ready_rx)
 }
 
+fn open_failure(ctx: &InterfaceContext, e: &crate::pcap::Error) -> String {
+    format!("{OPEN_FAILED} '{}': {e}", ctx.name)
+}
+
 fn engine_loop(
     mut ctx: InterfaceContext,
     mut rx: mpsc::UnboundedReceiver<L2Job>,
@@ -152,7 +158,7 @@ fn engine_loop(
     let mut cap = match open_capture(&ctx) {
         Ok(c) => c,
         Err(e) => {
-            let _ = ready_tx.send(Err(format!("{OPEN_FAILED} '{}': {e}", ctx.name)));
+            let _ = ready_tx.send(Err(open_failure(&ctx, &e)));
             return;
         }
     };
@@ -233,6 +239,14 @@ fn engine_loop(
                 // Perhaps it is another network, with the same addresses.
                 neighbor_cache.clear();
             }
+            L2Job::Reopen { ctx: new, respond_to } => {
+                let opened = open_capture(&new).map_err(|e| open_failure(&new, &e));
+                let _ = respond_to.send(opened.map(|new_cap| {
+                    cap = new_cap;
+                    ctx = new;
+                    neighbor_cache.clear();
+                }));
+            }
         }
     }
 }
@@ -241,56 +255,160 @@ fn engine_loop(
 pub const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Tells the engine when the interface gets other addresses or gateways, for
-/// example in another network. Runs until the engine ends or this is aborted.
-pub async fn follow_network_changes(ctx: InterfaceContext, jobs: mpsc::UnboundedSender<L2Job>, interval: Duration) {
-    let ctx = Arc::new(ctx);
-    let mut known: Option<NetworkState> = None;
+/// example in another network, and lets it move when the interface comes back
+/// after it was gone, or when another one becomes the default. Each interface
+/// that was opened that way is also sent to `reopened`. Runs until the engine
+/// ends or this is aborted.
+pub async fn follow_network_changes(
+    ctx: InterfaceContext,
+    jobs: mpsc::UnboundedSender<L2Job>,
+    reopened: mpsc::UnboundedSender<InterfaceContext>,
+    interval: Duration,
+) {
+    let Ok(mut follower) = tokio::task::spawn_blocking(move || Follower::new(ctx)).await else { return };
     loop {
-        let (interface, before) = (ctx.clone(), known.clone());
+        tokio::time::sleep(interval).await;
         let looked = tokio::task::spawn_blocking(move || {
-            let now = NetworkState::of(&interface)?;
-            // Only a change is worth the full look, for which `default_net`
-            // sends packets.
-            if before.is_none_or(|before| before == now) {
-                return Some((now, None));
-            }
-            let context = l2_frame::resolve_interface(&interface.name).ok()?;
-            Some((now, Some(context)))
+            let change = follower.look();
+            (follower, change)
         });
-        // Without an address or a usable state, wait for the next one.
-        let Ok(state) = looked.await else { return };
-        if let Some((now, context)) = state {
-            known = Some(now);
-            if let Some(context) = context {
-                if jobs.send(L2Job::NetworkChanged(context)).is_err() {
+        let Ok((looked, change)) = looked.await else { return };
+        follower = looked;
+        match change {
+            None => {}
+            Some(Change::Network(ctx)) => {
+                if jobs.send(L2Job::NetworkChanged(ctx)).is_err() {
                     return;
                 }
             }
+            Some(Change::Interface(ctx)) => {
+                let (respond_to, opened) = oneshot::channel();
+                if jobs.send(L2Job::Reopen { ctx: ctx.clone(), respond_to }).is_err() {
+                    return;
+                }
+                match opened.await {
+                    Ok(Ok(())) => {
+                        let _ = reopened.send(ctx);
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("l2-helper: {e}");
+                        follower.known = None; // tries again next time
+                    }
+                    Err(_) => return,
+                }
+            }
         }
-        tokio::time::sleep(interval).await;
     }
 }
 
-/// What `follow_network_changes` compares, cheap to find out.
+enum Change {
+    /// The same interface has other addresses or gateways.
+    Network(InterfaceContext),
+    /// Another interface, or the same one again.
+    Interface(InterfaceContext),
+}
+
+/// What `follow_network_changes` knows about the interfaces.
+struct Follower {
+    current: InterfaceContext,
+    /// `None` while the interface is gone or has no address.
+    known: Option<NetworkState>,
+    /// The name of the last default interface that is or was usable.
+    default: Option<String>,
+    /// A default interface that isn't usable, such as that of a VPN, which has
+    /// no MAC address.
+    rejected: Option<NetworkState>,
+}
+
+impl Follower {
+    fn new(current: InterfaceContext) -> Self {
+        let devices = crate::pcap::Device::list().unwrap_or_default();
+        let known = NetworkState::of(&current.name, current.index, &devices);
+        Self { current, known, default: default_interface(&devices), rejected: None }
+    }
+
+    /// Only a change is worth the full look with `resolve_interface`, for which
+    /// `default_net` sends packets.
+    fn look(&mut self) -> Option<Change> {
+        let devices = crate::pcap::Device::list().ok()?;
+        if let Some(name) = default_interface(&devices).filter(|name| self.default.as_ref() != Some(name)) {
+            if name == self.current.name {
+                self.default = Some(name);
+            } else {
+                let state = NetworkState::of(&name, 0, &devices);
+                if state.is_some() && state != self.rejected {
+                    if let Ok(context) = l2_frame::resolve_interface(&name) {
+                        (self.current, self.known) = (context.clone(), state);
+                        (self.default, self.rejected) = (Some(name), None);
+                        return Some(Change::Interface(context));
+                    }
+                    self.rejected = state;
+                }
+            }
+        }
+
+        let now = NetworkState::of(&self.current.name, self.current.index, &devices);
+        if now == self.known {
+            return None;
+        }
+        let Some(now) = now else {
+            self.known = None;
+            return None;
+        };
+        let context = l2_frame::resolve_interface(&self.current.name).ok()?;
+        let same = self.known.as_ref().is_some_and(|known| known.index == now.index);
+        (self.current, self.known) = (context.clone(), Some(now));
+        Some(if same { Change::Network(context) } else { Change::Interface(context) })
+    }
+}
+
+/// What a `Follower` compares, cheap to find out.
 #[derive(Clone, PartialEq)]
 struct NetworkState {
+    /// An interface that was gone comes back with another one. `None` where
+    /// that isn't known.
+    index: Option<u32>,
     addresses: Vec<IpAddr>,
     ipv4_gateway: Option<Ipv4Addr>,
     ipv6_gateway: Option<Ipv6Addr>,
 }
 
 impl NetworkState {
-    /// `None` while the interface has no address.
-    fn of(ctx: &InterfaceContext) -> Option<Self> {
-        let device = device_of(&ctx.name, ctx.ipv4, crate::pcap::Device::list().ok()?)?;
-        let mut addresses: Vec<IpAddr> = device.addresses.into_iter().map(|a| a.addr).collect();
+    /// `None` while there is no such interface or it has no address.
+    fn of(name: &str, index: u32, devices: &[crate::pcap::Device]) -> Option<Self> {
+        let device = devices.iter().find(|device| is_device_of(device, name))?;
+        let mut addresses: Vec<IpAddr> = device.addresses.iter().map(|a| a.addr).collect();
         addresses.sort();
         (!addresses.is_empty()).then(|| Self {
+            index: current_index(name),
             addresses,
-            ipv4_gateway: gateway::find_ipv4(&ctx.name, ctx.index),
-            ipv6_gateway: gateway::find_ipv6(&ctx.name, ctx.index),
+            ipv4_gateway: gateway::find_ipv4(name, index),
+            ipv6_gateway: gateway::find_ipv6(name, index),
         })
     }
+}
+
+#[cfg(target_os = "linux")]
+fn current_index(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn current_index(_name: &str) -> Option<u32> {
+    None
+}
+
+/// The name of the interface that `l2_frame::resolve_default_interface` would
+/// find, without sending packets.
+fn default_interface(devices: &[crate::pcap::Device]) -> Option<String> {
+    // Only looks up the route.
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("1.1.1.1:80").ok()?;
+    let address = socket.local_addr().ok()?.ip();
+    let device = devices.iter().find(|device| device.addresses.iter().any(|a| a.addr == address))?;
+    Some(device.name.strip_prefix(NPCAP_PREFIX).unwrap_or(&device.name).to_owned())
 }
 
 /// `pub(crate)` (not just `fn`) so `dhcp_sniffer` can open its own,
@@ -323,11 +441,17 @@ pub(crate) fn open_capture(ctx: &InterfaceContext) -> Result<crate::pcap::Captur
 ///
 /// The interface's IPv4 address is only the last resort, as several devices
 /// can have the same one.
+const NPCAP_PREFIX: &str = "\\Device\\NPF_";
+
+fn is_device_of(device: &crate::pcap::Device, name: &str) -> bool {
+    let adapter = device.name.get(NPCAP_PREFIX.len()..).filter(|_| device.name.starts_with(NPCAP_PREFIX));
+    device.name == name || adapter.is_some_and(|adapter| adapter.eq_ignore_ascii_case(name))
+}
+
 fn device_of(name: &str, ipv4: Ipv4Addr, mut devices: Vec<crate::pcap::Device>) -> Option<crate::pcap::Device> {
-    let npcap_name = format!("\\Device\\NPF_{}", name);
     let position = devices
         .iter()
-        .position(|d| d.name == name || d.name.eq_ignore_ascii_case(&npcap_name))
+        .position(|d| is_device_of(d, name))
         .or_else(|| {
             let has_address = |d: &crate::pcap::Device| d.addresses.iter().any(|a| a.addr == IpAddr::V4(ipv4));
             devices.iter().position(has_address)
@@ -1165,6 +1289,7 @@ pub(super) mod veth_tests {
     use crate::net::l2_frame::tests::icmpv6_checksum_is_valid;
     use crate::pcap::{Active, Capture, Device};
     use std::process::Command;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const TIMEOUT: Duration = Duration::from_millis(500);
@@ -1387,15 +1512,24 @@ pub(super) mod veth_tests {
         let Some(cable) = Cable::new("n", &format!("{old}.1/24"), None) else { return };
         let (tx, mut jobs) = mpsc::unbounded_channel();
         let interval = Duration::from_millis(50);
-        let following = tokio::spawn(follow_network_changes(cable.context(&format!("{old}.1")), tx, interval));
+        let (reopened, _) = mpsc::unbounded_channel();
+        let ctx = cable.context(&format!("{old}.1"));
+        let following = tokio::spawn(follow_network_changes(ctx, tx, reopened, interval));
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(jobs.try_recv().is_err());
         assert!(ip(&format!("addr del {old}.1/24 dev {}", cable.near)));
         assert!(ip(&format!("addr add {new}.1/25 dev {}", cable.near)));
         let mut next = async || {
             let job = tokio::time::timeout(Duration::from_secs(5), jobs.recv()).await.unwrap();
-            let Some(L2Job::NetworkChanged(ctx)) = job else { panic!("another job") };
-            ctx
+            match job {
+                Some(L2Job::NetworkChanged(ctx)) => ctx,
+                // It has been seen without an address.
+                Some(L2Job::Reopen { ctx, respond_to }) => {
+                    respond_to.send(Ok(())).unwrap();
+                    ctx
+                }
+                _ => panic!("another job"),
+            }
         };
         let ctx = next().await;
         assert_eq!((ctx.ipv4.to_string(), ctx.prefix_len, ctx.gateway), (format!("{new}.1"), 25, None));
@@ -1413,6 +1547,100 @@ pub(super) mod veth_tests {
         assert!(jobs.try_recv().is_err());
         drop(jobs);
         following.abort();
+    }
+
+    #[tokio::test]
+    async fn the_engine_works_again_when_its_interface_is_back() {
+        let net = network(22);
+        let (near_ipv4, far_ipv4) = (format!("{net}.1/24"), format!("{net}.2/24"));
+        let Some(cable) = Cable::new("s", &near_ipv4, Some(&far_ipv4)) else { return };
+        let ctx = cable.context(&format!("{net}.1"));
+        let (jobs, ready) = spawn_engine(ctx.clone());
+        assert_eq!(ready.await.unwrap(), Ok(()));
+        let (tx, mut reopened) = mpsc::unbounded_channel();
+        let following = tokio::spawn(follow_network_changes(ctx, jobs.clone(), tx, Duration::from_millis(50)));
+        let ping = async || {
+            let (respond_to, outcome) = oneshot::channel();
+            let address = |last: u8| format!("{net}.{last}").parse().unwrap();
+            let (source_ip, target, timeout) = (address(1), address(2), TIMEOUT);
+            let job = L2Job::Ping { source_ip, target, prefix_len: 24, vlan: None, timeout, respond_to };
+            assert!(jobs.send(job).is_ok());
+            outcome.await.unwrap()
+        };
+        assert!(succeeded(ping().await));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(reopened.try_recv().is_err());
+
+        let (near, far, ns) = (&cable.near, &cable.far, cable.namespace.as_ref().unwrap());
+        assert!(ip(&format!("link del {near}")));
+        assert!(!succeeded(ping().await));
+        assert!(ip(&format!("link add {near} type veth peer name {far} netns {ns}")));
+        assert!(ip(&format!("-n {ns} addr add {far_ipv4} dev {far}")));
+        assert!(ip(&format!("-n {ns} link set {far} up")));
+        assert!(ip(&format!("addr add {near_ipv4} dev {near}")));
+        assert!(ip(&format!("link set {near} up")));
+        let ctx = tokio::time::timeout(Duration::from_secs(5), reopened.recv()).await.unwrap().unwrap();
+        assert_eq!((&ctx.name, ctx.mac), (near, mac_of(near)));
+        assert!(succeeded(ping().await));
+        following.abort();
+    }
+
+    #[test]
+    fn the_engine_moves_with_the_default_route() {
+        let moved = std::thread::spawn(|| {
+            // This thread gets a network of its own.
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 || Device::list().is_err() {
+                return None;
+            }
+            let interfaces = [("lan0", "192.0.2"), ("wifi0", "198.51.100")];
+            for (name, net) in interfaces {
+                if !ip(&format!("link add {name} type veth peer name {name}p")) {
+                    return None;
+                }
+                assert!(ip(&format!("addr add {net}.1/24 dev {name}")));
+                assert!(ip(&format!("link set {name}p up")) && ip(&format!("link set {name} up")));
+            }
+            let route = |command, metric, (name, net)| {
+                assert!(ip(&format!("route {command} default via {net}.9 dev {name} metric {metric}")));
+            };
+            route("add", 100, interfaces[0]);
+            let mut follower = Follower::new(l2_frame::resolve_default_interface().unwrap());
+            let mut look = || match follower.look() {
+                None => "stays".to_owned(),
+                Some(Change::Network(ctx)) => format!("other network on {}", ctx.name),
+                Some(Change::Interface(ctx)) => format!("moves to {}", ctx.name),
+            };
+            let mut looks = vec![look()];
+            // Another way out, but not the preferred one.
+            route("add", 200, interfaces[1]);
+            looks.push(look());
+            route("add", 50, interfaces[1]);
+            looks.extend([look(), look()]);
+            // Offline for a moment, then back.
+            for (metric, interface) in [(50, 1), (200, 1), (100, 0)] {
+                route("del", metric, interfaces[interface]);
+            }
+            looks.push(look());
+            route("add", 100, interfaces[0]);
+            looks.extend([look(), look()]);
+            // A VPN is no place for Ethernet frames.
+            if ip("tuntap add mode tun name vpn0") {
+                assert!(ip("addr add 203.0.113.1/24 dev vpn0") && ip("link set vpn0 up"));
+                assert!(ip("route add default dev vpn0 metric 1"));
+                assert_eq!(default_interface(&Device::list().unwrap()).as_deref(), Some("vpn0"));
+                assert_eq!([look(), look()], ["stays", "stays"]);
+                assert!(ip("addr add 192.0.2.8/24 dev lan0"));
+                assert_eq!([look(), look()], ["other network on lan0", "stays"]);
+                assert!(ip("link del vpn0"));
+                assert_eq!(look(), "stays");
+            }
+            Some(looks)
+        });
+        let Some(looks) = moved.join().unwrap() else {
+            eprintln!("skipped: needs libpcap, root and the ip command");
+            return;
+        };
+        assert_eq!(looks, ["stays", "stays", "moves to wifi0", "stays", "stays", "moves to lan0", "stays"]);
     }
 
     /// The engine itself, with pings from the interface's own network.

@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use super::dhcp::DhcpMessageWire;
 use super::dhcp_sniffer;
 use super::l2_engine::{self, L2DuplicateOutcome, L2Job, L2PingOutcome};
-use super::l2_frame;
+use super::l2_frame::{self, InterfaceContext};
 use super::l2_ipc::{self, L2DuplicateOutcomeWire, L2Message, L2PingOutcomeWire};
 
 /// The helper process, from its start on. Not `async`, as privileges can only be
@@ -99,57 +99,103 @@ async fn work_for_gui(endpoint: String) {
     // Only now - with the engine's handle already open - does the DHCP
     // sniffer open its own, independent handle on the same interface.
     let (dhcp_rx, dhcp_ready) = dhcp_sniffer::spawn_dhcp_sniffer(ctx.clone());
-    let dhcp_outcome = match dhcp_ready.await {
-        Ok(result) => result,
-        Err(_) => Err("sniffer thread ended before starting up".to_owned()),
-    };
-    if send(&writer, &L2Message::DhcpSnifferStatus { error: dhcp_outcome.err() }).await.is_err() {
+    let error = sniffer_error(dhcp_ready).await;
+    if send(&writer, &L2Message::DhcpSnifferStatus { error }).await.is_err() {
         eprintln!("l2-helper: failed to report DHCP sniffer status to the GUI");
         return;
     }
 
-    let detail = format!("Opened '{}' in promiscuous mode.", ctx.name);
-    if send(&writer, &L2Message::Ready { detail }).await.is_err() {
+    if send(&writer, &L2Message::Ready { detail: opened(&ctx) }).await.is_err() {
         eprintln!("l2-helper: failed to report status to the GUI");
         return;
     }
-    let following =
-        l2_engine::follow_network_changes(ctx, job_tx.clone(), l2_engine::NETWORK_CHECK_INTERVAL);
+    let (reopened_tx, reopened) = mpsc::unbounded_channel();
+    let following = l2_engine::follow_network_changes(
+        ctx,
+        job_tx.clone(),
+        reopened_tx,
+        l2_engine::NETWORK_CHECK_INTERVAL,
+    );
     tokio::spawn(following);
-    serve(reader, writer, job_tx, dhcp_rx).await;
+    let (news_tx, news) = mpsc::unbounded_channel();
+    tokio::spawn(sniff(dhcp_rx, reopened, news_tx));
+    serve(reader, writer, job_tx, news).await;
 }
 
-/// Works for the GUI until it says to stop or goes away.
+fn opened(ctx: &InterfaceContext) -> String {
+    format!("Opened '{}' in promiscuous mode.", ctx.name)
+}
+
+/// Passes what the DHCP sniffer sees on to the GUI, and starts another one on
+/// each interface the engine moves to, as the one before may be deaf. Ends with
+/// the helper.
+async fn sniff(
+    mut dhcp_rx: mpsc::UnboundedReceiver<Result<DhcpMessageWire, String>>,
+    mut reopened: mpsc::UnboundedReceiver<InterfaceContext>,
+    news: mpsc::UnboundedSender<L2Message>,
+) {
+    let mut sniffing = true;
+    loop {
+        let message = tokio::select! {
+            // `None` means the sniffer thread itself has exited (e.g. the
+            // interface disappeared) or never started - nothing to shut down
+            // over that; the rest of the helper keeps working. The closed
+            // channel must not be asked again: it answers at once, every time.
+            dhcp_msg = dhcp_rx.recv(), if sniffing => match dhcp_msg {
+                Some(Ok(message)) => L2Message::DhcpEvent(message),
+                Some(Err(reason)) => L2Message::DhcpSnifferStatus { error: Some(reason) },
+                None => {
+                    sniffing = false;
+                    continue;
+                }
+            },
+            ctx = reopened.recv() => {
+                let Some(ctx) = ctx else { return };
+                let detail = opened(&ctx);
+                let (rx, ready) = dhcp_sniffer::spawn_dhcp_sniffer(ctx);
+                (dhcp_rx, sniffing) = (rx, true);
+                let _ = news.send(L2Message::Ready { detail });
+                L2Message::DhcpSnifferStatus { error: sniffer_error(ready).await }
+            }
+        };
+        if news.send(message).is_err() {
+            return;
+        }
+    }
+}
+
+/// Why the sniffer didn't start, once that is known.
+async fn sniffer_error(ready: oneshot::Receiver<Result<(), String>>) -> Option<String> {
+    match ready.await {
+        Ok(result) => result.err(),
+        Err(_) => Some("sniffer thread ended before starting up".to_owned()),
+    }
+}
+
+/// Works for the GUI until it says to stop or goes away. `news` are messages
+/// that it hasn't asked for.
 async fn serve<R, W>(
     mut reader: l2_ipc::Receiver<R>,
     writer: Arc<Mutex<W>>,
     job_tx: mpsc::UnboundedSender<L2Job>,
-    mut dhcp_rx: mpsc::UnboundedReceiver<Result<DhcpMessageWire, String>>,
+    mut news: mpsc::UnboundedReceiver<L2Message>,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let mut sniffing = true;
+    let mut listening = true;
     loop {
         tokio::select! {
-            // Purely passive - decoded messages get relayed to the GUI as
-            // soon as they arrive, with no id and no matching request; see
-            // `L2Message::DhcpEvent`. `None` here means the sniffer thread
-            // itself has exited (e.g. the interface disappeared) or never
-            // started - nothing to shut down over that; the rest of the
-            // helper keeps working. The closed channel must not be asked
-            // again: it answers at once, every time.
-            dhcp_msg = dhcp_rx.recv(), if sniffing => {
-                let Some(dhcp_msg) = dhcp_msg else {
-                    sniffing = false;
-                    continue;
-                };
-                let message = match dhcp_msg {
-                    Ok(message) => L2Message::DhcpEvent(message),
-                    Err(reason) => L2Message::DhcpSnifferStatus { error: Some(reason) },
-                };
-                let _ = send(&writer, &message).await;
-            }
+            // Purely passive - relayed to the GUI as soon as they arrive, with
+            // no id and no matching request; see `L2Message::DhcpEvent`. A
+            // closed channel must not be asked again: it answers at once, every
+            // time.
+            message = news.recv(), if listening => match message {
+                Some(message) => {
+                    let _ = send(&writer, &message).await;
+                }
+                None => listening = false,
+            },
 
             incoming = l2_ipc::recv_message(&mut reader) => {
         match incoming {
@@ -362,6 +408,34 @@ pub(super) mod tests {
         assert!(used < Duration::from_millis(200), "{used:?}");
         drop(gui);
         tokio::time::timeout(Duration::from_secs(5), serving).await.unwrap().unwrap();
+    }
+
+    /// The sniffer on the old interface has already ended.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_dhcp_capture_starts_again_with_the_engine() {
+        use crate::net::dhcp_sniffer::tests::v6_frame;
+        use crate::net::l2_engine::{open_capture, veth_tests::{Cable, network}};
+
+        let net = network(23);
+        let Some(cable) = Cable::new("g", &format!("{net}.1/24"), None) else { return };
+        let (dead, dhcp_rx) = mpsc::unbounded_channel();
+        let (reopened_tx, reopened) = mpsc::unbounded_channel();
+        let (news_tx, mut news) = mpsc::unbounded_channel();
+        let sniffing = tokio::spawn(sniff(dhcp_rx, reopened, news_tx));
+        let mut next = async || tokio::time::timeout(Duration::from_secs(5), news.recv()).await.unwrap().unwrap();
+        dead.send(Err("the interface is gone".to_owned())).unwrap();
+        assert!(matches!(next().await, L2Message::DhcpSnifferStatus { error: Some(_) }));
+        drop(dead);
+        reopened_tx.send(cable.context(&format!("{net}.1"))).unwrap();
+        assert!(matches!(next().await, L2Message::Ready { detail } if detail.contains(&cable.near)));
+        assert!(matches!(next().await, L2Message::DhcpSnifferStatus { error: None }));
+        // Broadcast by the other end of the cable.
+        let mut far = open_capture(&InterfaceContext { name: cable.far.clone(), ..cable.context("0.0.0.0") }).unwrap();
+        far.sendpacket(&*v6_frame(None, 546, 547, &[1, 0, 0, 1, 0, 8, 0, 2, 0, 0])).unwrap();
+        assert!(matches!(next().await, L2Message::DhcpEvent(_)));
+        drop(reopened_tx);
+        sniffing.await.unwrap();
     }
 
     #[test]

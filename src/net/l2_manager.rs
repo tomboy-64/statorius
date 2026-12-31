@@ -399,7 +399,9 @@ async fn run_manager(
                     Some(L2Message::DhcpSnifferStatus { error }) => {
                         dhcp_state.set_sniffer_error(error);
                     }
-                    Some(_) => {} // Ready/Failed/Shutdown aren't sent to us here
+                    // The helper works on another interface now.
+                    Some(L2Message::Ready { detail }) => status.set(L2Status::Active { detail }),
+                    Some(_) => {} // Failed/Shutdown aren't sent to us here
                     None => {
                         // The reader task ended - the helper disconnected
                         // unexpectedly (crash, killed, etc.), not via our
@@ -715,6 +717,8 @@ mod tests {
         helper.send(L2Message::Ready { detail: "ready".to_owned() }).await;
         let status = manager.status_when(|s| matches!(s, L2Status::Active { .. })).await;
         assert!(matches!(status, L2Status::Active { detail } if detail == "ready"));
+        helper.send(L2Message::Ready { detail: "moved".to_owned() }).await;
+        manager.status_when(|s| matches!(s, L2Status::Active { detail } if detail == "moved")).await;
         (manager, helper)
     }
 
