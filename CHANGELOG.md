@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0-rc17
+
+- Windows: listing the network interfaces no longer asks the gateway for its MAC address each time, which happened every second while the Interfaces tab was open. Adapters without a MAC address, such as those of some VPNs, say so instead of showing zeros.
+- L2 Ping: an IPv6 device that answers without stating its MAC address is recognised by the sender of its packet for every method and for the check of the source IP. Before, this only worked for NDP pings.
+- The code for L2 pings exists once instead of once per method, and unused code is gone.
+
 ## 0.9.0-rc16
 
 - Interfaces tab on Linux: listing the interfaces no longer sends packets. Before, one went to 1.1.1.1 at the start and every second while the tab was open. Type and speed are also shown without an internet connection, and further addresses with a label such as `eth0:1` are listed with their interface.
