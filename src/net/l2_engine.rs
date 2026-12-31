@@ -122,8 +122,43 @@ pub enum L2DuplicateOutcome {
 /// each one is its own network: the same address can be a different host
 /// there, or nobody. Shared across both address families since `IpAddr`
 /// already distinguishes them. An entry lasts until a ping that used it gets
-/// no answer; that way a replaced device or gateway is found again.
-type NeighborCache = HashMap<(Option<u16>, IpAddr), MacAddr>;
+/// no answer, and is asked for again after `MAC_RECHECK_INTERVAL`; that way a
+/// replaced device or gateway is found again.
+type NeighborCache = HashMap<(Option<u16>, IpAddr), Neighbor>;
+
+/// The address may move to another device while the old one still answers.
+const MAC_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+struct Neighbor {
+    mac: MacAddr,
+    /// When the network was last asked for it.
+    asked: Instant,
+}
+
+impl Neighbor {
+    fn new(mac: MacAddr) -> Self {
+        Self { mac, asked: Instant::now() }
+    }
+}
+
+/// The MAC address for `key`, unless it is unknown or has to be asked for
+/// again.
+fn cached_mac(cache: &NeighborCache, key: &(Option<u16>, IpAddr)) -> Option<MacAddr> {
+    cache.get(key).filter(|n| n.asked.elapsed() < MAC_RECHECK_INTERVAL).map(|n| n.mac)
+}
+
+/// Remembers what the network answered when asked for `key`. Without an answer,
+/// a MAC address known from before is still good: if it isn't, the ping to it
+/// fails, which drops it.
+fn update_cache(
+    cache: &mut NeighborCache,
+    key: (Option<u16>, IpAddr),
+    answer: Option<MacAddr>,
+) -> Result<MacAddr, Unresolved> {
+    let mac = answer.or_else(|| cache.get(&key).map(|n| n.mac)).ok_or(Unresolved::NoAnswer)?;
+    cache.insert(key, Neighbor::new(mac));
+    Ok(mac)
+}
 
 /// How the reason begins if the interface can't be opened.
 pub const OPEN_FAILED: &str = "failed to open";
@@ -556,8 +591,8 @@ fn resolve_mac_v4(
     timeout: Duration,
 ) -> Result<MacAddr, Unresolved> {
     let key = (vlan, IpAddr::V4(target));
-    if let Some(mac) = cache.get(&key) {
-        return Ok(*mac);
+    if let Some(mac) = cached_mac(cache, &key) {
+        return Ok(mac);
     }
 
     let arp_payload = build_arp_request(ctx.mac, asker, target);
@@ -573,10 +608,8 @@ fn resolve_mac_v4(
         }
         let (sender_ip, sender_mac) = parse_arp_reply(&data[link.payload_offset..])?;
         (sender_ip == target).then_some(sender_mac)
-    })
-        .ok_or(Unresolved::NoAnswer)?;
-    cache.insert(key, mac);
-    Ok(mac)
+    });
+    update_cache(cache, key, mac)
 }
 
 /// `resolve_mac_v4` for IPv6, with NDP.
@@ -590,8 +623,8 @@ fn resolve_mac_v6(
     timeout: Duration,
 ) -> Result<MacAddr, Unresolved> {
     let key = (vlan, IpAddr::V6(target));
-    if let Some(mac) = cache.get(&key) {
-        return Ok(*mac);
+    if let Some(mac) = cached_mac(cache, &key) {
+        return Ok(mac);
     }
 
     let solicited_node = solicited_node_multicast(target);
@@ -625,10 +658,8 @@ fn resolve_mac_v6(
             return None;
         }
         mac
-    })
-        .ok_or(Unresolved::NoAnswer)?;
-    cache.insert(key, mac);
-    Ok(mac)
+    });
+    update_cache(cache, key, mac)
 }
 
 fn do_ping(
@@ -1271,7 +1302,7 @@ mod tests {
         let Some((ctx, mut cap)) = loopback() else { return };
         let target = Ipv4Addr::new(127, 1, 2, 3);
         let mac = MacAddr::new(2, 0, 0, 0, 0, 9);
-        let mut cache = NeighborCache::from([((Some(10), IpAddr::V4(target)), mac)]);
+        let mut cache = NeighborCache::from([((Some(10), IpAddr::V4(target)), Neighbor::new(mac))]);
         let us = ctx.ipv4;
         let mut resolve =
             |vlan| resolve_mac_v4(&mut cap, &ctx, &mut cache, us, target, vlan, Duration::from_millis(200));
@@ -1416,10 +1447,21 @@ pub(super) mod veth_tests {
         let mut ping = |ident| do_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, ident, TIMEOUT);
         assert!(matches!(ping(6), L2PingOutcome::Timeout));
         assert!(succeeded(ping(7)));
-        cache.insert((None, host), OLD_DEVICE);
+        cache.insert((None, host), Neighbor::new(OLD_DEVICE));
         let mut ping = |ident| do_timestamp_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, ident, TIMEOUT);
         assert!(matches!(ping(8), L2PingOutcome::Timeout));
         assert!(succeeded(ping(9)));
+
+        // Now and then the address is asked for again, as the old device could
+        // still answer pings. If nobody answers that, it stays.
+        let long_ago = Instant::now() - MAC_RECHECK_INTERVAL;
+        cache.insert((None, host), Neighbor { mac: OLD_DEVICE, asked: long_ago });
+        assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, 10, TIMEOUT)));
+        assert!(ip(&format!("-n {ns} link set {far} arp off")));
+        cache.get_mut(&(None, host)).unwrap().asked = long_ago;
+        let silent = do_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, 11, TIMEOUT);
+        assert!(ip(&format!("-n {ns} link set {far} arp on")));
+        assert!(succeeded(silent));
 
         let L2DuplicateOutcome::Duplicate { macs } = do_duplicate_check(&mut cap, &ctx, host, None, TIMEOUT)
         else {
@@ -1840,7 +1882,7 @@ pub(super) mod veth_tests {
             assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, 64, vlan, 1, TIMEOUT)));
             assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, free, host, 64, vlan, 2, TIMEOUT)));
             // The address used to belong to another device.
-            cache.insert((vlan, host), OLD_DEVICE);
+            cache.insert((vlan, host), Neighbor::new(OLD_DEVICE));
             let mut ping = |ident| do_ping(&mut cap, &ctx, &mut cache, us, host, 64, vlan, ident, TIMEOUT);
             assert!(matches!(ping(3), L2PingOutcome::Timeout));
             assert!(succeeded(ping(4)));
