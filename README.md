@@ -1,6 +1,6 @@
 # Statorius - a swiss-army-knife for network probing
 
-A desktop tool (Rust, egui) for probing and inspecting networks. Windows and Linux.
+A desktop tool (Rust, egui) for probing and inspecting networks. Windows and Linux, on x86-64 and ARM64.
 
 ## Features
 
@@ -44,14 +44,14 @@ cargo build --release
 
 Npcap (`wpcap.dll`) and libpcap are loaded at runtime (see `src/pcap.rs`), so neither a Npcap SDK nor libpcap development files are needed to build, and the executable starts without them. Without the library only the L2 features (L2 Ping, DHCP) are unavailable.
 
-Tests: `cargo test` (CI runs them on Linux and Windows for every `v*` tag; tests needing raw-socket privileges or a virtual network skip themselves without root).
+Tests: `cargo test` (CI runs them on Linux and Windows, on x86-64 and ARM64, for every `v*` tag; tests needing raw-socket privileges or a virtual network skip themselves without root).
 
 Debian/Ubuntu package (version, description and recommended packages come from `[package.metadata.deb]` in `Cargo.toml`):
 
 ```bash
 cargo install cargo-deb
 cargo build --release
-cargo deb --no-build   # -> target/debian/statorius_<version>-1_amd64.deb
+cargo deb --no-build   # -> target/debian/statorius_<version>-1_<amd64|arm64>.deb
 ```
 
 Arch Linux: `arch/PKGBUILD` builds the newest commit with `makepkg`; the `PKGBUILD` of a release builds exactly that release's commit.

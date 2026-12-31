@@ -10,11 +10,12 @@
         Codepage='1252'
         Version='$(var.Version)'>
 
+        <!-- 500 is the lowest InstallerVersion that ARM64 packages may have. -->
         <Package Id='*'
             Keywords='Installer'
             Description='statorius network diagnostic tool installer'
             Manufacturer='statorius'
-            InstallerVersion='450'
+            InstallerVersion='500'
             Languages='1033'
             Compressed='yes'
             InstallScope='perMachine'

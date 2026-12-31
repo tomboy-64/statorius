@@ -61,7 +61,7 @@ jobs:
             exit 1
           fi
 
-  # Unit tests on both platforms. The build/release jobs below depend on
+  # Unit tests on every platform. The build/release jobs below depend on
   # this, so a failing test blocks a release.
   test:
     name: Test on ${{ matrix.os }}
@@ -71,7 +71,7 @@ jobs:
       # One platform failing shouldn't hide the other's result.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm]
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -145,8 +145,14 @@ jobs:
         include:
           - os: ubuntu-latest
             binary: statorius-linux-amd64
+          # There is no `-latest` for ARM64. The older Ubuntu lets the binary
+          # run on distributions with an older glibc as well.
+          - os: ubuntu-24.04-arm
+            binary: statorius-linux-arm64
           - os: windows-latest
             binary: statorius-windows-amd64.exe
+          - os: windows-11-arm
+            binary: statorius-windows-arm64.exe
 
     steps:
       - name: Checkout Source Code
@@ -203,6 +209,12 @@ jobs:
             os: ubuntu-latest
             artifact: statorius-debian-amd64
             binary: statorius-linux-amd64
+          # On ARM64 as well, as the package's dependencies are read from the
+          # libraries installed there.
+          - kind: deb
+            os: ubuntu-24.04-arm
+            artifact: statorius-debian-arm64
+            binary: statorius-linux-arm64
           - kind: windows
             os: windows-latest
             artifact: statorius-windows-installer-amd64
@@ -210,6 +222,14 @@ jobs:
             target: x86_64-pc-windows-msvc
             setup_name: amd64
             setup_architectures: x64compatible
+          # Not on the ARM64 runner, which has no WiX.
+          - kind: windows
+            os: windows-latest
+            artifact: statorius-windows-installer-arm64
+            binary: statorius-windows-arm64.exe
+            target: aarch64-pc-windows-msvc
+            setup_name: arm64
+            setup_architectures: arm64
     env:
       VERSION: ${{ needs.determine_version.outputs.version }}
 
