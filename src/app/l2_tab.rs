@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 use eframe::egui;
@@ -6,9 +7,13 @@ use tokio::sync::{mpsc, oneshot};
 use crate::net::l2::L2Readiness;
 use crate::net::l2_ipc::L2DuplicateOutcomeWire;
 use crate::net::l2_manager::{L2Command, L2JobRequest, L2Status, SharedL2Status, readiness_after};
-use crate::net::l2_pinger::{L2PingEntry, L2Phase, L2PingerCommand, L2PingMethod};
+use crate::net::l2_pinger::{L2PingEntry, L2Phase, L2PingerCommand, L2PingerKey, L2PingMethod};
 
-use super::widgets::{enter_pressed_in, render_average_indicator, render_last_indicator, render_since_indicator};
+use super::ping_tab::history_button;
+use super::widgets::{
+    enter_pressed_in, render_average_indicator, render_last_indicator, render_mac_history, render_mac_indicator,
+    render_since_indicator,
+};
 use super::StatoriusApp;
 
 /// How long after a duplicate check that failed the next one is made.
@@ -312,11 +317,7 @@ impl StatoriusApp {
         ui.horizontal(|ui| {
             ui.label("Method:");
             egui::ComboBox::from_id_salt("l2_pinger_method")
-                .selected_text(match self.l2_pinger_method {
-                    L2PingMethod::Icmp => "ICMP",
-                    L2PingMethod::ArpNdp => "ARP/NDP",
-                    L2PingMethod::Timestamp => "Timestamp",
-                })
+                .selected_text(method_name(self.l2_pinger_method))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.l2_pinger_method, L2PingMethod::Icmp, "ICMP");
                     ui.selectable_value(
@@ -368,10 +369,11 @@ impl StatoriusApp {
 
         ui.add_space(4.0);
 
+        let entries = self.l2_pinger_state.snapshot();
         let mut resumed = None;
         egui::ScrollArea::both().id_salt("l2_pinger_scroll").show(ui, |ui| {
             egui::Grid::new("l2_pinger_grid")
-                .num_columns(9)
+                .num_columns(10)
                 .striped(true)
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
@@ -379,6 +381,7 @@ impl StatoriusApp {
                     ui.strong("Target");
                     ui.strong("VLAN");
                     ui.strong("Method");
+                    ui.strong("MAC");
                     ui.strong("Round");
                     ui.strong("Last");
                     ui.strong("Since");
@@ -386,7 +389,7 @@ impl StatoriusApp {
                     ui.strong("");
                     ui.end_row();
 
-                    for entry in self.l2_pinger_state.snapshot() {
+                    for entry in &entries {
                         ui.label(entry.source_ip.to_string());
                         ui.label(format!("{}/{}", entry.target, entry.prefix_len));
                         ui.label(
@@ -395,16 +398,15 @@ impl StatoriusApp {
                                 .map(|v| v.to_string())
                                 .unwrap_or_else(|| "-".to_owned()),
                         );
-                        ui.label(match entry.method {
-                            L2PingMethod::Icmp => "ICMP",
-                            L2PingMethod::ArpNdp => "ARP/NDP",
-                            L2PingMethod::Timestamp => "Timestamp",
-                        });
-                        render_l2_phase_indicator(ui, &entry);
+                        ui.label(method_name(entry.method));
+                        render_mac_indicator(ui, &entry.neighbors);
+                        render_l2_phase_indicator(ui, entry);
                         render_last_indicator(ui, &entry.last_result);
                         render_since_indicator(ui, &entry.last_updated, entry.started_at);
                         render_average_indicator(ui, &entry.history);
-                        resumed = render_l2_pinger_controls(ui, &entry, &self.l2_pinger_tx).or(resumed.take());
+                        let history_open = &mut self.l2_history_open;
+                        resumed =
+                            render_l2_pinger_controls(ui, entry, &self.l2_pinger_tx, history_open).or(resumed.take());
                         ui.end_row();
                     }
                 });
@@ -415,6 +417,43 @@ impl StatoriusApp {
                 let _ = self.l2_pinger_tx.try_send(command);
             }
         }
+        self.ui_l2_history_windows(ui.ctx(), &entries);
+    }
+
+    /// One window per L2 pinger whose History button was pressed.
+    fn ui_l2_history_windows(&mut self, ctx: &egui::Context, entries: &[L2PingEntry]) {
+        self.l2_history_open.retain(|key| entries.iter().any(|e| e.key() == *key));
+        for entry in entries {
+            let key = entry.key();
+            if !self.l2_history_open.contains(&key) {
+                continue;
+            }
+            let vlan = entry.vlan.map(|v| format!(", VLAN {v}")).unwrap_or_default();
+            let title = format!(
+                "{} {}{vlan} from {} \u{2013} MAC addresses",
+                entry.target,
+                method_name(entry.method),
+                entry.source_ip
+            );
+            let mut open = true;
+            egui::Window::new(title)
+                .id(egui::Id::new(("l2_history", key)))
+                .default_pos([240.0, 250.0])
+                .default_size([560.0, 320.0])
+                .open(&mut open)
+                .show(ctx, |ui| render_mac_history(ui, &entry.neighbors));
+            if !open {
+                self.l2_history_open.remove(&key);
+            }
+        }
+    }
+}
+
+fn method_name(method: L2PingMethod) -> &'static str {
+    match method {
+        L2PingMethod::Icmp => "ICMP",
+        L2PingMethod::ArpNdp => "ARP/NDP",
+        L2PingMethod::Timestamp => "Timestamp",
     }
 }
 
@@ -603,13 +642,14 @@ fn phase_light(entry: &L2PingEntry) -> (egui::Color32, String) {
     }
 }
 
-/// Same stop/play/delete pattern as `render_controls` on the plain Ping tab,
-/// for the L2 pinger list. Returns the command to resume the pinger if that was
+/// Same stop/play/delete/history pattern as `render_controls` on the plain Ping
+/// tab, for the L2 pinger list. Returns the command to resume the pinger if that was
 /// clicked, as it may need the L2 helper first.
 fn render_l2_pinger_controls(
     ui: &mut egui::Ui,
     entry: &L2PingEntry,
     tx: &mpsc::Sender<L2PingerCommand>,
+    history_open: &mut BTreeSet<L2PingerKey>,
 ) -> Option<L2PingerCommand> {
     let mut resume = None;
     let key = entry.key();
@@ -642,6 +682,12 @@ fn render_l2_pinger_controls(
         {
             let _ = tx.try_send(L2PingerCommand::Delete(key));
         }
+
+        let changes = match entry.neighbors.outcomes.len() {
+            0 | 1 => String::new(),
+            n => format!("{n} MACs"),
+        };
+        history_button(ui, &key, &changes, history_open);
     });
     resume
 }
@@ -667,10 +713,9 @@ fn parse_timeout(s: &str) -> Result<Duration, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::l2_pinger::L2PingerKey;
     use crate::app::ActiveTab;
     use crate::app::test_support::{Screen, test_app};
-    use crate::net::l2_ipc::L2DuplicateOutcomeWire;
+    use crate::net::l2_ipc::{L2DuplicateOutcomeWire, L2Neighbor};
     use crate::state::PingResult;
 
     #[test]
@@ -890,6 +935,45 @@ mod tests {
         };
         screen.click("X");
         assert!(matches!(screen.l2_pings.try_recv(), Ok(L2PingerCommand::Delete(k)) if k == key));
+    }
+
+    #[test]
+    fn another_mac_address_stands_out_and_the_earlier_ones_are_listed() {
+        let mut screen = l2_tab();
+        let key: L2PingerKey =
+            ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap(), Some(12), L2PingMethod::Icmp);
+        let state = screen.app.l2_pinger_state.clone();
+        state.ensure_target(key.0, key.1, 24, key.2, Duration::from_secs(1), key.3);
+        let record = |mac: &str, gateway: Option<&str>| {
+            let gateway = gateway.map(|g| g.parse().unwrap());
+            state.record_neighbor(key, L2Neighbor { mac: mac.to_owned(), gateway });
+        };
+        let (old, new) = ("02:00:00:00:00:02", "02:00:00:00:00:03");
+        record(old, None);
+        record(old, None);
+        screen.draw();
+        let usual = screen.color(old);
+        screen.click("History");
+        assert!(screen.shows("Timeline, newest first") && !screen.shows("MACs)"));
+        screen.click("History");
+
+        record(new, None);
+        screen.draw();
+        assert!(!screen.shows(old) && screen.color(new) != usual);
+        screen.point_at(new);
+        assert!(screen.shows(&format!("before: {old}")), "{:?}", screen.texts());
+        screen.click("History (2 MACs)");
+        let lines = |screen: &Screen, mac: &str| screen.texts().iter().filter(|(t, _)| t == mac).count();
+        assert!(screen.shows("10.0.0.2 ICMP, VLAN 12 from 10.0.0.1"));
+        assert_eq!((lines(&screen, old), lines(&screen, new)), (2, 3), "{:?}", screen.texts());
+
+        // Through a gateway, the MAC address isn't the target's.
+        record("02:00:00:00:00:fe", Some("10.0.0.254"));
+        screen.draw();
+        assert!(screen.shows("(gateway)") && screen.shows("gateway 10.0.0.254"));
+        state.remove(key);
+        screen.draw();
+        assert!(!screen.shows("Timeline") && screen.app.l2_history_open.is_empty());
     }
 
     #[test]

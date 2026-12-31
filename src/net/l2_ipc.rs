@@ -115,9 +115,18 @@ pub enum L2Message {
 /// instead of `Duration`, which isn't serde-friendly by default).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum L2PingOutcomeWire {
-    Success { rtt_us: u64 },
-    Timeout,
+    Success { rtt_us: u64, neighbor: L2Neighbor },
+    Timeout { neighbor: Option<L2Neighbor> },
     Error(String),
+}
+
+/// The device a ping was sent to on the local network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L2Neighbor {
+    pub mac: String,
+    /// Set if the ping went through this gateway, so `mac` is the gateway's:
+    /// the MAC address of a target behind it can't be seen.
+    pub gateway: Option<IpAddr>,
 }
 
 /// Wire-friendly mirror of `l2_engine::L2DuplicateOutcome`.
@@ -387,6 +396,7 @@ mod tests {
     #[tokio::test]
     async fn messages_survive_the_connection_in_order() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let neighbor = L2Neighbor { mac: "02:00:00:00:00:02".to_owned(), gateway: Some(ip("fe80::1")) };
         let messages = [
             L2Message::Ready { detail: "two\nlines \u{e4}".to_owned() },
             L2Message::PingRequest {
@@ -398,7 +408,8 @@ mod tests {
                 timeout_ms: 1000,
             },
             L2Message::DuplicateCheckRequest { id: 2, candidate: ip("2001:db8::1"), vlan: None, timeout_ms: 1 },
-            L2Message::PingResponse { id: 1, outcome: L2PingOutcomeWire::Success { rtt_us: 3 } },
+            L2Message::PingResponse { id: 1, outcome: L2PingOutcomeWire::Success { rtt_us: 3, neighbor: neighbor.clone() } },
+            L2Message::PingResponse { id: 2, outcome: L2PingOutcomeWire::Timeout { neighbor: Some(neighbor) } },
             L2Message::DuplicateCheckResponse {
                 id: 2,
                 outcome: L2DuplicateOutcomeWire::Duplicate { macs: vec!["02:00:00:00:00:01".to_owned()] },

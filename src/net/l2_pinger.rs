@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use super::l2_ipc::{L2DuplicateOutcomeWire, L2PingOutcomeWire};
+use super::history::History;
+use super::l2_ipc::{L2DuplicateOutcomeWire, L2Neighbor, L2PingOutcomeWire};
 use super::l2_manager::{L2JobRequest, L2Status, SharedL2Status};
 use crate::state::{PingResult, HISTORY_LEN};
 
@@ -86,6 +87,10 @@ pub struct L2PingEntry {
     pub attempts: u32,
     pub successes: u32,
     pub history: VecDeque<Option<Duration>>,
+    /// The devices the target was reached at, or its gateway. A ping that says
+    /// nothing about that, because nobody answers, isn't in here. Behind an
+    /// `Arc` because the UI clones every entry each frame.
+    pub neighbors: Arc<History<L2Neighbor>>,
     pub running: bool,
     /// MACs seen answering for `source_ip` (not `target`) when it was found
     /// to be a duplicate.
@@ -115,6 +120,7 @@ impl L2PingEntry {
             attempts: 0,
             successes: 0,
             history: VecDeque::with_capacity(HISTORY_LEN),
+            neighbors: Arc::default(),
             running: true,
             duplicate_macs: Vec::new(),
         }
@@ -191,6 +197,12 @@ impl L2PingerState {
         }
         entry.history.push_back(sample);
         entry.last_result = Some(result);
+    }
+
+    pub(crate) fn record_neighbor(&self, key: L2PingerKey, neighbor: L2Neighbor) {
+        if let Some(e) = self.inner.lock().unwrap().get_mut(&key) {
+            Arc::make_mut(&mut e.neighbors).record(neighbor, None);
+        }
     }
 
     pub(crate) fn set_running(&self, key: L2PingerKey, running: bool) {
@@ -383,11 +395,15 @@ async fn run_rounds(
         }
 
         let result = match outcome {
-            L2PingOutcomeWire::Success { rtt_us } => {
+            L2PingOutcomeWire::Success { rtt_us, neighbor } => {
+                state.record_neighbor(key, neighbor);
                 state.set_phase(key, L2Phase::Success);
                 PingResult::Success(Duration::from_micros(rtt_us))
             }
-            L2PingOutcomeWire::Timeout => {
+            L2PingOutcomeWire::Timeout { neighbor } => {
+                if let Some(neighbor) = neighbor {
+                    state.record_neighbor(key, neighbor);
+                }
                 state.set_phase(key, L2Phase::Failed);
                 PingResult::Timeout
             }
@@ -617,11 +633,41 @@ mod tests {
         // The next request is the next round's check, not a ping.
         answer_check(&mut jobs, L2DuplicateOutcomeWire::Clear).await;
         let Some(L2JobRequest::Ping { respond_to, .. }) = jobs.recv().await else { panic!("no ping") };
-        respond_to.send(L2PingOutcomeWire::Success { rtt_us: 250 }).unwrap();
+        respond_to.send(L2PingOutcomeWire::Success { rtt_us: 250, neighbor: device(2) }).unwrap();
         let entry = entry_when(&state, |e| e.attempts == 2).await;
         assert_eq!((entry.successes, entry.duplicate_macs.len()), (1, 0));
         // Local networks answer in less than a millisecond.
         assert_eq!(entry.last_result.unwrap().rtt(), Some(Duration::from_micros(250)));
+    }
+
+    fn device(last: u8) -> L2Neighbor {
+        L2Neighbor { mac: format!("02:00:00:00:00:{last:02x}"), gateway: None }
+    }
+
+    #[tokio::test]
+    async fn the_mac_addresses_are_kept_until_the_pinger_is_deleted() {
+        let (tx, state, mut jobs) = start_worker();
+        tx.send(start(L2PingMethod::Icmp)).await.unwrap();
+        // The second device is there, but doesn't answer pings; then it is gone.
+        let outcomes = [
+            L2PingOutcomeWire::Success { rtt_us: 250, neighbor: device(2) },
+            L2PingOutcomeWire::Timeout { neighbor: Some(device(3)) },
+            L2PingOutcomeWire::Timeout { neighbor: None },
+        ];
+        for outcome in outcomes {
+            answer_check(&mut jobs, L2DuplicateOutcomeWire::Clear).await;
+            let Some(L2JobRequest::Ping { respond_to, .. }) = jobs.recv().await else { panic!("no ping") };
+            respond_to.send(outcome).unwrap();
+        }
+        let entry = entry_when(&state, |e| e.attempts == 3).await;
+        let seen = |e: &L2PingEntry| e.neighbors.timeline.iter().map(|n| n.outcome.clone()).collect::<Vec<_>>();
+        assert_eq!(seen(&entry), [device(2), device(3)]);
+
+        tx.send(L2PingerCommand::Stop(KEY)).await.unwrap();
+        entry_when(&state, |e| !e.running).await;
+        tx.send(start(L2PingMethod::Icmp)).await.unwrap();
+        let entry = entry_when(&state, |e| e.running).await;
+        assert_eq!(seen(&entry), [device(2), device(3)]);
     }
 
     #[tokio::test]
@@ -657,7 +703,7 @@ mod tests {
                 _ => panic!("no ping"),
             };
             assert_eq!(asked, method);
-            respond_to.send(L2PingOutcomeWire::Timeout).unwrap();
+            respond_to.send(L2PingOutcomeWire::Timeout { neighbor: None }).unwrap();
             let entry = entry_when(&state, |e| e.attempts == 1).await;
             assert!(matches!(entry.last_result, Some(PingResult::Timeout)));
 

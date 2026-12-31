@@ -15,6 +15,7 @@ A desktop tool (Rust, egui) for probing and inspecting networks. Windows and Lin
 
 **L2 Ping** (needs Npcap on Windows, libpcap on Linux, and elevation for the helper process if the system asks for it)
 - ICMP echo, ICMP timestamp (IPv4 only) and ARP/NDP pings sent as hand-built Ethernet frames, with optional 802.1Q VLAN tag and selectable source IP.
+- The MAC address of each target, or of the gateway to it. A change is highlighted, and "History" lists the earlier addresses with times until the ping is deleted or the program ends.
 - Duplicate-address check for the chosen source IP (RFC 5227 ARP probe, IPv6 DAD).
 
 **L2 mode** - the switch at the top right. Ticked, the helper for L2 pings and the DHCP capture starts when you first use one of them, with a single request for administrator rights if the system needs one. A declined request or a helper that stopped is never retried by itself: L2 mode is then off until you tick it again. Unticked, Statorius never asks. It is ticked at every start of the program.

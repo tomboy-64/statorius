@@ -747,15 +747,15 @@ mod tests {
             panic!("not the duplicate check that was asked for")
         };
         // Answered in another order than asked, with a stray answer before.
-        helper.send(L2Message::PingResponse { id: 999, outcome: L2PingOutcomeWire::Timeout }).await;
+        helper.send(L2Message::PingResponse { id: 999, outcome: L2PingOutcomeWire::Timeout { neighbor: None } }).await;
         helper.send(L2Message::DuplicateCheckResponse { id, outcome: L2DuplicateOutcomeWire::Clear }).await;
         helper
-            .send(L2Message::PingResponse { id: ids[1], outcome: L2PingOutcomeWire::Success { rtt_us: 2 } })
+            .send(L2Message::PingResponse { id: ids[1], outcome: L2PingOutcomeWire::Success { rtt_us: 2, neighbor: l2_ipc::L2Neighbor { mac: String::new(), gateway: None } } })
             .await;
-        helper.send(L2Message::PingResponse { id: ids[0], outcome: L2PingOutcomeWire::Timeout }).await;
+        helper.send(L2Message::PingResponse { id: ids[0], outcome: L2PingOutcomeWire::Timeout { neighbor: None } }).await;
         assert!(matches!(check.await, Ok(L2DuplicateOutcomeWire::Clear)));
-        assert!(matches!(second.await, Ok(L2PingOutcomeWire::Success { rtt_us: 2 })));
-        assert!(matches!(first.await, Ok(L2PingOutcomeWire::Timeout)));
+        assert!(matches!(second.await, Ok(L2PingOutcomeWire::Success { rtt_us: 2, .. })));
+        assert!(matches!(first.await, Ok(L2PingOutcomeWire::Timeout { neighbor: None })));
     }
 
     #[tokio::test]

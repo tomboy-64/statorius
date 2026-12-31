@@ -74,6 +74,8 @@ pub struct StatoriusApp {
     ping_dns_use_tcp: bool,
     /// HTTP and DNS pingers whose history window is open.
     ping_history_open: std::collections::BTreeSet<PingKey>,
+    /// L2 pingers whose window with the MAC addresses is open.
+    l2_history_open: std::collections::BTreeSet<crate::net::l2_pinger::L2PingerKey>,
     /// ICMP payload size in bytes, when `ping_method_choice` is ICMP.
     /// Defaults to `state::DEFAULT_ICMP_PAYLOAD_SIZE` as text.
     ping_icmp_size_input: String,
@@ -295,6 +297,7 @@ impl StatoriusApp {
             ping_dns_type: RecordType::A,
             ping_dns_use_tcp: false,
             ping_history_open: std::collections::BTreeSet::new(),
+            l2_history_open: std::collections::BTreeSet::new(),
             ping_icmp_size_input: crate::state::DEFAULT_ICMP_PAYLOAD_SIZE.to_string(),
             ping_count_input: String::new(),
             tx,

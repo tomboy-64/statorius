@@ -239,6 +239,7 @@ pub fn build_ethernet_frame(
 /// where the L3 payload starts. A tag with VLAN ID 0 only carries a priority
 /// (IEEE 802.1Q), the frame belongs to no VLAN then.
 pub struct ParsedLink {
+    pub source: MacAddr,
     pub vlan: Option<u16>,
     pub ethertype: u16,
     pub payload_offset: usize,
@@ -251,6 +252,7 @@ pub fn parse_link(frame: &[u8]) -> Option<ParsedLink> {
     if frame.len() < ETH_HEADER_LEN {
         return None;
     }
+    let source = MacAddr::new(frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
     let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
     if ethertype == ETHERTYPE_VLAN {
         if frame.len() < ETH_HEADER_LEN + VLAN_TAG_LEN {
@@ -259,12 +261,14 @@ pub fn parse_link(frame: &[u8]) -> Option<ParsedLink> {
         let tci = u16::from_be_bytes([frame[14], frame[15]]);
         let inner_ethertype = u16::from_be_bytes([frame[16], frame[17]]);
         Some(ParsedLink {
+            source,
             vlan: Some(tci & 0x0FFF).filter(|vlan| *vlan != 0),
             ethertype: inner_ethertype,
             payload_offset: ETH_HEADER_LEN + VLAN_TAG_LEN,
         })
     } else {
         Some(ParsedLink {
+            source,
             vlan: None,
             ethertype,
             payload_offset: ETH_HEADER_LEN,

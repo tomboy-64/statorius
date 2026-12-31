@@ -32,6 +32,7 @@ use pnet_base::MacAddr;
 use tokio::sync::{mpsc, oneshot};
 
 use super::gateway;
+use super::l2_ipc::L2Neighbor;
 use super::l2_frame::{
     self, build_arp_probe, build_arp_reply, build_arp_request, build_ethernet_frame,
     build_icmp_echo_request, build_icmp_timestamp_request, build_icmpv6_echo_request,
@@ -103,8 +104,10 @@ pub enum L2Job {
 
 #[derive(Debug, Clone)]
 pub enum L2PingOutcome {
-    Success { rtt: Duration },
-    Timeout,
+    Success { rtt: Duration, neighbor: L2Neighbor },
+    /// `neighbor` is there if the MAC address was found just before, so the
+    /// target (or gateway) is present although the ping got no answer.
+    Timeout { neighbor: Option<L2Neighbor> },
     Error(String),
 }
 
@@ -147,6 +150,26 @@ fn cached_mac(cache: &NeighborCache, key: &(Option<u16>, IpAddr)) -> Option<MacA
     cache.get(key).filter(|n| n.asked.elapsed() < MAC_RECHECK_INTERVAL).map(|n| n.mac)
 }
 
+/// The MAC address to send a packet to.
+#[derive(Debug, PartialEq)]
+struct Resolved {
+    mac: MacAddr,
+    /// Whether the network has just said so, instead of the cache.
+    confirmed: bool,
+}
+
+impl Resolved {
+    /// Whom a ping to `target` goes to if this is the MAC address of `hop`.
+    fn neighbor(&self, hop: IpAddr, target: IpAddr) -> L2Neighbor {
+        L2Neighbor { mac: self.mac.to_string(), gateway: (hop != target).then_some(hop) }
+    }
+
+    /// The outcome if that ping gets no answer.
+    fn timeout(&self, hop: IpAddr, target: IpAddr) -> L2PingOutcome {
+        L2PingOutcome::Timeout { neighbor: self.confirmed.then(|| self.neighbor(hop, target)) }
+    }
+}
+
 /// Remembers what the network answered when asked for `key`. Without an answer,
 /// a MAC address known from before is still good: if it isn't, the ping to it
 /// fails, which drops it.
@@ -154,10 +177,10 @@ fn update_cache(
     cache: &mut NeighborCache,
     key: (Option<u16>, IpAddr),
     answer: Option<MacAddr>,
-) -> Result<MacAddr, Unresolved> {
+) -> Result<Resolved, Unresolved> {
     let mac = answer.or_else(|| cache.get(&key).map(|n| n.mac)).ok_or(Unresolved::NoAnswer)?;
     cache.insert(key, Neighbor::new(mac));
-    Ok(mac)
+    Ok(Resolved { mac, confirmed: answer.is_some() })
 }
 
 /// How the reason begins if the interface can't be opened.
@@ -570,7 +593,7 @@ enum Unresolved {
 /// answer is absent, but behind a silent gateway it may well be there.
 fn unresolved(reason: Unresolved, hop: IpAddr, target: IpAddr) -> L2PingOutcome {
     match reason {
-        Unresolved::NoAnswer if hop == target => L2PingOutcome::Timeout,
+        Unresolved::NoAnswer if hop == target => L2PingOutcome::Timeout { neighbor: None },
         Unresolved::NoAnswer => L2PingOutcome::Error(format!("The gateway {hop} does not answer")),
         Unresolved::Error(e) => L2PingOutcome::Error(e),
     }
@@ -589,10 +612,10 @@ fn resolve_mac_v4(
     target: Ipv4Addr,
     vlan: Option<u16>,
     timeout: Duration,
-) -> Result<MacAddr, Unresolved> {
+) -> Result<Resolved, Unresolved> {
     let key = (vlan, IpAddr::V4(target));
     if let Some(mac) = cached_mac(cache, &key) {
-        return Ok(mac);
+        return Ok(Resolved { mac, confirmed: false });
     }
 
     let arp_payload = build_arp_request(ctx.mac, asker, target);
@@ -621,10 +644,10 @@ fn resolve_mac_v6(
     target: Ipv6Addr,
     vlan: Option<u16>,
     timeout: Duration,
-) -> Result<MacAddr, Unresolved> {
+) -> Result<Resolved, Unresolved> {
     let key = (vlan, IpAddr::V6(target));
     if let Some(mac) = cached_mac(cache, &key) {
-        return Ok(mac);
+        return Ok(Resolved { mac, confirmed: false });
     }
 
     let solicited_node = solicited_node_multicast(target);
@@ -702,14 +725,14 @@ fn do_ping_v4(
         Ok(hop) => hop,
         Err(e) => return L2PingOutcome::Error(e),
     };
-    let dst_mac = match resolve_mac_v4(cap, ctx, neighbor_cache, asker, resolve_target, vlan, timeout) {
-        Ok(mac) => mac,
+    let resolved = match resolve_mac_v4(cap, ctx, neighbor_cache, asker, resolve_target, vlan, timeout) {
+        Ok(resolved) => resolved,
         Err(e) => return unresolved(e, resolve_target.into(), target.into()),
     };
 
     let icmp_payload = build_icmp_echo_request(identifier, 0);
     let ip_packet = build_ipv4_packet(source_ip, target, l2_frame::icmp_protocol(), identifier, &icmp_payload);
-    let frame = build_ethernet_frame(dst_mac, ctx.mac, vlan, 0x0800, &ip_packet);
+    let frame = build_ethernet_frame(resolved.mac, ctx.mac, vlan, 0x0800, &ip_packet);
 
     let sent_at = Instant::now();
     if let Err(e) = cap.sendpacket(frame) {
@@ -769,6 +792,7 @@ fn do_ping_v4(
                     if reply_ident == identifier {
                         return L2PingOutcome::Success {
                             rtt: sent_at.elapsed(),
+                            neighbor: resolved.neighbor(resolve_target.into(), target.into()),
                         };
                     }
                 }
@@ -779,7 +803,7 @@ fn do_ping_v4(
     }
     // Maybe another device has this address by now, so ask again next time.
     neighbor_cache.remove(&(vlan, IpAddr::V4(resolve_target)));
-    L2PingOutcome::Timeout
+    resolved.timeout(resolve_target.into(), target.into())
 }
 
 fn do_ping_v6(
@@ -797,8 +821,8 @@ fn do_ping_v6(
         Ok(hop) => hop,
         Err(e) => return L2PingOutcome::Error(e),
     };
-    let dst_mac = match resolve_mac_v6(cap, ctx, neighbor_cache, asker, resolve_target, vlan, timeout) {
-        Ok(mac) => mac,
+    let resolved = match resolve_mac_v6(cap, ctx, neighbor_cache, asker, resolve_target, vlan, timeout) {
+        Ok(resolved) => resolved,
         Err(e) => return unresolved(e, resolve_target.into(), target.into()),
     };
 
@@ -810,7 +834,7 @@ fn do_ping_v6(
         l2_frame::icmp_echo_hop_limit(),
         &icmp_payload,
     );
-    let frame = build_ethernet_frame(dst_mac, ctx.mac, vlan, 0x86DD, &ip_packet);
+    let frame = build_ethernet_frame(resolved.mac, ctx.mac, vlan, 0x86DD, &ip_packet);
 
     let sent_at = Instant::now();
     if let Err(e) = cap.sendpacket(frame) {
@@ -874,6 +898,7 @@ fn do_ping_v6(
                     if reply_ident == identifier {
                         return L2PingOutcome::Success {
                             rtt: sent_at.elapsed(),
+                            neighbor: resolved.neighbor(resolve_target.into(), target.into()),
                         };
                     }
                 }
@@ -884,7 +909,7 @@ fn do_ping_v6(
     }
     // Maybe another device has this address by now, so ask again next time.
     neighbor_cache.remove(&(vlan, IpAddr::V6(resolve_target)));
-    L2PingOutcome::Timeout
+    resolved.timeout(resolve_target.into(), target.into())
 }
 
 /// ICMP Timestamp has no IPv6 equivalent (see `l2_frame`'s dedicated
@@ -919,15 +944,15 @@ fn do_timestamp_ping(
         Ok(hop) => hop,
         Err(e) => return L2PingOutcome::Error(e),
     };
-    let dst_mac = match resolve_mac_v4(cap, ctx, neighbor_cache, asker, resolve_target, vlan, timeout) {
-        Ok(mac) => mac,
+    let resolved = match resolve_mac_v4(cap, ctx, neighbor_cache, asker, resolve_target, vlan, timeout) {
+        Ok(resolved) => resolved,
         Err(e) => return unresolved(e, resolve_target.into(), target.into()),
     };
 
     let icmp_payload = build_icmp_timestamp_request(identifier, 0);
     let ip_packet =
         build_ipv4_packet(source_ip, target, l2_frame::icmp_protocol(), identifier, &icmp_payload);
-    let frame = build_ethernet_frame(dst_mac, ctx.mac, vlan, 0x0800, &ip_packet);
+    let frame = build_ethernet_frame(resolved.mac, ctx.mac, vlan, 0x0800, &ip_packet);
 
     let sent_at = Instant::now();
     if let Err(e) = cap.sendpacket(frame) {
@@ -979,6 +1004,7 @@ fn do_timestamp_ping(
                     if reply_ident == identifier {
                         return L2PingOutcome::Success {
                             rtt: sent_at.elapsed(),
+                            neighbor: resolved.neighbor(resolve_target.into(), target.into()),
                         };
                     }
                 }
@@ -989,7 +1015,7 @@ fn do_timestamp_ping(
     }
     // Maybe another device has this address by now, so ask again next time.
     neighbor_cache.remove(&(vlan, IpAddr::V4(resolve_target)));
-    L2PingOutcome::Timeout
+    resolved.timeout(resolve_target.into(), target.into())
 }
 
 fn do_arp_ping(
@@ -1044,13 +1070,16 @@ fn do_arp_ping_v4(
         if link.vlan != vlan || !l2_frame::is_arp_ethertype(link.ethertype) {
             return None;
         }
-        let (sender_ip, _sender_mac) = parse_arp_reply(&data[link.payload_offset..])?;
-        (sender_ip == target).then_some(())
+        let (sender_ip, sender_mac) = parse_arp_reply(&data[link.payload_offset..])?;
+        (sender_ip == target).then_some(sender_mac)
     });
 
     match found {
-        Some(()) => L2PingOutcome::Success { rtt: sent_at.elapsed() },
-        None => L2PingOutcome::Timeout,
+        Some(mac) => L2PingOutcome::Success {
+            rtt: sent_at.elapsed(),
+            neighbor: L2Neighbor { mac: mac.to_string(), gateway: None },
+        },
+        None => L2PingOutcome::Timeout { neighbor: None },
     }
 }
 
@@ -1099,13 +1128,17 @@ fn do_arp_ping_v6(
             return None;
         }
         let l4 = &data[link.payload_offset + ip.l4_offset..];
-        let (advertised, _mac) = parse_neighbor_advertisement(l4)?;
-        (advertised == target).then_some(())
+        let (advertised, mac) = parse_neighbor_advertisement(l4)?;
+        // The option with the MAC address may be missing.
+        (advertised == target).then(|| mac.unwrap_or(link.source))
     });
 
     match found {
-        Some(()) => L2PingOutcome::Success { rtt: sent_at.elapsed() },
-        None => L2PingOutcome::Timeout,
+        Some(mac) => L2PingOutcome::Success {
+            rtt: sent_at.elapsed(),
+            neighbor: L2Neighbor { mac: mac.to_string(), gateway: None },
+        },
+        None => L2PingOutcome::Timeout { neighbor: None },
     }
 }
 
@@ -1306,7 +1339,7 @@ mod tests {
         let us = ctx.ipv4;
         let mut resolve =
             |vlan| resolve_mac_v4(&mut cap, &ctx, &mut cache, us, target, vlan, Duration::from_millis(200));
-        assert_eq!(resolve(Some(10)), Ok(mac));
+        assert_eq!(resolve(Some(10)), Ok(Resolved { mac, confirmed: false }));
         assert!(resolve(Some(20)).is_err());
         assert!(resolve(None).is_err());
     }
@@ -1413,6 +1446,16 @@ pub(super) mod veth_tests {
         text.trim().parse().unwrap()
     }
 
+    /// The MAC address a ping went to, and through which gateway.
+    fn neighbor_of(outcome: L2PingOutcome) -> Option<(String, Option<IpAddr>)> {
+        match outcome {
+            L2PingOutcome::Success { neighbor, .. } => Some(neighbor),
+            L2PingOutcome::Timeout { neighbor } => neighbor,
+            L2PingOutcome::Error(_) => None,
+        }
+        .map(|n| (n.mac, n.gateway))
+    }
+
     fn succeeded(outcome: L2PingOutcome) -> bool {
         matches!(outcome, L2PingOutcome::Success { .. })
     }
@@ -1434,9 +1477,9 @@ pub(super) mod veth_tests {
         // The host has to find the way back to an address nobody has.
         assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, free, host, PREFIX, None, 3, TIMEOUT)));
 
-        assert!(matches!(do_arp_ping(&mut cap, &ctx, us, free, None, TIMEOUT), L2PingOutcome::Timeout));
+        assert!(matches!(do_arp_ping(&mut cap, &ctx, us, free, None, TIMEOUT), L2PingOutcome::Timeout { .. }));
         let absent = do_ping(&mut cap, &ctx, &mut cache, us, free, PREFIX, None, 4, TIMEOUT);
-        assert!(matches!(absent, L2PingOutcome::Timeout), "{absent:?}");
+        assert!(matches!(absent, L2PingOutcome::Timeout { .. }), "{absent:?}");
         // The host isn't on this VLAN, although its MAC address is known.
         assert!(!succeeded(do_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, Some(77), 5, TIMEOUT)));
 
@@ -1445,11 +1488,11 @@ pub(super) mod veth_tests {
         let (ns, far) = (cable.namespace.as_ref().unwrap(), &cable.far);
         assert!(ip(&format!("-n {ns} link set {far} address 02:00:00:00:03:01")));
         let mut ping = |ident| do_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, ident, TIMEOUT);
-        assert!(matches!(ping(6), L2PingOutcome::Timeout));
+        assert!(matches!(ping(6), L2PingOutcome::Timeout { .. }));
         assert!(succeeded(ping(7)));
         cache.insert((None, host), Neighbor::new(OLD_DEVICE));
         let mut ping = |ident| do_timestamp_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, ident, TIMEOUT);
-        assert!(matches!(ping(8), L2PingOutcome::Timeout));
+        assert!(matches!(ping(8), L2PingOutcome::Timeout { .. }));
         assert!(succeeded(ping(9)));
 
         // Now and then the address is asked for again, as the old device could
@@ -1462,6 +1505,24 @@ pub(super) mod veth_tests {
         let silent = do_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, 11, TIMEOUT);
         assert!(ip(&format!("-n {ns} link set {far} arp on")));
         assert!(succeeded(silent));
+
+        // Each kind of ping tells the device, without an answer only if it was
+        // seen just before.
+        let device = Some(("02:00:00:00:03:01".to_owned(), None));
+        assert_eq!(neighbor_of(do_arp_ping(&mut cap, &ctx, us, host, None, TIMEOUT)), device);
+        let stamp = do_timestamp_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, 12, TIMEOUT);
+        assert_eq!(neighbor_of(stamp), device);
+        let ignore = |on: u8| {
+            let set = format!("netns exec {ns} sysctl -qw net.ipv4.icmp_echo_ignore_all={on}");
+            assert!(ip(&set));
+        };
+        ignore(1);
+        for (ident, known) in [(13, None), (14, device.clone())] {
+            let outcome = do_ping(&mut cap, &ctx, &mut cache, us, host, PREFIX, None, ident, TIMEOUT);
+            assert!(matches!(outcome, L2PingOutcome::Timeout { .. }));
+            assert_eq!(neighbor_of(outcome), known);
+        }
+        ignore(0);
 
         let L2DuplicateOutcome::Duplicate { macs } = do_duplicate_check(&mut cap, &ctx, host, None, TIMEOUT)
         else {
@@ -1884,7 +1945,7 @@ pub(super) mod veth_tests {
             // The address used to belong to another device.
             cache.insert((vlan, host), Neighbor::new(OLD_DEVICE));
             let mut ping = |ident| do_ping(&mut cap, &ctx, &mut cache, us, host, 64, vlan, ident, TIMEOUT);
-            assert!(matches!(ping(3), L2PingOutcome::Timeout));
+            assert!(matches!(ping(3), L2PingOutcome::Timeout { .. }));
             assert!(succeeded(ping(4)));
             match do_duplicate_check(&mut cap, &ctx, host, vlan, TIMEOUT) {
                 L2DuplicateOutcome::Duplicate { macs } => assert_eq!(macs, [far_mac.to_string()]),
@@ -1901,7 +1962,10 @@ pub(super) mod veth_tests {
         let ping = do_ping(&mut cap, &ctx, &mut cache, us, far_away, 64, None, 6, TIMEOUT);
         assert!(matches!(ping, L2PingOutcome::Error(e) if e.contains("gateway")));
         ctx.ipv6_gateway = Some(HOST_IPV6[1].parse().unwrap());
-        assert!(succeeded(do_ping(&mut cap, &ctx, &mut cache, us, far_away, 64, None, 7, TIMEOUT)));
+        let through_gateway = do_ping(&mut cap, &ctx, &mut cache, us, far_away, 64, None, 7, TIMEOUT);
+        assert_eq!(neighbor_of(through_gateway), Some((far_mac.to_string(), Some(link_local_host))));
+        let neighbor = neighbor_of(do_arp_ping(&mut cap, &ctx, us, host, None, TIMEOUT));
+        assert_eq!(neighbor, Some((far_mac.to_string(), None)));
         stop.store(true, Ordering::Relaxed);
         far_host.join().unwrap();
     }

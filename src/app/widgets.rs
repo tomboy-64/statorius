@@ -5,6 +5,7 @@ use eframe::egui;
 use crate::net::dns_history::{DnsHistory, Outcome};
 use crate::net::dns_ping::{AnswerContent, DnsReply};
 use crate::net::history::{Entry, History, HttpHistory, HttpOutcome, MAX_ENTRIES, MAX_OUTCOMES};
+use crate::net::l2_ipc::L2Neighbor;
 use crate::net::tls::{format_time, CertReport};
 use crate::state::PingResult;
 
@@ -360,6 +361,49 @@ pub(super) fn render_dns_history(ui: &mut egui::Ui, history: &DnsHistory, attemp
                 ui.colored_label(RED, reason);
             }
         }
+    });
+}
+
+/// The device a target was reached at the last time, amber if it wasn't always
+/// the same.
+pub(super) fn render_mac_indicator(ui: &mut egui::Ui, neighbors: &History<L2Neighbor>) {
+    let Some(latest) = neighbors.timeline.back() else {
+        ui.label("-").on_hover_text("No MAC address known yet");
+        return;
+    };
+    let L2Neighbor { mac, gateway } = &latest.outcome;
+    let mut hover = match gateway {
+        Some(gateway) => format!(
+            "The MAC address of the gateway {gateway}. The target is in another network, \
+             so its own MAC address can't be seen."
+        ),
+        None => "The target's MAC address".to_owned(),
+    };
+    let mut text = egui::RichText::new(mac).monospace();
+    if let Some(before) = neighbors.timeline.iter().rev().nth(1) {
+        text = text.color(AMBER);
+        let changed = format_elapsed(latest.first.elapsed());
+        hover += &format!("\nChanged {changed}, before: {}", before.outcome.mac);
+    }
+    ui.horizontal(|ui| {
+        ui.add(egui::Label::new(text).extend()).on_hover_text(&hover);
+        if gateway.is_some() {
+            ui.weak("(gateway)").on_hover_text(&hover);
+        }
+    });
+}
+
+/// Contents of an L2 pinger's history window.
+pub(super) fn render_mac_history(ui: &mut egui::Ui, neighbors: &History<L2Neighbor>) {
+    if neighbors.timeline.is_empty() {
+        ui.weak("No MAC address known yet");
+    }
+    let hover = "Every MAC address the target, or the gateway to it, was found at.";
+    render_history(ui, neighbors, "Different MAC addresses", hover, &["MAC address", "Device"], |ui, entry| {
+        let L2Neighbor { mac, gateway } = &entry.outcome;
+        ui.add(egui::Label::new(egui::RichText::new(mac).monospace()).extend());
+        let device = gateway.map_or_else(|| "target".to_owned(), |gateway| format!("gateway {gateway}"));
+        ui.add(egui::Label::new(device).extend());
     });
 }
 

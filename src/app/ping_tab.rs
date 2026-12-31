@@ -1091,7 +1091,12 @@ fn render_controls(
 }
 
 /// Toggles a pinger's history window; `changes` says what is worth a look.
-fn history_button(ui: &mut egui::Ui, key: &PingKey, changes: &str, history_open: &mut BTreeSet<PingKey>) {
+pub(super) fn history_button<K: Ord + Clone>(
+    ui: &mut egui::Ui,
+    key: &K,
+    changes: &str,
+    history_open: &mut BTreeSet<K>,
+) {
     let is_open = history_open.contains(key);
     let text = if changes.is_empty() { "History".to_owned() } else { format!("History ({changes})") };
     if ui

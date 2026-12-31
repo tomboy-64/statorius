@@ -359,10 +359,10 @@ async fn serve<R, W>(
 /// The engine's answer to any kind of ping, as sent to the GUI.
 fn ping_outcome_to_wire(outcome: Result<L2PingOutcome, oneshot::error::RecvError>) -> L2PingOutcomeWire {
     match outcome {
-        Ok(L2PingOutcome::Success { rtt }) => {
-            L2PingOutcomeWire::Success { rtt_us: rtt.as_micros() as u64 }
+        Ok(L2PingOutcome::Success { rtt, neighbor }) => {
+            L2PingOutcomeWire::Success { rtt_us: rtt.as_micros() as u64, neighbor }
         }
-        Ok(L2PingOutcome::Timeout) => L2PingOutcomeWire::Timeout,
+        Ok(L2PingOutcome::Timeout { neighbor }) => L2PingOutcomeWire::Timeout { neighbor },
         Ok(L2PingOutcome::Error(e)) => L2PingOutcomeWire::Error(e),
         Err(_) => L2PingOutcomeWire::Error("engine dropped the request".to_owned()),
     }
@@ -440,7 +440,9 @@ pub(super) mod tests {
 
     #[test]
     fn round_trip_times_below_a_millisecond_reach_the_gui() {
-        let outcome = ping_outcome_to_wire(Ok(L2PingOutcome::Success { rtt: Duration::from_nanos(322_263) }));
-        assert!(matches!(outcome, L2PingOutcomeWire::Success { rtt_us: 322 }), "{outcome:?}");
+        let neighbor = l2_ipc::L2Neighbor { mac: String::new(), gateway: None };
+        let rtt = Duration::from_nanos(322_263);
+        let outcome = ping_outcome_to_wire(Ok(L2PingOutcome::Success { rtt, neighbor }));
+        assert!(matches!(outcome, L2PingOutcomeWire::Success { rtt_us: 322, .. }), "{outcome:?}");
     }
 }
