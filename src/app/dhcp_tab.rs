@@ -53,7 +53,7 @@ impl StatoriusApp {
         });
         ui.separator();
 
-        egui::ScrollArea::vertical().id_salt("dhcp_scroll").show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("dhcp_scroll").auto_shrink(false).show(ui, |ui| {
             if transactions.is_empty() && !l2_active {
                 ui.weak("No DHCP traffic captured yet.");
                 return;

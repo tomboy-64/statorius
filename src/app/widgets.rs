@@ -549,7 +549,7 @@ fn render_history<O>(
     if history.timeline.is_empty() {
         return;
     }
-    egui::ScrollArea::both().show(ui, |ui| {
+    egui::ScrollArea::both().auto_shrink([false, true]).show(ui, |ui| {
         ui.add_space(4.0);
         ui.strong(outcomes_title)
             .on_hover_text(format!("{outcomes_hover} Keeps the {MAX_OUTCOMES} most recently seen."));

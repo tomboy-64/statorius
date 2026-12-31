@@ -146,6 +146,7 @@ impl StatoriusApp {
             egui::ScrollArea::vertical()
                 .id_salt("dns_servers_scroll")
                 .max_height(160.0)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     let mut remove_ip: Option<DnsServer> = None;
                     for ip in &servers {
@@ -423,7 +424,7 @@ impl StatoriusApp {
 
         ui.separator();
 
-        egui::ScrollArea::vertical().id_salt("dns_query_results_scroll").show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("dns_query_results_scroll").auto_shrink(false).show(ui, |ui| {
             if let Some(question) = &self.dns_query_question {
                 ui.strong(question);
                 ui.add_space(2.0);

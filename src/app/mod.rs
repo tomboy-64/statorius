@@ -618,6 +618,21 @@ pub mod test_support {
             self.draw();
         }
 
+        /// Turns the mouse wheel towards the user with the pointer at this place.
+        pub fn scroll_down_at(&mut self, x: f32, y: f32) {
+            self.0.hover_at(egui::pos2(x, y));
+            self.0.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -200.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            });
+            // The movement is spread over several frames.
+            for _ in 0..5 {
+                self.draw();
+            }
+        }
+
         /// Every text on the screen with its color.
         pub fn texts(&self) -> Vec<(String, egui::Color32)> {
             fn collect(shape: &egui::Shape, texts: &mut Vec<(String, egui::Color32)>) {

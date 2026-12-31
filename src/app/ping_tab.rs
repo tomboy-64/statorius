@@ -792,7 +792,8 @@ impl StatoriusApp {
         // Read the worker's shared state directly - this IS the update
         // mechanism, there is no separate results channel.
         let entries = self.state.snapshot();
-        egui::ScrollArea::both().id_salt("ping_scroll").show(ui, |ui| {
+        // Without shrinking, the mouse wheel also works next to a narrow list.
+        egui::ScrollArea::both().id_salt("ping_scroll").auto_shrink(false).show(ui, |ui| {
             egui::Grid::new("ping_results_grid")
                 .num_columns(6)
                 .striped(true)
@@ -1996,5 +1997,19 @@ mod tests {
         screen.draw();
         screen.type_text("list");
         assert_eq!(screen.app.ping_list_save_input.as_deref(), Some("mylist"));
+    }
+
+    /// The list is narrower than the window.
+    #[test]
+    fn the_mouse_wheel_scrolls_the_list_wherever_it_points_below_the_form() {
+        let mut screen = Screen::new(test_app());
+        for n in 1..100 {
+            screen.app.state.ensure_target(ip(&format!("192.0.2.{n}")), 0, PingMethod::Tcp { port: 22 }, None, None);
+        }
+        screen.draw();
+        let first_row = |screen: &Screen| screen.texts().iter().any(|(text, _)| text == "192.0.2.1");
+        assert!(first_row(&screen));
+        screen.scroll_down_at(1500.0, 900.0);
+        assert!(!first_row(&screen), "not scrolled");
     }
 }

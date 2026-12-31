@@ -94,7 +94,7 @@ impl StatoriusApp {
         ui.separator();
 
         // Scroll area for the interface list
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             // Prevent querying the OS 60 times a second - but never do the
             // querying itself right here; just kick off the background
             // refresh once a second and let `poll_interfaces_refresh`
