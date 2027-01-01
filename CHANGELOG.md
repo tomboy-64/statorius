@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.1-pre3
+
+- No changes to the program itself since 0.9.1-pre2.
+- Only to test the release workflow: `Cargo.lock` names a dependency with a known vulnerability and an unmaintained one. Neither is compiled or part of the program.
+
 ## 0.9.1-pre2
 
 - No intended changes to what the program does. The code of each tab is separate from the others now, and the Ping tab is split into smaller parts.
