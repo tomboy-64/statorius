@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.1-pre4
+
+- No changes to the program itself since 0.9.1-pre2. 0.9.1-pre3 was only a test of the release workflow and isn't part of this version.
+- The release workflow publishes a full version only if the checks of formatting, lints and security advisories pass. The packages are made in any case, and nothing changes for `-pre` and `-rc` versions.
+- The Linux packages for x86-64 are built on Ubuntu 24.04, like those for ARM64, so they also run there and on Debian 13 instead of only on newer systems.
+- The README lists the packages and the systems they are for.
+
 ## 0.9.1-pre2
 
 - No intended changes to what the program does. The code of each tab is separate from the others now, and the Ping tab is split into smaller parts.
