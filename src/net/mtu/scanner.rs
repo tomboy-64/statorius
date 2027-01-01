@@ -615,7 +615,24 @@ impl Scanner {
 
         let expected = self.state.update(|scan| scan.ping.passed);
         self.lane(Probe::TcpOut, |lane| lane.trying = Some(self.base));
-        match self.check(Probe::TcpOut, self.base).await {
+        let mut verdict = self.check(Probe::TcpOut, self.base).await;
+        // Unless a ping of this size has passed, the path may be narrower.
+        if matches!(verdict, Verdict::TooBig(_) | Verdict::Unclear)
+            && expected.is_none()
+            && !self.ipv6
+            && self.base > SMALLEST_IPV4
+        {
+            let before = self.base;
+            self.set_base(SMALLEST_IPV4);
+            let smaller = self.check(Probe::TcpOut, self.base).await;
+            if smaller == Verdict::Passed {
+                verdict = smaller;
+            } else {
+                self.set_base(before);
+            }
+        }
+        let expected = expected.or_else(|| self.state.update(|scan| scan.icmp.received.and_then(|(mtu, _)| mtu)));
+        match verdict {
             Verdict::Passed => self.search(Probe::TcpOut, expected).await,
             Verdict::Limited(limit) => {
                 let note = format!("larger packets than {limit} bytes can't be tried here");
@@ -635,6 +652,11 @@ impl Scanner {
             let expected = self.state.update(|scan| scan.outward());
             self.search(Probe::TcpIn, expected).await;
         }
+    }
+
+    fn set_base(&mut self, size: u32) {
+        self.base = size;
+        self.state.update(|scan| scan.base = size);
     }
 
     /// The own limit for a segment, as far as it is known: the interface, or a
@@ -661,7 +683,7 @@ impl Scanner {
         if matches!(port, 80 | 8000 | 8008 | 8080) {
             requests.reverse();
         }
-        let mut most = 0;
+        let (mut most, mut largest_packet) = (0, 0);
         for (name, request) in requests {
             self.doing(format!("TCP in, {} bytes, {name}", self.base));
             self.count(request.len() as u64 + u64::from(tcp_headers(self.ipv6)));
@@ -681,7 +703,7 @@ impl Scanner {
                         (self.request, self.response) = (request, bytes);
                         return true;
                     }
-                    most = most.max(bytes);
+                    (most, largest_packet) = (most.max(bytes), largest_packet.max(largest));
                     continue;
                 }
                 Response::Unsupported => {
@@ -694,6 +716,8 @@ impl Scanner {
         }
         let note = if most == 0 {
             "not measured: the target sent nothing".to_owned()
+        } else if most as u32 > self.base + tcp_headers(self.ipv6) && largest_packet < self.base {
+            format!("not measured: the target sends no packets larger than {largest_packet} bytes")
         } else {
             format!("not measured: the target sent only {most} bytes, too few for a full segment")
         };

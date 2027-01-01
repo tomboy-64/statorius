@@ -259,10 +259,11 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
         add(message);
     }
     let usual_base = scan.largest.map_or(BASE_SIZE, |largest| largest.min(BASE_SIZE));
-    if scan.base < usual_base && scan.baseline.answered() > 0 {
+    let pings = scan.baseline.answered() > 0;
+    if scan.base < usual_base && (pings || scan.tcp_out.passed.is_some()) {
         add(Message::new(
             Info,
-            format!("Pings of {usual_base} bytes don't pass"),
+            format!("{} of {usual_base} bytes don't pass", if pings { "Pings" } else { "TCP segments" }),
             format!("{} bytes do, so the search starts there.", scan.base),
         ));
     }

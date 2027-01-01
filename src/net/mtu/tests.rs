@@ -343,6 +343,15 @@ async fn narrow_paths_and_small_sizes_work() {
     assert_eq!((scan.base, scan.mtu(), scan.exact()), (576, Some(1000), true));
     assert_says(&scan, "Pings of 1280 bytes don't pass");
 
+    // The same with TCP alone, whether a router reports the limit or not.
+    let silent = Path { outward: 1000, inward: 1000, pings: false, ..Path::default() }.scan(|_| {}).await;
+    for scan in [silent, scan_with_reports(&[1000]).await] {
+        assert_eq!((scan.base, scan.mtu(), scan.exact()), (576, Some(1000), true));
+        assert_says(&scan, "TCP segments of 1280 bytes don't pass");
+    }
+    let scan = Path { outward: 500, pings: false, ..Path::default() }.scan(|_| {}).await;
+    assert_eq!((scan.base, scan.mtu(), scan.end.unwrap().0), (1280, None, End::Failed));
+
     for port in [Some(443), None] {
         let scan = Path::default().scan(|request| (request.largest, request.port) = (Some(1000), port)).await;
         assert_eq!((scan.mtu(), scan.exact()), (Some(1000), false));
