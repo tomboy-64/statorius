@@ -5,43 +5,90 @@ use std::collections::BTreeSet;
 use eframe::egui;
 use tokio::sync::mpsc;
 
-use crate::app::widgets::{render_cert_status, render_dns_history, render_dns_result, render_http_history};
-use crate::state::{PingEntry, PingKey, PingMethod, PingRequest, WorkerCommand};
+use crate::app::widgets::{
+    render_cert_status, render_dns_history, render_dns_result, render_http_history, render_last_code_indicator,
+    render_last_indicator, render_ping_average_indicator, render_since_indicator,
+};
+use crate::state::{HISTORY_LEN, PingEntry, PingKey, PingMethod, PingRequest, WorkerCommand};
 
-use super::PingTab;
+/// One row per pinger.
+pub(super) fn render_table(
+    ui: &mut egui::Ui,
+    entries: &[PingEntry],
+    tx: &mpsc::UnboundedSender<WorkerCommand>,
+    history_open: &mut BTreeSet<PingKey>,
+) {
+    // Without shrinking, the mouse wheel also works next to a narrow list.
+    egui::ScrollArea::both().id_salt("ping_scroll").auto_shrink(false).show(ui, |ui| {
+        egui::Grid::new("ping_results_grid").num_columns(6).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+            ui.strong("Target");
+            ui.strong("Proto");
+            ui.strong("Last");
+            ui.strong("Since");
+            ui.strong(format!("Avg ({HISTORY_LEN})"));
+            ui.strong("");
+            ui.end_row();
 
-impl PingTab {
-    /// One window per HTTP or DNS pinger whose History button was pressed.
-    pub(super) fn ui_history_windows(&mut self, ctx: &egui::Context, entries: &[PingEntry]) {
-        self.history_open.retain(|key| entries.iter().any(|e| e.key == *key));
-        for entry in entries {
-            if !self.history_open.contains(&entry.key) {
-                continue;
+            for entry in entries {
+                render_row(ui, entry, tx, history_open);
+                ui.end_row();
             }
-            let asked = match &entry.method {
-                PingMethod::Http { port, request } => request.url(entry.target, *port),
-                PingMethod::Dns { query, .. } => query.text(),
-                _ => continue,
-            };
-            // Certificates need more room.
-            let width = if entry.key.http.as_ref().is_some_and(|r| r.tls()) { 900.0 } else { 560.0 };
-            let mut open = true;
-            egui::Window::new(format!("{} {} \u{2013} {asked}", entry.target_text, entry.method.label()))
-                .id(egui::Id::new(("ping_history", &entry.key)))
-                .default_pos([240.0, 250.0])
-                .default_size([width, 320.0])
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    if let Some(history) = &entry.dns_history {
-                        render_dns_history(ui, history, entry.attempts, entry.successes);
-                    }
-                    if let (Some(history), Some(request)) = (&entry.http_history, &entry.key.http) {
-                        render_http_history(ui, history, request.tls(), entry.attempts, entry.successes);
-                    }
-                });
-            if !open {
-                self.history_open.remove(&entry.key);
-            }
+        });
+    });
+}
+
+fn render_row(
+    ui: &mut egui::Ui,
+    entry: &PingEntry,
+    tx: &mpsc::UnboundedSender<WorkerCommand>,
+    history_open: &mut BTreeSet<PingKey>,
+) {
+    let warning = entry.http_history.as_ref().and_then(|h| h.latest_cert()).filter(|c| !c.is_fine());
+    ui.label(&entry.target_text);
+    ui.label(entry.method.label()).on_hover_text(entry.method.wire_description());
+    if entry.key.http.is_some() {
+        let none = "No HTTP status code was received";
+        render_last_code_indicator(ui, &entry.last_result, none, warning.map(|c| &**c));
+    } else if entry.key.dns.is_some() {
+        render_last_code_indicator(ui, &entry.last_result, "No DNS response was received", None);
+    } else {
+        render_last_indicator(ui, &entry.last_result);
+    }
+    render_since_indicator(ui, &entry.last_updated, entry.started_at);
+    render_ping_average_indicator(ui, &entry.samples, warning.is_some());
+    render_controls(ui, entry, tx, history_open);
+}
+
+/// One window per HTTP or DNS pinger whose History button was pressed.
+pub(super) fn render_history_windows(ctx: &egui::Context, entries: &[PingEntry], history_open: &mut BTreeSet<PingKey>) {
+    history_open.retain(|key| entries.iter().any(|e| e.key == *key));
+    for entry in entries {
+        if !history_open.contains(&entry.key) {
+            continue;
+        }
+        let asked = match &entry.method {
+            PingMethod::Http { port, request } => request.url(entry.target, *port),
+            PingMethod::Dns { query, .. } => query.text(),
+            _ => continue,
+        };
+        // Certificates need more room.
+        let width = if entry.key.http.as_ref().is_some_and(|r| r.tls()) { 900.0 } else { 560.0 };
+        let mut open = true;
+        egui::Window::new(format!("{} {} \u{2013} {asked}", entry.target_text, entry.method.label()))
+            .id(egui::Id::new(("ping_history", &entry.key)))
+            .default_pos([240.0, 250.0])
+            .default_size([width, 320.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if let Some(history) = &entry.dns_history {
+                    render_dns_history(ui, history, entry.attempts, entry.successes);
+                }
+                if let (Some(history), Some(request)) = (&entry.http_history, &entry.key.http) {
+                    render_http_history(ui, history, request.tls(), entry.attempts, entry.successes);
+                }
+            });
+        if !open {
+            history_open.remove(&entry.key);
         }
     }
 }
@@ -52,7 +99,7 @@ impl PingTab {
 /// pinger shows its URL instead and the state of its certificate, a DNS
 /// pinger additionally its query and the result; both have a button that
 /// toggles their history window.
-pub(super) fn render_controls(
+fn render_controls(
     ui: &mut egui::Ui,
     entry: &PingEntry,
     tx: &mpsc::UnboundedSender<WorkerCommand>,

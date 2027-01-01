@@ -1,5 +1,6 @@
 //! The form above the list: what to ping next, and how.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use eframe::egui;
@@ -9,16 +10,16 @@ use crate::app::dns_tab::QUERY_TYPE_CHOICES;
 use crate::app::widgets::enter_pressed_in;
 use crate::net::dns_ping::{DnsPingQuery, DEFAULT_DNS_NAME, DEFAULT_DNS_PORT};
 use crate::net::http_ping::{self, HttpRequest};
-use crate::state::{DEFAULT_ICMP_PAYLOAD_SIZE, PingMethod};
+use crate::state::{DEFAULT_ICMP_PAYLOAD_SIZE, PingMethod, PingRequest};
 
-use super::target::hostname_in;
+use super::target::{MAX_SWEEP_HOSTS, expand_target_part, hostname_in};
 
 /// Port a UDP ping uses when the Port field is left empty at submit time -
 /// DNS, since it's the most common thing worth a quick "is this open"
 /// UDP check. TCP has no equivalent default; a fixed port there would be
 /// far more likely to silently probe the wrong service than to guess
 /// right, so it's left as a required field instead.
-pub(super) const DEFAULT_UDP_PORT: u16 = 53;
+const DEFAULT_UDP_PORT: u16 = 53;
 
 /// The largest payload that fits into an IPv4 packet, after the IP and ICMP
 /// headers.
@@ -28,7 +29,7 @@ const MAX_ICMP_PAYLOAD_SIZE: usize = 65_535 - 20 - 8;
 /// distinct from `state::PingMethod`, which is what actually gets sent once
 /// this (plus whatever's in the port/size field) is resolved into one. Each
 /// already-running target keeps its own `PingMethod` regardless of what this
-/// is currently set to - see `PingForm::method`.
+/// is currently set to - see `PingForm::ping_method`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PingMethodChoice {
     Icmp,
@@ -36,6 +37,28 @@ pub(super) enum PingMethodChoice {
     Udp,
     Http,
     Dns,
+}
+
+impl PingMethodChoice {
+    const ALL: [Self; 5] = [Self::Icmp, Self::Tcp, Self::Udp, Self::Http, Self::Dns];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Icmp => "ICMP",
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+            Self::Http => "HTTP",
+            Self::Dns => "DNS",
+        }
+    }
+}
+
+/// What a submitted form asks for.
+pub(super) enum Submission {
+    /// The addresses are known, so their pings can start.
+    Addresses(Vec<PingRequest>),
+    /// A hostname to look up first, with what to do with its addresses.
+    Hostname { name: String, method: PingMethod, count: Option<u32> },
 }
 
 /// Everything entered above the list, for the *next* submission.
@@ -87,90 +110,224 @@ impl Default for PingForm {
 }
 
 impl PingForm {
-    /// Builds a `PingMethod` from the Method selector and its associated
-    /// port/size field, exactly as currently typed. An empty port defaults
-    /// to `DEFAULT_UDP_PORT` for UDP, 80 or, with SSL, 443 for HTTP and
-    /// `DEFAULT_DNS_PORT` for DNS; TCP has no such default and errors instead, same as a non-numeric payload
-    /// size or port. `hostname` is the target if it is a name rather than an
-    /// address; HTTP then asks for that name instead of the Host field's.
-    pub(super) fn method(&self, hostname: Option<&str>) -> Result<PingMethod, String> {
-        match self.method {
-            PingMethodChoice::Icmp => {
-                let text = self.icmp_size.trim();
-                let payload_size: usize = if text.is_empty() {
-                    DEFAULT_ICMP_PAYLOAD_SIZE
-                } else {
-                    text.parse().ok().filter(|size| *size <= MAX_ICMP_PAYLOAD_SIZE).ok_or_else(|| {
-                        format!("'{text}' isn't a valid ICMP payload size (0 to {MAX_ICMP_PAYLOAD_SIZE})")
-                    })?
-                };
-                Ok(PingMethod::Icmp { payload_size })
+    /// Checks the whole form, without changing or starting anything. Each
+    /// comma-separated part of the target is expanded on its own: a literal
+    /// IP, or a CIDR range (`a.b.c.d/n`) into every host address in it. A
+    /// single part that looks like neither is a hostname; mixing hostnames
+    /// with addresses isn't supported.
+    pub(super) fn submission(&self) -> Result<Submission, String> {
+        let target = self.target.trim();
+        if target.is_empty() {
+            return Err("Enter a target, e.g. 192.168.1.1 or example.com".to_owned());
+        }
+        let parts: Vec<&str> = target.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let mut addresses = Vec::new();
+        let mut name = None;
+        for part in &parts {
+            match expand_target_part(part) {
+                Some(expanded) => addresses.push(expanded),
+                None => name = name.or(Some(part)),
             }
-            PingMethodChoice::Tcp => {
-                let text = self.port.trim();
-                if text.is_empty() {
-                    return Err("Enter a port, e.g. 443".to_owned());
-                }
-                let port: u16 = text
-                    .parse()
-                    .map_err(|_| format!("'{text}' isn't a valid port number"))?;
-                Ok(PingMethod::Tcp { port })
+        }
+
+        if name.is_none() && !parts.is_empty() {
+            let addresses = addresses.into_iter().collect::<Result<Vec<_>, _>>()?.concat();
+            if addresses.len() as u64 > MAX_SWEEP_HOSTS {
+                return Err(format!(
+                    "These are {} addresses, too many to ping at once (limit: {MAX_SWEEP_HOSTS})",
+                    addresses.len()
+                ));
             }
-            PingMethodChoice::Udp => {
-                let text = self.port.trim();
-                let port: u16 = if text.is_empty() {
-                    DEFAULT_UDP_PORT
-                } else {
-                    text.parse().map_err(|_| format!("'{text}' isn't a valid port number"))?
-                };
-                Ok(PingMethod::Udp { port })
-            }
+            let (method, count) = (self.ping_method(None)?, self.ping_count()?);
+            let request = |(target, scope): (IpAddr, u32)| PingRequest {
+                target,
+                scope,
+                method: method.clone(),
+                count,
+                label: None,
+            };
+            return Ok(Submission::Addresses(addresses.into_iter().map(request).collect()));
+        }
+
+        if let (Some(name), true) = (name, parts.len() > 1) {
+            return Err(format!(
+                "Several targets at once have to be IP addresses or ranges. Enter '{name}' on its own."
+            ));
+        }
+        if target.contains(char::is_whitespace) {
+            return Err(format!("'{target}' isn't a hostname. Separate several IP addresses with commas."));
+        }
+        // The other fields are checked now, so a bad one is reported before
+        // the lookup instead of after it.
+        let (method, count) = (self.ping_method(Some(target))?, self.ping_count()?);
+        Ok(Submission::Hostname { name: target.to_owned(), method, count })
+    }
+
+    /// With HTTP selected, spreads a pasted `http://` or `https://` URL over
+    /// the target, port and path fields and the SSL button; the Host field is
+    /// emptied, because the URL's own host is the one to ask for.
+    pub(super) fn spread_url(&mut self) -> Result<(), String> {
+        if self.method != PingMethodChoice::Http {
+            return Ok(());
+        }
+        if let Some(url) = http_ping::parse_url(&self.target).transpose()? {
+            self.target = url.host;
+            self.http_tls = url.tls;
+            self.port = url.port.map(|p| p.to_string()).unwrap_or_default();
+            self.http_path = url.path;
+            self.http_host.clear();
+        }
+        Ok(())
+    }
+
+    /// Builds a `PingMethod` from the Method selector and its fields, exactly
+    /// as currently typed. `hostname` is the target if it is a name rather
+    /// than an address; HTTP then asks for that name instead of the Host
+    /// field's.
+    pub(super) fn ping_method(&self, hostname: Option<&str>) -> Result<PingMethod, String> {
+        Ok(match self.method {
+            PingMethodChoice::Icmp => PingMethod::Icmp { payload_size: self.payload_size()? },
+            PingMethodChoice::Tcp => PingMethod::Tcp { port: self.port_number()? },
+            PingMethodChoice::Udp => PingMethod::Udp { port: self.port_number()? },
             PingMethodChoice::Http => {
-                let text = self.port.trim();
-                let port: u16 = if text.is_empty() {
-                    http_ping::default_port(self.http_tls)
-                } else {
-                    text.parse().map_err(|_| format!("'{text}' isn't a valid port number"))?
-                };
+                let port = self.port_number()?;
                 let host = hostname.unwrap_or(&self.http_host);
                 let request = HttpRequest::new(host, &self.http_path, self.http_tls)?;
-                Ok(PingMethod::Http { port, request: Arc::new(request) })
+                PingMethod::Http { port, request: Arc::new(request) }
             }
             PingMethodChoice::Dns => {
-                let text = self.port.trim();
-                let port: u16 = if text.is_empty() {
-                    DEFAULT_DNS_PORT
-                } else {
-                    text.parse().map_err(|_| format!("'{text}' isn't a valid port number"))?
-                };
-                let query = DnsPingQuery::new(
-                    &self.dns_name,
-                    self.dns_type,
-                    self.dns_use_tcp,
-                )?;
-                Ok(PingMethod::Dns { port, query: Arc::new(query) })
+                let port = self.port_number()?;
+                let query = DnsPingQuery::new(&self.dns_name, self.dns_type, self.dns_use_tcp)?;
+                PingMethod::Dns { port, query: Arc::new(query) }
             }
+        })
+    }
+
+    fn payload_size(&self) -> Result<usize, String> {
+        let text = self.icmp_size.trim();
+        if text.is_empty() {
+            return Ok(DEFAULT_ICMP_PAYLOAD_SIZE);
+        }
+        text.parse()
+            .ok()
+            .filter(|size| *size <= MAX_ICMP_PAYLOAD_SIZE)
+            .ok_or_else(|| format!("'{text}' isn't a valid ICMP payload size (0 to {MAX_ICMP_PAYLOAD_SIZE})"))
+    }
+
+    /// The port an empty Port field stands for; `None` if one has to be
+    /// entered.
+    fn default_port(&self) -> Option<u16> {
+        match self.method {
+            PingMethodChoice::Icmp | PingMethodChoice::Tcp => None,
+            PingMethodChoice::Udp => Some(DEFAULT_UDP_PORT),
+            PingMethodChoice::Http => Some(http_ping::default_port(self.http_tls)),
+            PingMethodChoice::Dns => Some(DEFAULT_DNS_PORT),
+        }
+    }
+
+    fn port_number(&self) -> Result<u16, String> {
+        match self.port.trim() {
+            "" => self.default_port().ok_or_else(|| "Enter a port, e.g. 443".to_owned()),
+            text => text.parse().map_err(|_| format!("'{text}' isn't a valid port number")),
         }
     }
 
     /// Parses the Count field - empty means unlimited (`None`).
-    pub(super) fn count(&self) -> Result<Option<u32>, String> {
+    pub(super) fn ping_count(&self) -> Result<Option<u32>, String> {
         let text = self.count.trim();
         if text.is_empty() {
             return Ok(None);
         }
-        let count: u32 =
-            text.parse().map_err(|_| format!("'{text}' isn't a valid ping count"))?;
+        let count: u32 = text.parse().map_err(|_| format!("'{text}' isn't a valid ping count"))?;
         if count == 0 {
             return Err("Count must be at least 1".to_owned());
         }
         Ok(Some(count))
     }
+}
+
+impl PingForm {
+    /// The rows below the target: the method, its fields and the count.
+    /// Returns whether Enter was pressed in one of the fields.
+    pub(super) fn ui_method(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut enter = false;
+        ui.horizontal(|ui| {
+            ui.label("Method:");
+            egui::ComboBox::from_id_salt("ping_method_choice")
+                .selected_text(self.method.label())
+                .show_ui(ui, |ui| {
+                    for choice in PingMethodChoice::ALL {
+                        ui.selectable_value(&mut self.method, choice, choice.label());
+                    }
+                });
+
+            if self.method == PingMethodChoice::Http {
+                self.ui_ssl_button(ui);
+            }
+            enter |= match self.method {
+                PingMethodChoice::Icmp => self.ui_payload_size(ui),
+                _ => self.ui_port(ui),
+            };
+
+            ui.label("Count:");
+            let field = egui::TextEdit::singleline(&mut self.count)
+                .desired_width(40.0)
+                .hint_text("\u{221e}"); // ∞
+            let hover = "Stop automatically after this many attempts. Empty = unlimited.";
+            enter |= enter_pressed_in(&ui.add(field).on_hover_text(hover));
+
+            ui.label("Target box also takes a subnet, e.g. 192.168.1.0/24");
+        });
+
+        enter
+            | match self.method {
+                PingMethodChoice::Http => self.ui_http_fields(ui),
+                PingMethodChoice::Dns => self.ui_dns_fields(ui),
+                _ => false,
+            }
+    }
+
+    fn ui_payload_size(&mut self, ui: &mut egui::Ui) -> bool {
+        ui.label("Payload size:");
+        let field = egui::TextEdit::singleline(&mut self.icmp_size)
+            .desired_width(50.0)
+            .hint_text(DEFAULT_ICMP_PAYLOAD_SIZE.to_string());
+        enter_pressed_in(&ui.add(field).on_hover_text(
+            "Bytes of ICMP payload per echo request - the default matches classic \
+             `ping`. A larger size can help surface fragmentation/MTU issues along \
+             the path.",
+        ))
+    }
+
+    fn ui_ssl_button(&mut self, ui: &mut egui::Ui) {
+        let mut text = egui::RichText::new("SSL");
+        if !self.http_tls {
+            text = text.strikethrough();
+        }
+        let hover = "Use HTTPS and check the server's certificate. A bad certificate \
+                     is shown in yellow, the request is made regardless.";
+        if ui.add(egui::Button::new(text).selected(self.http_tls)).on_hover_text(hover).clicked() {
+            self.http_tls = !self.http_tls;
+        }
+    }
+
+    fn ui_port(&mut self, ui: &mut egui::Ui) -> bool {
+        let (hint, hover) = match (self.method, self.default_port()) {
+            (_, None) => ("e.g. 443".to_owned(), "Required - there's no default TCP port.".to_owned()),
+            (PingMethodChoice::Udp, Some(port)) => {
+                (port.to_string(), format!("Defaults to {port} (DNS) if left empty."))
+            }
+            (_, Some(port)) => (port.to_string(), format!("Defaults to {port} if left empty.")),
+        };
+        ui.label("Port:");
+        let field = egui::TextEdit::singleline(&mut self.port).desired_width(50.0).hint_text(hint);
+        enter_pressed_in(&ui.add(field).on_hover_text(hover))
+    }
 
     /// Path and Host for an HTTP ping. A hostname target already says which
     /// host to ask for, so the Host field then only displays it; for an IP
     /// address (or range) it is free to edit. Returns whether Enter was pressed.
-    pub(super) fn ui_http_fields(&mut self, ui: &mut egui::Ui) -> bool {
+    fn ui_http_fields(&mut self, ui: &mut egui::Ui) -> bool {
         let mut enter = false;
         ui.horizontal(|ui| {
             ui.label("Path:");
@@ -211,7 +368,7 @@ impl PingForm {
     }
 
     /// What a DNS ping asks the server for. Returns whether Enter was pressed.
-    pub(super) fn ui_dns_fields(&mut self, ui: &mut egui::Ui) -> bool {
+    fn ui_dns_fields(&mut self, ui: &mut egui::Ui) -> bool {
         let mut enter = false;
         ui.horizontal(|ui| {
             ui.label("Ask for:");

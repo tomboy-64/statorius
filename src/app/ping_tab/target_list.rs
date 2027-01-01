@@ -9,9 +9,9 @@ use crate::app::list_files;
 use crate::net::dns::DnsCommand;
 use crate::net::dns_server::DnsServer;
 use crate::net::scope;
-use crate::state::{DEFAULT_ICMP_PAYLOAD_SIZE, PingMethod, PingRequest, WorkerCommand};
+use crate::state::{DEFAULT_ICMP_PAYLOAD_SIZE, PingMethod, PingRequest};
 
-use super::PingTab;
+use super::{PingTab, send_starts};
 
 /// Line ending used when *writing* a `.ips` file - matches the platform's
 /// own convention (Notepad and friends still care on Windows). Reading
@@ -206,30 +206,25 @@ impl PingTab {
                     ListLookup::Waiting | ListLookup::Running(_) => unreachable!("nothing is left"),
                 }
             }
-            let mut failures = Vec::new();
-            for (target, scope, label) in &resolved {
-                let request = PingRequest {
-                    target: *target,
-                    scope: *scope,
-                    method: PingMethod::Icmp { payload_size: DEFAULT_ICMP_PAYLOAD_SIZE },
-                    count: None,
-                    label: label.clone(),
-                };
-                if let Err(e) = self.tx.send(WorkerCommand::Start(request)) {
-                    failures.push(format!("{}: {e}", scope::format_target(*target, *scope)));
-                }
-            }
+            let loaded = resolved.len();
+            let request = |(target, scope, label)| PingRequest {
+                target,
+                scope,
+                method: PingMethod::Icmp { payload_size: DEFAULT_ICMP_PAYLOAD_SIZE },
+                count: None,
+                label,
+            };
+            errors.extend(send_starts(&self.tx, resolved.into_iter().map(request).collect()));
 
             self.list_message = Some((
                 false,
                 format!(
                     "Loaded {} target(s) from {}",
-                    resolved.len(),
+                    loaded,
                     load.path.display()
                 ),
             ));
 
-            errors.extend(failures);
             if !errors.is_empty() {
                 self.list_errors.get_or_insert_default().extend(errors);
             }

@@ -5,13 +5,12 @@ use eframe::egui;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::net::dns::DnsCommand;
-use crate::net::dns_ping::DEFAULT_DNS_PORT;
 use crate::net::dns_server::DnsServer;
-use crate::net::{http_ping, scope};
-use crate::state::{PingKey, PingMethod, PingRequest, SharedState, WorkerCommand, DEFAULT_ICMP_PAYLOAD_SIZE};
+use crate::net::scope;
+use crate::state::{PingKey, PingMethod, PingRequest, SharedState, WorkerCommand};
 
 use super::list_files;
-use super::widgets::{enter_pressed_in, render_last_code_indicator, render_last_indicator, render_ping_average_indicator, render_since_indicator};
+use super::widgets::enter_pressed_in;
 
 mod form;
 mod table;
@@ -20,10 +19,9 @@ mod target_list;
 #[cfg(test)]
 mod tests;
 
-use form::{DEFAULT_UDP_PORT, PingForm, PingMethodChoice};
+use form::{PingForm, Submission};
 pub(super) use table::history_button;
-use table::render_controls;
-use target::{MAX_SWEEP_HOSTS, expand_target_part};
+use table::{render_history_windows, render_table};
 use target_list::PingListLoadState;
 
 /// A hostname from the target box that is being looked up, with the method and
@@ -114,131 +112,14 @@ impl PingTab {
     }
 
     /// Starts (or restarts) continuous pinging of whatever is currently
-    /// typed into the input box, using the Method/port-or-size/Count fields
-    /// alongside it. Each comma-separated part is expanded on its own: a
-    /// literal IP starts immediately, a CIDR range (`a.b.c.d/n`) expands
-    /// into every host address in it and starts all of them, and anything
-    /// that looks like neither falls back to the whole input being tried as
-    /// a single hostname - a background DNS lookup is kicked off (see
-    /// `poll_lookups`), and as soon as it answers every resolved
-    /// address is pinged right away using the Method/port/Count captured
+    /// entered in the form. Addresses start immediately. For a hostname a
+    /// background DNS lookup is kicked off (see `poll_lookups`), and as soon as
+    /// it answers, its addresses are pinged with the method and count captured
     /// here at submit time. The input box keeps the hostname as typed; the
     /// rows are keyed and sorted by IP, with the hostname shown as a label.
-    /// (Mixing a hostname with literal IPs/CIDRs in the same submission
-    /// isn't supported - the whole input either is entirely IP/CIDR-shaped,
-    /// or is tried as one hostname.)
-    ///
-    /// With HTTP selected, a pasted `http://` or `https://` URL is first
-    /// spread over the target, port and path fields and the SSL button; the
-    /// Host field is emptied.
     fn submit(&mut self, servers: &[DnsServer]) {
-        if self.form.method == PingMethodChoice::Http {
-            match http_ping::parse_url(&self.form.target) {
-                Some(Ok(url)) => {
-                    self.form.target = url.host;
-                    self.form.http_tls = url.tls;
-                    self.form.port = url.port.map(|p| p.to_string()).unwrap_or_default();
-                    self.form.http_path = url.path;
-                    // The URL's own host is the one to ask for.
-                    self.form.http_host.clear();
-                }
-                Some(Err(e)) => {
-                    self.error = Some(e);
-                    return;
-                }
-                None => {}
-            }
-        }
-
-        let trimmed = self.form.target.trim().to_owned();
-
-        let parts: Vec<&str> = trimmed
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        let expanded: Vec<Option<Result<Vec<(IpAddr, u32)>, String>>> =
-            parts.iter().map(|p| expand_target_part(p)).collect();
-
-        if !expanded.is_empty() && expanded.iter().all(Option::is_some) {
-            // Every part at least looks like a literal IP or a CIDR range -
-            // resolve them all locally, no DNS needed.
-            let mut targets = Vec::new();
-            for outcome in expanded.into_iter().flatten() {
-                match outcome {
-                    Ok(addrs) => targets.extend(addrs),
-                    Err(e) => {
-                        self.error = Some(e);
-                        return;
-                    }
-                }
-            }
-            if targets.len() as u64 > MAX_SWEEP_HOSTS {
-                self.error = Some(format!(
-                    "These are {} addresses, too many to ping at once (limit: {MAX_SWEEP_HOSTS})",
-                    targets.len()
-                ));
-                return;
-            }
-
-            let method = match self.form.method(None) {
-                Ok(m) => m,
-                Err(e) => {
-                    self.error = Some(e);
-                    return;
-                }
-            };
-            let count = match self.form.count() {
-                Ok(c) => c,
-                Err(e) => {
-                    self.error = Some(e);
-                    return;
-                }
-            };
-
-            self.error = None;
-            self.failed_lookup = None;
-            self.lookup_errors.clear();
-            let mut failures = Vec::new();
-            for (target, scope) in targets {
-                let request =
-                    PingRequest { target, scope, method: method.clone(), count, label: None };
-                if let Err(e) = self.tx.send(WorkerCommand::Start(request)) {
-                    failures.push(format!("{}: {e}", scope::format_target(target, scope)));
-                }
-            }
-            if !failures.is_empty() {
-                self.error = Some(format!("Failed to queue: {}", failures.join("; ")));
-            }
-            return;
-        }
-
-        // Not (all) literal IPs/CIDRs - try the whole input as a hostname.
-        if parts.len() > 1 {
-            let name = parts.iter().zip(&expanded).find(|(_, e)| e.is_none()).map_or("", |(part, _)| part);
-            self.error = Some(format!(
-                "Several targets at once have to be IP addresses or ranges. Enter '{name}' on its own."
-            ));
-            return;
-        }
-        if trimmed.contains(char::is_whitespace) {
-            self.error =
-                Some(format!("'{trimmed}' isn't a hostname. Separate several IP addresses with commas."));
-            return;
-        }
-        // Validate Method/port/size/Count now (not after the lookup), so a
-        // bad field is reported immediately instead of after a DNS round
-        // trip - and so the lookup's result is pinged with what was
-        // selected at submit time.
-        let method = match self.form.method(Some(&trimmed)) {
-            Ok(m) => m,
-            Err(e) => {
-                self.error = Some(e);
-                return;
-            }
-        };
-        let count = match self.form.count() {
-            Ok(c) => c,
+        let submission = match self.form.spread_url().and_then(|()| self.form.submission()) {
+            Ok(submission) => submission,
             Err(e) => {
                 self.error = Some(e);
                 return;
@@ -247,17 +128,31 @@ impl PingTab {
         self.error = None;
         self.failed_lookup = None;
         self.lookup_errors.clear();
+        match submission {
+            Submission::Addresses(requests) => self.start(requests),
+            Submission::Hostname { name, method, count } => self.look_up(name, method, count, servers),
+        }
+    }
+
+    /// Starts pinging right away.
+    fn start(&mut self, requests: Vec<PingRequest>) {
+        let failures = send_starts(&self.tx, requests);
+        if !failures.is_empty() {
+            self.error = Some(format!("Failed to queue: {}", failures.join("; ")));
+        }
+    }
+
+    fn look_up(&mut self, name: String, method: PingMethod, count: Option<u32>, servers: &[DnsServer]) {
         // Pressing Enter again while waiting asks nothing new.
-        if self.lookups.iter().any(|l| (&l.name, &l.method, l.count) == (&trimmed, &method, count)) {
+        if self.lookups.iter().any(|l| (&l.name, &l.method, l.count) == (&name, &method, count)) {
             return;
         }
-
         let (respond_to, rx) = oneshot::channel();
-        let command = DnsCommand::Resolve { name: trimmed.clone(), servers: servers.to_vec(), respond_to };
+        let command = DnsCommand::Resolve { name: name.clone(), servers: servers.to_vec(), respond_to };
         if self.dns_tx.try_send(command).is_ok() {
-            self.lookups.push(PingLookup { name: trimmed, method, count, rx });
+            self.lookups.push(PingLookup { name, method, count, rx });
         } else {
-            self.failed_lookup = Some((trimmed, "The lookup could not be started".to_owned()));
+            self.failed_lookup = Some((name, "The lookup could not be started".to_owned()));
         }
     }
 
@@ -308,22 +203,14 @@ impl PingTab {
             one.copied().into_iter().collect()
         };
 
-        let mut failures = Vec::new();
-        for target in addrs {
-            let request = PingRequest {
-                target,
-                scope: 0,
-                method: lookup.method.clone(),
-                count: lookup.count,
-                label: Some(lookup.name.clone()),
-            };
-            if let Err(e) = self.tx.send(WorkerCommand::Start(request)) {
-                failures.push(format!("{target}: {e}"));
-            }
-        }
-        if !failures.is_empty() {
-            self.error = Some(format!("Failed to queue: {}", failures.join("; ")));
-        }
+        let request = |target| PingRequest {
+            target,
+            scope: 0,
+            method: lookup.method.clone(),
+            count: lookup.count,
+            label: Some(lookup.name.clone()),
+        };
+        self.start(addrs.into_iter().map(request).collect());
     }
 
     /// `servers` are the DNS servers to ask for the addresses of a hostname.
@@ -336,158 +223,14 @@ impl PingTab {
         }
 
         let form = self.form.clone();
-        // The button, or Enter in any of the fields below.
-        let mut submit = false;
-        let (mut open_save, mut open_load) = (false, false);
-        ui.horizontal(|ui| {
-            ui.label("Target IP or hostname:");
-
-            let is_failed = self.failed_lookup.is_some();
-            let text_edit = egui::TextEdit::singleline(&mut self.form.target)
-                .text_color_opt(is_failed.then_some(egui::Color32::RED));
-            let response = ui.add(text_edit);
-
-            submit |= enter_pressed_in(&response);
-            submit |= ui.button("Ping").clicked();
-
-            if !self.lookups.is_empty() {
-                let names: Vec<&str> = self.lookups.iter().map(|l| l.name.as_str()).collect();
-                let hover = format!("Looking up {}", names.join(", "));
-                ui.weak("resolving\u{2026}").on_hover_text(hover);
-            }
-
-            // Save/load icons for the target list, right-aligned in the
-            // same row - same 💾/📁 pattern as the DNS Servers tab, just
-            // against `.ips` files (one literal IP per line) instead of
-            // `.dns` files.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                open_load = ui
-                    .button(egui::RichText::new("\u{1F4C1}").size(26.0)) // 📁
-                    .on_hover_text("Load a target list from a .ips file")
-                    .clicked();
-                open_save = ui
-                    .button(egui::RichText::new("\u{1F4BE}").size(26.0)) // 💾
-                    .on_hover_text("Save the current target list to a .ips file")
-                    .clicked();
-                if open_save {
-                    self.list_load_input = None;
-                    self.list_save_input = Some(String::new());
-                }
-                if open_load {
-                    self.list_save_input = None;
-                    self.list_load_input = Some(String::new());
-                }
-            });
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Method:");
-            egui::ComboBox::from_id_salt("ping_method_choice")
-                .selected_text(match self.form.method {
-                    PingMethodChoice::Icmp => "ICMP",
-                    PingMethodChoice::Tcp => "TCP",
-                    PingMethodChoice::Udp => "UDP",
-                    PingMethodChoice::Http => "HTTP",
-                    PingMethodChoice::Dns => "DNS",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.form.method, PingMethodChoice::Icmp, "ICMP");
-                    ui.selectable_value(&mut self.form.method, PingMethodChoice::Tcp, "TCP");
-                    ui.selectable_value(&mut self.form.method, PingMethodChoice::Udp, "UDP");
-                    ui.selectable_value(&mut self.form.method, PingMethodChoice::Http, "HTTP");
-                    ui.selectable_value(&mut self.form.method, PingMethodChoice::Dns, "DNS");
-                });
-
-            match self.form.method {
-                PingMethodChoice::Icmp => {
-                    ui.label("Payload size:");
-                    submit |= enter_pressed_in(&ui.add(
-                        egui::TextEdit::singleline(&mut self.form.icmp_size)
-                            .desired_width(50.0)
-                            .hint_text(DEFAULT_ICMP_PAYLOAD_SIZE.to_string()),
-                    )
-                        .on_hover_text(
-                            "Bytes of ICMP payload per echo request - the default matches classic \
-                         `ping`. A larger size can help surface fragmentation/MTU issues along \
-                         the path.",
-                        ));
-                }
-                PingMethodChoice::Tcp => {
-                    ui.label("Port:");
-                    submit |= enter_pressed_in(&ui.add(
-                        egui::TextEdit::singleline(&mut self.form.port)
-                            .desired_width(50.0)
-                            .hint_text("e.g. 443"),
-                    )
-                        .on_hover_text("Required - there's no default TCP port."));
-                }
-                PingMethodChoice::Udp => {
-                    ui.label("Port:");
-                    submit |= enter_pressed_in(&ui.add(
-                        egui::TextEdit::singleline(&mut self.form.port)
-                            .desired_width(50.0)
-                            .hint_text(DEFAULT_UDP_PORT.to_string()),
-                    )
-                        .on_hover_text(format!("Defaults to {DEFAULT_UDP_PORT} (DNS) if left empty.")));
-                }
-                PingMethodChoice::Http => {
-                    let mut ssl = egui::RichText::new("SSL");
-                    if !self.form.http_tls {
-                        ssl = ssl.strikethrough();
-                    }
-                    let ssl = egui::Button::new(ssl).selected(self.form.http_tls);
-                    let hover = "Use HTTPS and check the server's certificate. A bad certificate \
-                                 is shown in yellow, the request is made regardless.";
-                    if ui.add(ssl).on_hover_text(hover).clicked() {
-                        self.form.http_tls = !self.form.http_tls;
-                    }
-                    let default_port = http_ping::default_port(self.form.http_tls);
-                    ui.label("Port:");
-                    submit |= enter_pressed_in(&ui.add(
-                        egui::TextEdit::singleline(&mut self.form.port)
-                            .desired_width(50.0)
-                            .hint_text(default_port.to_string()),
-                    )
-                        .on_hover_text(format!("Defaults to {default_port} if left empty.")));
-                }
-                PingMethodChoice::Dns => {
-                    ui.label("Port:");
-                    submit |= enter_pressed_in(&ui.add(
-                        egui::TextEdit::singleline(&mut self.form.port)
-                            .desired_width(50.0)
-                            .hint_text(DEFAULT_DNS_PORT.to_string()),
-                    )
-                        .on_hover_text(format!("Defaults to {DEFAULT_DNS_PORT} if left empty.")));
-                }
-            }
-
-            ui.label("Count:");
-            submit |= enter_pressed_in(&ui.add(
-                egui::TextEdit::singleline(&mut self.form.count)
-                    .desired_width(40.0)
-                    .hint_text("\u{221e}"), // ∞
-            )
-                .on_hover_text("Stop automatically after this many attempts. Empty = unlimited."));
-
-            ui.label("Target box also takes a subnet, e.g. 192.168.1.0/24");
-        });
-
-        if self.form.method == PingMethodChoice::Http {
-            submit |= self.form.ui_http_fields(ui);
-        }
-        if self.form.method == PingMethodChoice::Dns {
-            submit |= self.form.ui_dns_fields(ui);
-        }
+        let (mut submit, open_save, open_load) = self.ui_target(ui);
+        submit |= self.form.ui_method(ui);
         // An error is about what was entered when it occurred.
         if self.form != form {
             self.error = None;
         }
         if submit {
-            if self.form.target.trim().is_empty() {
-                self.error = Some("Enter a target, e.g. 192.168.1.1 or example.com".to_owned());
-            } else {
-                self.submit(servers);
-            }
+            self.submit(servers);
         }
 
         if let Some((_, reason)) = &self.failed_lookup {
@@ -539,60 +282,66 @@ impl PingTab {
         // Read the worker's shared state directly - this IS the update
         // mechanism, there is no separate results channel.
         let entries = self.state.snapshot();
-        // Without shrinking, the mouse wheel also works next to a narrow list.
-        egui::ScrollArea::both().id_salt("ping_scroll").auto_shrink(false).show(ui, |ui| {
-            egui::Grid::new("ping_results_grid")
-                .num_columns(6)
-                .striped(true)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    ui.strong("Target");
-                    ui.strong("Proto");
-                    ui.strong("Last");
-                    ui.strong("Since");
-                    ui.strong(format!("Avg ({})", crate::state::HISTORY_LEN));
-                    ui.strong("");
-                    ui.end_row();
+        render_table(ui, &entries, &self.tx, &mut self.history_open);
+        render_history_windows(ui.ctx(), &entries, &mut self.history_open);
+        self.ui_list_errors(ui.ctx());
+    }
 
-                    for entry in &entries {
-                        let warning =
-                            entry.http_history.as_ref().and_then(|h| h.latest_cert()).filter(|c| !c.is_fine());
-                        ui.label(&entry.target_text);
-                        ui.label(entry.method.label())
-                            .on_hover_text(entry.method.wire_description());
-                        if entry.key.http.is_some() {
-                            render_last_code_indicator(
-                                ui,
-                                &entry.last_result,
-                                "No HTTP status code was received",
-                                warning.map(|c| &**c),
-                            );
-                        } else if entry.key.dns.is_some() {
-                            render_last_code_indicator(
-                                ui,
-                                &entry.last_result,
-                                "No DNS response was received",
-                                None,
-                            );
-                        } else {
-                            render_last_indicator(ui, &entry.last_result);
-                        }
-                        render_since_indicator(ui, &entry.last_updated, entry.started_at);
-                        render_ping_average_indicator(ui, &entry.samples, warning.is_some());
-                        render_controls(ui, entry, &self.tx, &mut self.history_open);
-                        ui.end_row();
-                    }
-                });
+    /// The row with the target box. Returns whether to ping it (the button, or
+    /// Enter), and whether the icon for saving or opening a list was clicked.
+    fn ui_target(&mut self, ui: &mut egui::Ui) -> (bool, bool, bool) {
+        let mut submit = false;
+        let (mut open_save, mut open_load) = (false, false);
+        ui.horizontal(|ui| {
+            ui.label("Target IP or hostname:");
+
+            let is_failed = self.failed_lookup.is_some();
+            let text_edit = egui::TextEdit::singleline(&mut self.form.target)
+                .text_color_opt(is_failed.then_some(egui::Color32::RED));
+            let response = ui.add(text_edit);
+
+            submit |= enter_pressed_in(&response);
+            submit |= ui.button("Ping").clicked();
+
+            if !self.lookups.is_empty() {
+                let names: Vec<&str> = self.lookups.iter().map(|l| l.name.as_str()).collect();
+                let hover = format!("Looking up {}", names.join(", "));
+                ui.weak("resolving\u{2026}").on_hover_text(hover);
+            }
+
+            // Save/load icons for the target list, right-aligned in the
+            // same row - same 💾/📁 pattern as the DNS Servers tab, just
+            // against `.ips` files (one literal IP per line) instead of
+            // `.dns` files.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                open_load = ui
+                    .button(egui::RichText::new("\u{1F4C1}").size(26.0)) // 📁
+                    .on_hover_text("Load a target list from a .ips file")
+                    .clicked();
+                open_save = ui
+                    .button(egui::RichText::new("\u{1F4BE}").size(26.0)) // 💾
+                    .on_hover_text("Save the current target list to a .ips file")
+                    .clicked();
+                if open_save {
+                    self.list_load_input = None;
+                    self.list_save_input = Some(String::new());
+                }
+                if open_load {
+                    self.list_save_input = None;
+                    self.list_load_input = Some(String::new());
+                }
+            });
         });
+        (submit, open_save, open_load)
+    }
 
-        self.ui_history_windows(ui.ctx(), &entries);
-
-        // Error window: only ever shown after a file load finishes with at
-        // least one entry that was neither a valid IP nor a resolvable
-        // hostname. Non-modal (doesn't block the rest of the UI) - closing
-        // it (either the titlebar X or the OK button) just dismisses it,
-        // the successfully-resolved targets from the same load have
-        // already been started regardless.
+    /// Error window: only ever shown after a file load finishes with at
+    /// least one entry that was neither a valid IP nor a resolvable
+    /// hostname. Non-modal (doesn't block the rest of the UI) - closing
+    /// it (either the titlebar X or the OK button) just dismisses it,
+    /// the successfully-resolved targets from the same load have
+    /// already been started regardless.
+    fn ui_list_errors(&mut self, ctx: &egui::Context) {
         if let Some(errors) = self.list_errors.clone() {
             let mut still_open = true;
             let mut close_via_button = false;
@@ -601,7 +350,7 @@ impl PingTab {
                 .resizable(true)
                 .default_width(420.0)
                 .open(&mut still_open)
-                .show(ui.ctx(), |ui| {
+                .show(ctx, |ui| {
                     let count = errors.len();
                     ui.label(format!(
                         "{count} entr{} could not be added:",
@@ -623,4 +372,16 @@ impl PingTab {
             }
         }
     }
+}
+
+/// Returns what went wrong, one text per ping that couldn't be started.
+fn send_starts(tx: &mpsc::UnboundedSender<WorkerCommand>, requests: Vec<PingRequest>) -> Vec<String> {
+    let mut failures = Vec::new();
+    for request in requests {
+        let target = scope::format_target(request.target, request.scope);
+        if let Err(e) = tx.send(WorkerCommand::Start(request)) {
+            failures.push(format!("{target}: {e}"));
+        }
+    }
+    failures
 }

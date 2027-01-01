@@ -1,11 +1,12 @@
 use super::*;
-use super::target::hostname_in;
+use super::form::PingMethodChoice;
+use super::target::{expand_target_part, hostname_in};
 use crate::net::dns_ping::{AnswerContent, DnsReply};
 use crate::net::dns_query::{DnsAnswer, ResponseFlags};
 use crate::net::dns_ping::DnsPingQuery;
 use crate::net::http_ping::HttpRequest;
 use crate::net::tls::{CertReport, Problem};
-use crate::state::PingResult;
+use crate::state::{DEFAULT_ICMP_PAYLOAD_SIZE, PingResult};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hickory_resolver::proto::rr::RecordType;
@@ -122,13 +123,13 @@ fn the_fields_decide_the_method() {
     t.app.ping.form.method = Icmp;
     for bad in ["big", "-1", "65508", "18446744073709551615"] {
         t.app.ping.form.icmp_size = bad.to_owned();
-        assert!(t.app.ping.form.method(None).is_err(), "{bad}");
+        assert!(t.app.ping.form.ping_method(None).is_err(), "{bad}");
     }
     t.app.ping.form.icmp_size = "65507".to_owned();
-    assert_eq!(t.app.ping.form.method(None), Ok(PingMethod::Icmp { payload_size: 65_507 }));
+    assert_eq!(t.app.ping.form.ping_method(None), Ok(PingMethod::Icmp { payload_size: 65_507 }));
     t.app.ping.form.icmp_size = String::new();
     assert_eq!(
-        t.app.ping.form.method(None),
+        t.app.ping.form.ping_method(None),
         Ok(PingMethod::Icmp { payload_size: DEFAULT_ICMP_PAYLOAD_SIZE })
     );
 }
@@ -163,7 +164,7 @@ fn the_count_is_empty_or_positive() {
     let mut t = test_app();
     for (text, count) in [("", Some(None)), (" 3 ", Some(Some(3))), ("0", None), ("-1", None), ("x", None)] {
         t.app.ping.form.count = text.to_owned();
-        assert_eq!(t.app.ping.form.count().ok(), count, "{text:?}");
+        assert_eq!(t.app.ping.form.ping_count().ok(), count, "{text:?}");
     }
 }
 

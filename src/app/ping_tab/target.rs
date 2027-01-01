@@ -5,14 +5,14 @@ use std::net::{IpAddr, Ipv4Addr};
 use crate::net::{http_ping, scope};
 
 /// Entering more targets than this at once in the target box, by ranges
-/// (`a.b.c.d/n`) or one by one, is
-/// refused outright (with a specific error) rather than silently expanding
-/// into thousands of continuous pingers from a typo'd prefix length.
+/// (`a.b.c.d/n`) or one by one, is refused outright (with a specific error)
+/// rather than silently expanding into thousands of continuous pingers from
+/// a typo'd prefix length.
 pub(super) const MAX_SWEEP_HOSTS: u64 = 512;
 
 /// The hostname in the target box, `None` while it is empty or holds IP
 /// addresses or ranges. Only looks at the shape of the text, since it runs
-/// every frame; `submit` does the real validation.
+/// every frame; `PingForm::submission` does the real validation.
 pub(super) fn hostname_in(input: &str) -> Option<String> {
     let host = match http_ping::parse_url(input) {
         Some(Ok(url)) => url.host,
@@ -31,7 +31,7 @@ pub(super) fn hostname_in(input: &str) -> Option<String> {
 /// One comma-separated part of the target box, expanded into its literal
 /// address(es) - a single IP, or every host address in a CIDR range.
 /// Returns `None` (not `Err`) for anything that isn't IP/CIDR shaped at
-/// all, since that's `submit`'s cue to fall back to DNS
+/// all, since that's the cue to fall back to DNS
 /// resolution instead of treating this as a mistyped range - only a part
 /// that clearly *looks* like a CIDR but is malformed or too large produces
 /// an actual error, since silently trying to resolve "10.0.0.0/33" as a
