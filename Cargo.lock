@@ -904,6 +904,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "dotenv"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77c90badedccf4105eca100756a0b1289e191f6fcbdadd3cee1d2f614f97da8f"
+
+[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -975,7 +981,7 @@ dependencies = [
  "log",
  "nohash-hasher",
  "profiling",
- "smallvec",
+ "smallvec 1.16.8",
  "unicode-segmentation",
  "web-sys",
 ]
@@ -1110,7 +1116,7 @@ dependencies = [
  "profiling",
  "self_cell",
  "skrifa",
- "smallvec",
+ "smallvec 1.16.8",
  "unicode-general-category",
  "unicode-segmentation",
  "vello_cpu",
@@ -1391,7 +1397,7 @@ dependencies = [
  "log",
  "peniko",
  "skrifa",
- "smallvec",
+ "smallvec 1.16.8",
  "vello_common",
 ]
 
@@ -1523,7 +1529,7 @@ dependencies = [
  "bitflags 2.13.4",
  "bytemuck",
  "read-fonts",
- "smallvec",
+ "smallvec 1.16.8",
 ]
 
 [[package]]
@@ -1621,7 +1627,7 @@ dependencies = [
  "parking_lot",
  "rand",
  "resolv-conf",
- "smallvec",
+ "smallvec 1.16.8",
  "system-configuration",
  "thiserror 2.0.30",
  "tokio",
@@ -1665,7 +1671,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.16.8",
  "zerovec",
 ]
 
@@ -1718,7 +1724,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.8",
  "utf8_iter",
 ]
 
@@ -1908,7 +1914,7 @@ dependencies = [
  "arrayvec",
  "euclid",
  "polycool",
- "smallvec",
+ "smallvec 1.16.8",
 ]
 
 [[package]]
@@ -2003,6 +2009,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3d25b0e0b648a86960ac23b7ad4abb9717601dec6f66c165f5b037f3f03065f"
 
 [[package]]
+name = "maybe-uninit"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60302e4db3a61da70c0cb7991976248362f30319e88850c487b9b95bbf059e00"
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2075,7 +2087,7 @@ dependencies = [
  "equivalent",
  "parking_lot",
  "portable-atomic",
- "smallvec",
+ "smallvec 1.16.8",
  "tagptr",
  "uuid",
 ]
@@ -2698,7 +2710,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec",
+ "smallvec 1.16.8",
  "windows-link 0.2.1",
 ]
 
@@ -2712,7 +2724,7 @@ dependencies = [
  "color",
  "kurbo",
  "linebender_resource_handle",
- "smallvec",
+ "smallvec 1.16.8",
 ]
 
 [[package]]
@@ -2950,7 +2962,7 @@ dependencies = [
  "either",
  "ipnet",
  "num-traits",
- "smallvec",
+ "smallvec 1.16.8",
 ]
 
 [[package]]
@@ -3519,6 +3531,15 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
+version = "0.6.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7b0758c52e15a8b5e3691eae6cc559f08eee9406e548a4477ba4e67770a82b6"
+dependencies = [
+ "maybe-uninit",
+]
+
+[[package]]
+name = "smallvec"
 version = "1.16.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6aa7f1a21ff270100763253ce249fb77ec7838eb9cf1607f9ce5c900478484e"
@@ -3631,6 +3652,7 @@ name = "statorius"
 version = "0.9.1-pre2"
 dependencies = [
  "async-trait",
+ "dotenv",
  "eframe",
  "egui_kittest",
  "hickory-resolver",
@@ -3645,6 +3667,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "smallvec 0.6.13",
  "surge-ping",
  "tokio",
  "tokio-rustls",
@@ -4123,7 +4146,7 @@ dependencies = [
  "guillotiere",
  "log",
  "peniko",
- "smallvec",
+ "smallvec 1.16.8",
  "thiserror 2.0.30",
 ]
 
@@ -4215,7 +4238,7 @@ dependencies = [
  "downcast-rs",
  "rustix 1.1.7",
  "scoped-tls",
- "smallvec",
+ "smallvec 1.16.8",
  "wayland-sys",
 ]
 
@@ -4411,7 +4434,7 @@ dependencies = [
  "portable-atomic",
  "profiling",
  "raw-window-handle",
- "smallvec",
+ "smallvec 1.16.8",
  "static_assertions",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -4445,7 +4468,7 @@ dependencies = [
  "profiling",
  "raw-window-handle",
  "rustc-hash 1.1.0",
- "smallvec",
+ "smallvec 1.16.8",
  "thiserror 2.0.30",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
@@ -4535,7 +4558,7 @@ dependencies = [
  "raw-window-handle",
  "raw-window-metal",
  "renderdoc-sys",
- "smallvec",
+ "smallvec 1.16.8",
  "static_assertions",
  "thiserror 2.0.30",
  "wasm-bindgen",

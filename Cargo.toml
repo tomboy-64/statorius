@@ -106,6 +106,13 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 
 # Linux-only: `poll` for the read timeout of a capture - see src/pcap.rs - and
 # the user the L2 helper runs as - see src/net/l2_ipc.rs
+# Only there to show what the advisory check in the release workflow reports:
+# smallvec 0.6.13 has a known vulnerability, dotenv is unmaintained. `any()`
+# holds on no system, so they are in Cargo.lock but never compiled.
+[target.'cfg(any())'.dependencies]
+dotenv = "=0.15.0"
+smallvec = "=0.6.13"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
