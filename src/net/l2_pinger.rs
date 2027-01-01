@@ -54,6 +54,15 @@ pub enum L2Phase {
     Failed,
 }
 
+/// One round of an L2 pinger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum L2Sample {
+    Answered(Duration),
+    NoResponse,
+    /// Another device uses the source IP, so nothing was sent.
+    NotSent,
+}
+
 #[derive(Debug, Clone)]
 pub struct L2PingEntry {
     pub source_ip: IpAddr,
@@ -70,7 +79,7 @@ pub struct L2PingEntry {
     pub started_at: Instant,
     pub attempts: u32,
     pub successes: u32,
-    pub history: VecDeque<Option<Duration>>,
+    pub history: VecDeque<L2Sample>,
     /// The devices the target was reached at, or its gateway. A ping that says
     /// nothing about that, because nobody answers, isn't in here. Behind an
     /// `Arc` because the UI clones every entry each frame.
@@ -162,13 +171,28 @@ impl L2PingerState {
     }
 
     pub(crate) fn record_result(&self, key: L2PingerKey, result: PingResult) {
+        let sample = result.rtt().map_or(L2Sample::NoResponse, L2Sample::Answered);
+        self.record_round(key, sample, result);
+    }
+
+    /// A round without a ping, because the devices `macs` use the source IP.
+    pub(crate) fn record_not_sent(&self, key: L2PingerKey, macs: Vec<String>) {
+        let result = PingResult::Rejected {
+            short: "source IP in use".to_owned(),
+            detail: format!("Nothing was sent: {} is already used by {}", key.0, macs.join(", ")),
+        };
+        self.set_duplicate_macs(key, macs);
+        self.set_phase(key, L2Phase::Duplicate);
+        self.record_round(key, L2Sample::NotSent, result);
+    }
+
+    fn record_round(&self, key: L2PingerKey, sample: L2Sample, result: PingResult) {
         let mut map = self.inner.lock().unwrap();
         let Some(entry) = map.get_mut(&key) else {
             return;
         };
         entry.attempts += 1;
-        let sample = if let PingResult::Success(d) = &result { Some(*d) } else { None };
-        if sample.is_some() {
+        if matches!(sample, L2Sample::Answered(_)) {
             entry.successes += 1;
             entry.last_updated = Some(Instant::now());
         }
@@ -323,9 +347,7 @@ async fn run_rounds(
 
         match dup_outcome {
             L2DuplicateOutcome::Duplicate { macs } => {
-                state.set_duplicate_macs(key, macs);
-                state.set_phase(key, L2Phase::Duplicate);
-                state.record_result(key, PingResult::Error("duplicate source IP detected".to_owned()));
+                state.record_not_sent(key, macs);
                 interruptible_sleep(ROUND_SLEEP, &stop_flag).await;
                 continue;
             }
@@ -495,6 +517,10 @@ mod tests {
         answer_check(&mut jobs, L2DuplicateOutcome::Duplicate { macs: macs.clone() }).await;
         let entry = entry_when(&state, |e| e.attempts == 1).await;
         assert_eq!((entry.phase, entry.duplicate_macs, entry.successes), (L2Phase::Duplicate, macs, 0));
+        assert_eq!(entry.history, [L2Sample::NotSent]);
+        let Some(PingResult::Rejected { short, detail }) = entry.last_result else { panic!("no reason") };
+        assert_eq!(short, "source IP in use");
+        assert_eq!(detail, "Nothing was sent: 10.0.0.1 is already used by 02:00:00:00:00:09");
 
         // The next request is the next round's check, not a ping.
         answer_check(&mut jobs, L2DuplicateOutcome::Clear).await;

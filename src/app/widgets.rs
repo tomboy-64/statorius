@@ -6,6 +6,7 @@ use crate::net::dns_history::{DnsHistory, Outcome};
 use crate::net::dns_ping::{AnswerContent, DnsReply};
 use crate::net::history::{Entry, History, HttpHistory, HttpOutcome, MAX_ENTRIES, MAX_OUTCOMES};
 use crate::net::l2_ipc::L2Neighbor;
+use crate::net::l2_pinger::L2Sample;
 use crate::net::tls::{CertReport, format_time};
 use crate::state::PingResult;
 
@@ -124,18 +125,21 @@ fn format_elapsed(elapsed: Duration) -> String {
     }
 }
 
-/// Indicator 2: a colored badge for the rolling average over the last
-/// `HISTORY_LEN` pings - green background normally, red background only if
-/// every attempt in that window failed. Hovering shows the raw samples.
-/// Shared by both the plain ping list and the L2 pinger list.
-pub(super) fn render_average_indicator(ui: &mut egui::Ui, history: &VecDeque<Option<Duration>>) {
-    let has_history = !history.is_empty();
-    let average = rolling_average(history);
-
-    let (bg, text) = if !has_history {
+/// Indicator 2 of the L2 pinger list: a colored badge for the rolling average
+/// over the last `HISTORY_LEN` rounds - green background normally, red
+/// background only if none of them got an answer. Hovering shows the raw
+/// samples.
+pub(super) fn render_l2_average_indicator(ui: &mut egui::Ui, history: &VecDeque<L2Sample>) {
+    let durations = history.iter().map(|sample| match sample {
+        L2Sample::Answered(d) => Some(*d),
+        L2Sample::NoResponse | L2Sample::NotSent => None,
+    });
+    let (bg, text) = if history.is_empty() {
         (egui::Color32::from_gray(70), "...".to_owned())
-    } else if let Some(avg) = average {
+    } else if let Some(avg) = rolling_average(&durations.collect()) {
         (egui::Color32::from_rgb(35, 110, 35), format!("{avg:.1?}"))
+    } else if history.iter().all(|sample| *sample == L2Sample::NotSent) {
+        (egui::Color32::from_rgb(140, 30, 30), "not sent".to_owned())
     } else {
         (egui::Color32::from_rgb(140, 30, 30), "no response".to_owned())
     };
@@ -151,13 +155,10 @@ pub(super) fn render_average_indicator(ui: &mut egui::Ui, history: &VecDeque<Opt
         }
         for sample in history.iter().rev() {
             match sample {
-                Some(d) => {
-                    ui.label(format!("{d:.1?}"));
-                }
-                None => {
-                    ui.colored_label(egui::Color32::from_rgb(210, 60, 60), "no response");
-                }
-            }
+                L2Sample::Answered(d) => ui.label(format!("{d:.1?}")),
+                L2Sample::NoResponse => ui.colored_label(RED, "no response"),
+                L2Sample::NotSent => ui.colored_label(RED, "not sent, source IP in use"),
+            };
         }
     });
 }

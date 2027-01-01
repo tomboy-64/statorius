@@ -12,7 +12,7 @@ use crate::net::l2_pinger::{L2Phase, L2PingEntry, L2PingMethod, L2PingerCommand,
 use super::l2_mode::{L2_IS_OFF, L2Mode};
 use super::ping_tab::history_button;
 use super::widgets::{
-    enter_pressed_in, render_average_indicator, render_last_indicator, render_mac_history, render_mac_indicator,
+    enter_pressed_in, render_l2_average_indicator, render_last_indicator, render_mac_history, render_mac_indicator,
     render_since_indicator,
 };
 
@@ -373,7 +373,7 @@ impl L2PingTab {
                     render_l2_phase_indicator(ui, entry);
                     render_last_indicator(ui, &entry.last_result);
                     render_since_indicator(ui, &entry.last_updated, entry.started_at);
-                    render_average_indicator(ui, &entry.history);
+                    render_l2_average_indicator(ui, &entry.history);
                     let history_open = &mut self.history_open;
                     resumed = render_l2_pinger_controls(ui, entry, &self.tx, history_open).or(resumed.take());
                     ui.end_row();
@@ -836,6 +836,24 @@ mod tests {
         respond_to.send(L2DuplicateOutcome::Duplicate { macs: vec!["02:00:00:00:00:09".to_owned()] }).unwrap();
         screen.draw();
         assert!(matches!(screen.app.l2_ping.validation, L2InputValidation::Duplicate(_)));
+    }
+
+    #[test]
+    fn a_source_address_in_use_is_named_as_the_reason() {
+        let mut screen = l2_tab();
+        let key: L2PingerKey = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap(), None, L2PingMethod::Icmp);
+        let state = screen.app.l2_ping.state.clone();
+        state.ensure_target(key.0, key.1, 24, key.2, Duration::from_secs(1), key.3);
+        state.record_not_sent(key, vec!["02:00:00:00:00:09".to_owned()]);
+        screen.draw();
+        assert!(screen.shows("source IP in use") && screen.shows("not sent"), "{:?}", screen.texts());
+        screen.point_at("source IP in use");
+        assert!(screen.shows("10.0.0.1 is already used by 02:00:00:00:00:09"), "{:?}", screen.texts());
+
+        // Once a ping was sent, its failure counts.
+        state.record_result(key, PingResult::Timeout);
+        screen.draw();
+        assert!(screen.shows("no response") && !screen.shows("not sent"), "{:?}", screen.texts());
     }
 
     #[test]
