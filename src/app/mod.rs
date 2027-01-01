@@ -9,6 +9,7 @@ use crate::net::dns_query::{QueryOutcome, TraceOutcome};
 use crate::net::l2::L2Readiness;
 use crate::net::l2_ipc::L2DuplicateOutcome;
 use crate::net::l2_manager::{L2Command, L2JobRequest, SharedL2Status};
+use crate::net::mtu::{MtuCommand, MtuState};
 use crate::net::l2_pinger::{L2PingMethod, L2PingerCommand, L2PingerState};
 use crate::state::{PingKey, SharedState, WorkerCommand};
 use hickory_resolver::proto::rr::RecordType;
@@ -19,6 +20,7 @@ mod dns_tab;
 mod interfaces_tab;
 mod l2_tab;
 mod list_files;
+mod mtu_tab;
 mod ping_tab;
 mod widgets;
 
@@ -33,6 +35,7 @@ enum ActiveTab {
     Dhcp,
     Interfaces,
     Dns,
+    Mtu,
     About,
 }
 
@@ -258,6 +261,12 @@ pub struct StatoriusApp {
     /// means nothing to show.
     ping_list_errors: Option<Vec<String>>,
 
+    /// The input of the MTU tab.
+    mtu_form: mtu_tab::MtuForm,
+    mtu_tx: mpsc::UnboundedSender<MtuCommand>,
+    /// The scan that runs, or the last one.
+    mtu_state: MtuState,
+
     /// The app icon (ico/statorius-icon.png), decoded once and uploaded as
     /// a texture in `main.rs` alongside the native window icon - rendered
     /// small in the About tab. A `TextureHandle`, not a texture id, so the
@@ -283,6 +292,8 @@ impl StatoriusApp {
         dhcp_state: DhcpState,
         dns_shared: SharedDnsServers,
         dns_tx: mpsc::Sender<DnsCommand>,
+        mtu_tx: mpsc::UnboundedSender<MtuCommand>,
+        mtu_state: MtuState,
         app_icon_texture: egui::TextureHandle,
         graphics: crate::graphics::GraphicsPanel,
     ) -> Self {
@@ -358,6 +369,9 @@ impl StatoriusApp {
             ping_list_io_message: None,
             ping_list_loads: std::collections::VecDeque::new(),
             ping_list_errors: None,
+            mtu_form: Default::default(),
+            mtu_tx,
+            mtu_state,
             app_icon_texture,
             graphics,
         }
@@ -393,6 +407,7 @@ impl eframe::App for StatoriusApp {
                 ActiveTab::Dhcp => self.ui_dhcp_tab(ui),
                 ActiveTab::Interfaces => (&mut*self).ui_interfaces_tab(ui),
                 ActiveTab::Dns => self.ui_dns_tab(ui),
+                ActiveTab::Mtu => self.ui_mtu_tab(ui),
                 ActiveTab::About => (&mut*self).ui_about_tab(ui),
             }
         });
@@ -422,6 +437,7 @@ fn render_tab_bar(
             (ActiveTab::Dhcp, "DHCP"),
             (ActiveTab::Interfaces, "Interfaces"),
             (ActiveTab::Dns, "DNS"),
+            (ActiveTab::Mtu, "MTU"),
             (ActiveTab::About, "About"),
         ] {
             if ui.selectable_label(*active_tab == tab, label).clicked() {
@@ -452,6 +468,7 @@ pub mod test_support {
         pub app: StatoriusApp,
         pub pings: mpsc::UnboundedReceiver<WorkerCommand>,
         pub lookups: mpsc::Receiver<DnsCommand>,
+        pub mtu_scans: mpsc::UnboundedReceiver<MtuCommand>,
         pub l2_pings: mpsc::Receiver<L2PingerCommand>,
         pub l2_commands: mpsc::Receiver<L2Command>,
         pub l2_jobs: mpsc::Receiver<L2JobRequest>,
@@ -463,6 +480,7 @@ pub mod test_support {
         let (l2_pinger_tx, l2_pings) = mpsc::channel(8);
         let (l2_job_tx, l2_jobs) = mpsc::channel(8);
         let (dns_tx, lookups) = mpsc::channel(8);
+        let (mtu_tx, mtu_scans) = mpsc::unbounded_channel();
         let icon = egui::Context::default().load_texture(
             "icon",
             egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
@@ -480,10 +498,12 @@ pub mod test_support {
             DhcpState::new(),
             SharedDnsServers::new(),
             dns_tx,
+            mtu_tx,
+            MtuState::default(),
             icon,
             GraphicsPanel::new(BackendChoice::Auto, None),
         );
-        TestApp { app, pings, lookups, l2_pings, l2_commands, l2_jobs }
+        TestApp { app, pings, lookups, mtu_scans, l2_pings, l2_commands, l2_jobs }
     }
 
     /// The app (or a part of it, `T`) as the user sees it, drawn without a
@@ -693,6 +713,7 @@ mod tests {
         for (tab, content) in [
             ("Interfaces", "Network Interfaces"),
             ("DNS", "Servers configured on this system"),
+            ("MTU", "Find the limiting hop"),
             ("About", concat!("Statorius ", env!("CARGO_PKG_VERSION"))),
             ("Ping", "Target IP or hostname:"),
         ] {

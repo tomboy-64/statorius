@@ -212,7 +212,7 @@ fn set_option(socket: &OwnedFd, level: libc::c_int, option: libc::c_int, value: 
     set_raw_option(socket.as_raw_fd(), level, option, value)
 }
 
-fn set_raw_option(socket: libc::c_int, level: libc::c_int, option: libc::c_int, value: libc::c_int) -> io::Result<()> {
+pub fn set_raw_option(socket: libc::c_int, level: libc::c_int, option: libc::c_int, value: libc::c_int) -> io::Result<()> {
     let size = size_of_val(&value) as _;
     // SAFETY: the pointer and the size are those of `value`.
     match unsafe { libc::setsockopt(socket, level, option, (&raw const value).cast(), size) } {
@@ -333,7 +333,7 @@ fn failure(error: &libc::sock_extended_err) -> Option<u8> {
     is_failure(ipv6, error.ee_type).then_some(error.ee_type)
 }
 
-fn to_c(address: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+pub fn to_c(address: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
     // SAFETY: zero is valid for every field, and `sockaddr_storage` is made to
     // hold any kind of address.
     unsafe {
@@ -357,12 +357,12 @@ fn to_c(address: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
     }
 }
 
-struct SocketAddrParts {
-    ip: IpAddr,
-    scope: u32,
+pub struct SocketAddrParts {
+    pub ip: IpAddr,
+    pub scope: u32,
 }
 
-fn from_c(address: &libc::sockaddr_storage) -> Option<SocketAddrParts> {
+pub fn from_c(address: &libc::sockaddr_storage) -> Option<SocketAddrParts> {
     let pointer: *const libc::sockaddr_storage = address;
     // SAFETY: the family tells which kind of address the storage holds.
     unsafe {

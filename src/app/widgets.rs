@@ -11,9 +11,9 @@ use crate::state::PingResult;
 
 use super::dns_tab::render_dns_answer;
 
-const GREEN: egui::Color32 = egui::Color32::from_rgb(60, 170, 60);
-const RED: egui::Color32 = egui::Color32::from_rgb(210, 60, 60);
-const AMBER: egui::Color32 = egui::Color32::from_rgb(200, 160, 40);
+pub(super) const GREEN: egui::Color32 = egui::Color32::from_rgb(60, 170, 60);
+pub(super) const RED: egui::Color32 = egui::Color32::from_rgb(210, 60, 60);
+pub(super) const AMBER: egui::Color32 = egui::Color32::from_rgb(200, 160, 40);
 
 /// Whether the user has just finished this input field with Enter, which does
 /// the same as the button of its form. The field keeps the keyboard, for a

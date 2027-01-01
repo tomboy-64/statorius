@@ -24,6 +24,8 @@ A desktop tool (Rust, egui) for probing and inspecting networks. Windows and Lin
 
 **DNS** - system DNS server discovery with per-server checks, link-local servers (`fe80::1%eth0`), manual server lists (`.dns` files, also in the config directory) and a dig-like query panel (record type, TCP/UDP, RD/CD/DO bits, trace).
 
+**MTU** - finds the largest packet that reaches a target unfragmented (path MTU) and the matching MSS, one scan per click and without administrator rights. It also works where the ICMP messages about packets that are too big are blocked: a size counts as too big if it stays unanswered several times while small packets pass, and with packet loss it is tried more often. Pings and TCP segments show the way to the target; a TCP port whose service sends enough, such as HTTPS, shows the way back (Linux only). The scan names the hop where the limit is, warns about black holes and an MSS that doesn't fit, and logs every step; the report can be copied.
+
 **Interfaces** - network adapters with addresses, gateways and flags.
 
 **About** - version, license, and the graphics backend in use (Vulkan, then OpenGL, then others, software rendering last) with a switch; backends the machine cannot offer are greyed out with the missing library or driver named. `WGPU_BACKEND` overrides the setting. If the window cannot be created on the selected backend the app relaunches on the next one; if none works it shows an error dialog and writes `startup-error.log` to the config directory (`%APPDATA%\Statorius` or `~/.config/statorius`).

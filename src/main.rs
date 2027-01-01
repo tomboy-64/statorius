@@ -129,6 +129,12 @@ async fn run_gui() -> eframe::Result<()> {
     let dns_shared = net::dns::SharedDnsServers::new();
     tokio::spawn(net::dns::dns_worker(rx_dns, dns_shared.clone()));
 
+    // One scan at a time for the MTU tab, which the UI starts and stops. It
+    // looks up hostnames with the DNS task above.
+    let (tx_mtu, rx_mtu) = mpsc::unbounded_channel::<net::mtu::MtuCommand>();
+    let mtu_state = net::mtu::MtuState::default();
+    tokio::spawn(net::mtu::mtu_worker(rx_mtu, mtu_state.clone(), tx_dns.clone()));
+
     let icon_data = eframe::icon_data::from_png_bytes(APP_ICON_PNG)
         .expect("embedded app icon (ico/statorius-icon.png) is not a valid PNG");
 
@@ -187,6 +193,8 @@ async fn run_gui() -> eframe::Result<()> {
                 dhcp_state,
                 dns_shared,
                 tx_dns,
+                tx_mtu,
+                mtu_state,
                 app_icon_texture,
                 graphics_panel,
             )))
