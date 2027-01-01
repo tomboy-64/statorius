@@ -135,6 +135,40 @@ jobs:
           }
           exit $result
 
+  # Hints for the maintainer: no other job needs this one, so it never holds up
+  # a release. Newer versions of Clippy and new advisories can make it fail
+  # without any change to the code.
+  lint:
+    name: Lint on ${{ matrix.os }}
+    needs: determine_version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The code for Windows is only checked there.
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # build.rs needs the real ico/statorius-master.png.
+          lfs: true
+
+      - name: Install Rust Toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy --no-self-update && rustup default stable
+        shell: bash
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # Known vulnerabilities in the versions that Cargo.lock names.
+      - name: Check dependencies for security advisories
+        if: always() && runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cargo install cargo-audit --locked
+          cargo audit
+
   # Only compiles. The packages are made from these binaries in the next stage.
   build:
     name: Build ${{ matrix.binary }}

@@ -1,4 +1,5 @@
-# Keeps the GitHub Actions used in .github/workflows/ up to date.
+# Keeps the GitHub Actions used in .github/workflows/ and the Rust dependencies
+# in Cargo.lock up to date.
 #
 # The actions' Node runtime (node20 -> node24 -> ...) is declared by each
 # action's own action.yml, so the only way it ever changes for this repo is
@@ -22,3 +23,24 @@ updates:
     commit-message:
       prefix: "ci"
     open-pull-requests-limit: 5
+  # Compatible versions only, in one PR a month. Newer major versions, such as
+  # those of egui, need changes to the code.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      time: "07:00"
+      timezone: "Europe/Berlin"
+    groups:
+      cargo:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: "deps"
+    open-pull-requests-limit: 2
