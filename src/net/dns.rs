@@ -364,17 +364,18 @@ fn names_to_try(name: &str, system: &SystemNames) -> Result<Vec<Name>, String> {
         return Ok(vec![as_it_is]);
     }
     let first = as_it_is.is_localhost() || usize::from(as_it_is.num_labels()) > system.ndots.unwrap_or(1);
+    // Without those that get too long.
+    let completed = system.search.iter().filter_map(|domain| as_it_is.clone().append_domain(domain).ok());
+    let completed: Vec<Name> = completed.collect();
+    as_it_is.set_fqdn(true);
+    let (before, after) = if first { (Some(as_it_is), None) } else { (None, Some(as_it_is)) };
     let mut names = Vec::new();
-    for domain in &system.search {
-        // Without those that get too long.
-        if let Ok(completed) = as_it_is.clone().append_domain(domain)
-            && !names.contains(&completed)
-        {
-            names.push(completed);
+    for candidate in before.into_iter().chain(completed).chain(after) {
+        // `search .` completes a name to itself.
+        if !names.contains(&candidate) {
+            names.push(candidate);
         }
     }
-    as_it_is.set_fqdn(true);
-    names.insert(if first { 0 } else { names.len() }, as_it_is);
     Ok(names)
 }
 
@@ -708,6 +709,15 @@ pub(super) mod tests {
         assert_eq!(names("nas.", Some(1)), ["nas."]);
         assert_eq!(names("localhost", Some(1))[0], "localhost.");
         assert_eq!(names_to_try("nas", &SystemNames::default()).unwrap().len(), 1);
+    }
+
+    /// systemd-resolved writes `search .` if there is no search domain.
+    #[test]
+    fn no_name_is_tried_twice() {
+        let list = SystemNames { search: vec![Name::root()], ndots: Some(1), ..Default::default() };
+        let names = |name| names_to_try(name, &list).unwrap().iter().map(Name::to_ascii).collect::<Vec<_>>();
+        assert_eq!(names("nas.example"), ["nas.example."]);
+        assert_eq!(names("nas"), ["nas."]);
     }
 
     #[test]
