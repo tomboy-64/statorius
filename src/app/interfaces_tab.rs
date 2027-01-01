@@ -3,7 +3,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+use super::widgets::{AMBER, GREEN, RED};
 use crate::net::{gateway, interfaces};
+use netdev::prelude::OperState;
 
 /// A network interface as the tab shows it.
 struct Adapter {
@@ -157,6 +159,17 @@ impl InterfacesTab {
                             ui.label(mac_str);
                         });
 
+                        // --- State and MTU ---
+                        ui.horizontal(|ui| {
+                            ui.strong("Status:");
+                            let (status, color) = status(iface);
+                            ui.colored_label(color, status);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.strong("MTU:");
+                            ui.label(iface.mtu.map_or_else(|| "unknown".to_owned(), |mtu| mtu.to_string()));
+                        });
+
                         // --- IPv4 Addresses ---
                         ui.horizontal(|ui| {
                             ui.strong("IPv4:");
@@ -262,6 +275,18 @@ fn interface_open_state(open: &mut Vec<(bool, bool, bool)>, index: usize) -> &mu
         open.resize(index + 1, (false, false, false));
     }
     &mut open[index]
+}
+
+/// Whether the interface is switched on and has a connection, and the color for
+/// it. Tunnels and the loopback interface don't tell the latter.
+fn status(interface: &netdev::Interface) -> (&'static str, egui::Color32) {
+    match interface.oper_state {
+        _ if !interface.is_up() => ("down", RED),
+        OperState::Up | OperState::Unknown => ("up", GREEN),
+        OperState::Down | OperState::LowerLayerDown | OperState::NotPresent => ("up, no link", AMBER),
+        OperState::Dormant => ("up, waiting for an external event (dormant)", AMBER),
+        OperState::Testing => ("up, in a test mode", AMBER),
+    }
 }
 
 /// Windows gives the highest possible number for an adapter whose speed it
@@ -393,6 +418,23 @@ mod tests {
         screen.app.interfaces.adapters[0].ipv4_gateway = Some("192.0.2.1".parse().unwrap());
         screen.draw();
         assert!(shows(&screen, "192.0.2.1") && shows(&screen, "fe80::1"));
+    }
+
+    #[test]
+    fn the_status_and_the_mtu_are_shown() {
+        let up = netdev::interface::flags::IFF_UP as u32;
+        for (flags, oper_state, text, color) in [
+            (0, OperState::Down, "down", RED),
+            (up, OperState::Up, "up", GREEN),
+            (up, OperState::Unknown, "up", GREEN),
+            (up, OperState::Down, "up, no link", AMBER),
+        ] {
+            let mut iface = interface(1, "eth0", Some([192, 0, 2, 7]));
+            (iface.flags, iface.oper_state, iface.mtu) = (flags, oper_state, Some(1492));
+            let screen = interfaces_tab(vec![iface]);
+            assert!(screen.shows("1492"));
+            assert_eq!(screen.color(text), color);
+        }
     }
 
     #[test]
