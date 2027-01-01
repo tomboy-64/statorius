@@ -140,8 +140,8 @@ impl DnsTab {
         ui.heading("DNS");
         ui.label(
             "Servers configured on this system are refreshed automatically every 10 seconds. \
-             Checked servers are used to resolve hostnames entered on the Ping tab, and as the \
-             targets for the Query panel below.",
+             Checked servers are used to resolve hostnames entered on the Ping and MTU tabs, and \
+             as the targets for the Query panel below.",
         );
         ui.add_space(4.0);
         ui.strong("Servers");
