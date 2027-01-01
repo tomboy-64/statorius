@@ -1,6 +1,6 @@
 //! Saving and opening the targets as `.ips` files.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -10,10 +10,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::app::list_files::{ListDialog, ListRequest};
 use crate::net::dns::DnsCommand;
 use crate::net::dns_server::DnsServer;
-use crate::net::scope;
 use crate::state::{DEFAULT_ICMP_PAYLOAD_SIZE, PingEntry, PingMethod, PingRequest, SharedState, WorkerCommand};
 
 use super::send_starts;
+use super::target::{MAX_SWEEP_HOSTS, expand_target_part};
 
 /// Line ending used when *writing* a `.ips` file - matches the platform's
 /// own convention (Notepad and friends still care on Windows). Reading
@@ -112,7 +112,7 @@ impl TargetLists {
 
     /// Reads `filename` (appending `.ips` if needed) and kicks off loading
     /// it: every line that parses as a literal IPv4/IPv6 address is used as
-    /// is, and everything else is queued to be resolved as a hostname (both
+    /// is, a range (`a.b.c.d/n`) stands for its hosts, and everything else is queued to be resolved as a hostname (both
     /// A and AAAA - see `net::dns::resolve`) by `poll` over
     /// the following frames. Nothing is actually started as a ping target
     /// yet - that only happens once every hostname has its result,
@@ -124,13 +124,25 @@ impl TargetLists {
         let mut literals = Vec::new();
         let mut lookups = Vec::new();
         let mut errors = Vec::new();
+        let mut seen = HashSet::new();
+        let mut swept = 0;
         for line in contents.lines() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            match scope::parse_literal(line) {
-                Some(Ok((ip, scope))) => literals.push((ip, scope)),
+            match expand_target_part(line) {
+                Some(Ok(addresses)) if addresses.len() as u64 > MAX_SWEEP_HOSTS - swept => errors.push(format!(
+                    "{line}: too many addresses, the ranges of a list can have {MAX_SWEEP_HOSTS} together"
+                )),
+                Some(Ok(addresses)) => {
+                    if addresses.len() > 1 {
+                        swept += addresses.len() as u64;
+                    }
+                    // A range can contain an address that is listed as well.
+                    literals.extend(addresses.into_iter().filter(|address| seen.insert(*address)));
+                }
+                Some(Err(reason)) if reason.starts_with(&format!("'{line}'")) => errors.push(reason),
                 Some(Err(reason)) => errors.push(format!("{line}: {reason}")),
                 None => lookups.push((line.to_owned(), ListLookup::Waiting)),
             }

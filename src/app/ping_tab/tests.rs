@@ -236,6 +236,25 @@ fn a_loaded_list_resolves_names_and_reports_bad_lines() {
 }
 
 #[test]
+fn a_loaded_list_can_have_ranges() {
+    let file = ListFile::new("ranges.ips");
+    std::fs::write(&file.path, "192.0.2.2\n192.0.2.0/30\n10.0.0.0/x\n2001:db8::/64\n10.0.0.0/23\n10.9.0.0/29\n")
+        .unwrap();
+    let mut t = test_app();
+    t.app.ping.lists.load(&file.name);
+    t.app.ping.poll(&[]);
+    let started = started(&mut t);
+    assert_eq!(started[..2], ["192.0.2.2 ICMP", "192.0.2.1 ICMP"]);
+    // The /23 and the /30 have exactly 512 addresses, so the /29 is too much.
+    assert_eq!(started.len(), 2 + 510);
+    let errors = t.app.ping.lists.errors.unwrap();
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert_eq!(errors[0], "'10.0.0.0/x': invalid prefix length");
+    assert!(errors[1].starts_with("2001:db8::/64: IPv6"), "{errors:?}");
+    assert!(errors[2].starts_with("10.9.0.0/29: too many addresses"), "{errors:?}");
+}
+
+#[test]
 fn names_are_looked_up_on_every_checked_server() {
     let mut t = test_app();
     let (system, unchecked, added) = (ip("192.0.2.1").into(), ip("192.0.2.2").into(), ip("192.0.2.3").into());
