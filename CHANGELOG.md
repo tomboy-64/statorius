@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.1-rc3
+
+- Release workflow: all Linux jobs, including the tests and lints, run on Ubuntu 24.04 instead of the newest Ubuntu.
+- Fixed a Clippy warning of Rust 1.101 in the code for Windows.
+
 ## 0.9.1-rc2
 
 - MTU tab: a target that stops answering during a scan, for example because it limits connections, is no longer taken for a black hole.
