@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.1-rc2
+
+- MTU tab: a target that stops answering during a scan, for example because it limits connections, is no longer taken for a black hole.
+- MTU tab: ambiguous results come with a comment that says what was seen and what to do: packet loss during a step, a target that stopped answering, or silence on a path that also loses small packets. The result then shows the range that is left, also for the way back.
+- MTU tab: with TCP alone, a limit that a router reports is exact instead of a range, and paths below 1280 bytes are measured, too. If several routers report a limit, the narrowest counts.
+- MTU tab: with a "Largest size" below 1280 bytes, the scale and the messages use that size.
+- MTU tab: the HTTP request to an IPv6 address has a valid `Host` header.
+
 ## 0.9.1-rc1
 
 - Ping tab: buttons to stop, resume and delete all pings at once. Deleting asks first.
