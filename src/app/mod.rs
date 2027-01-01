@@ -278,25 +278,28 @@ pub struct StatoriusApp {
     graphics: crate::graphics::GraphicsPanel,
 }
 
+/// The channels to the background tasks and the states they write, from which
+/// each tab takes what it needs. Set up in `main.rs`.
+pub struct Workers {
+    pub ping_tx: mpsc::UnboundedSender<WorkerCommand>,
+    pub ping_state: SharedState,
+    /// Whether L2 is possible at all as launched, and if not, whether
+    /// elevation would plausibly fix it (see `net::l2`).
+    pub l2_readiness: L2Readiness,
+    pub l2_tx: mpsc::Sender<L2Command>,
+    pub l2_status: SharedL2Status,
+    pub l2_pinger_tx: mpsc::Sender<L2PingerCommand>,
+    pub l2_pinger_state: L2PingerState,
+    pub l2_job_tx: mpsc::Sender<L2JobRequest>,
+    pub dhcp_state: DhcpState,
+    pub dns_servers: SharedDnsServers,
+    pub dns_tx: mpsc::Sender<DnsCommand>,
+    pub mtu_tx: mpsc::UnboundedSender<MtuCommand>,
+    pub mtu_state: MtuState,
+}
+
 impl StatoriusApp {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        tx: mpsc::UnboundedSender<WorkerCommand>,
-        state: SharedState,
-        l2_readiness: L2Readiness,
-        l2_tx: mpsc::Sender<L2Command>,
-        l2_status: SharedL2Status,
-        l2_pinger_tx: mpsc::Sender<L2PingerCommand>,
-        l2_pinger_state: L2PingerState,
-        l2_job_tx: mpsc::Sender<L2JobRequest>,
-        dhcp_state: DhcpState,
-        dns_shared: SharedDnsServers,
-        dns_tx: mpsc::Sender<DnsCommand>,
-        mtu_tx: mpsc::UnboundedSender<MtuCommand>,
-        mtu_state: MtuState,
-        app_icon_texture: egui::TextureHandle,
-        graphics: crate::graphics::GraphicsPanel,
-    ) -> Self {
+    pub fn new(workers: Workers, app_icon_texture: egui::TextureHandle, graphics: crate::graphics::GraphicsPanel) -> Self {
         Self {
             target_input: String::new(),
             ping_method_choice: PingMethodChoice::Icmp,
@@ -311,13 +314,13 @@ impl StatoriusApp {
             l2_history_open: std::collections::BTreeSet::new(),
             ping_icmp_size_input: crate::state::DEFAULT_ICMP_PAYLOAD_SIZE.to_string(),
             ping_count_input: String::new(),
-            tx,
-            state,
+            tx: workers.ping_tx,
+            state: workers.ping_state,
             last_error: None,
             active_tab: ActiveTab::Ping,
-            l2_readiness,
-            l2_tx,
-            l2_status,
+            l2_readiness: workers.l2_readiness,
+            l2_tx: workers.l2_tx,
+            l2_status: workers.l2_status,
             l2_pinger_source_input: String::new(),
             l2_pinger_target_input: String::new(),
             l2_pinger_vlan_input: String::new(),
@@ -328,17 +331,17 @@ impl StatoriusApp {
             l2_input_validated_for: String::new(),
             l2_input_validation: L2InputValidation::Invalid,
             l2_input_check_rx: None,
-            l2_pinger_tx,
-            l2_pinger_state,
-            l2_job_tx,
+            l2_pinger_tx: workers.l2_pinger_tx,
+            l2_pinger_state: workers.l2_pinger_state,
+            l2_job_tx: workers.l2_job_tx,
             interfaces: interfaces_tab::Adapter::list(),
             interface_update: Instant::now(),
             interfaces_open: Vec::new(),
             interfaces_refresh_rx: None,
-            dhcp_state,
+            dhcp_state: workers.dhcp_state,
             dhcp_open: std::collections::HashMap::new(),
-            dns_shared,
-            dns_tx,
+            dns_shared: workers.dns_servers,
+            dns_tx: workers.dns_tx,
             dns_selected: std::collections::HashMap::new(),
             ping_lookups: Vec::new(),
             ping_lookup_errors: Vec::new(),
@@ -370,8 +373,8 @@ impl StatoriusApp {
             ping_list_loads: std::collections::VecDeque::new(),
             ping_list_errors: None,
             mtu_form: Default::default(),
-            mtu_tx,
-            mtu_state,
+            mtu_tx: workers.mtu_tx,
+            mtu_state: workers.mtu_state,
             app_icon_texture,
             graphics,
         }
@@ -475,7 +478,7 @@ pub mod test_support {
     }
 
     pub fn test_app() -> TestApp {
-        let (tx, pings) = mpsc::unbounded_channel();
+        let (ping_tx, pings) = mpsc::unbounded_channel();
         let (l2_tx, l2_commands) = mpsc::channel(8);
         let (l2_pinger_tx, l2_pings) = mpsc::channel(8);
         let (l2_job_tx, l2_jobs) = mpsc::channel(8);
@@ -486,23 +489,22 @@ pub mod test_support {
             egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
             egui::TextureOptions::LINEAR,
         );
-        let app = StatoriusApp::new(
-            tx,
-            SharedState::new(),
-            L2Readiness::Ready { detail: String::new() },
+        let workers = Workers {
+            ping_tx,
+            ping_state: SharedState::new(),
+            l2_readiness: L2Readiness::Ready { detail: String::new() },
             l2_tx,
-            SharedL2Status::new(),
+            l2_status: SharedL2Status::new(),
             l2_pinger_tx,
-            L2PingerState::new(),
+            l2_pinger_state: L2PingerState::new(),
             l2_job_tx,
-            DhcpState::new(),
-            SharedDnsServers::new(),
+            dhcp_state: DhcpState::new(),
+            dns_servers: SharedDnsServers::new(),
             dns_tx,
             mtu_tx,
-            MtuState::default(),
-            icon,
-            GraphicsPanel::new(BackendChoice::Auto, None),
-        );
+            mtu_state: MtuState::default(),
+        };
+        let app = StatoriusApp::new(workers, icon, GraphicsPanel::new(BackendChoice::Auto, None));
         TestApp { app, pings, lookups, mtu_scans, l2_pings, l2_commands, l2_jobs }
     }
 

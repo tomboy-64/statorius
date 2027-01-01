@@ -12,7 +12,7 @@ mod pcap;
 mod startup_failure;
 mod state;
 
-use app::StatoriusApp;
+use app::{StatoriusApp, Workers};
 use state::SharedState;
 use tokio::sync::mpsc;
 
@@ -135,6 +135,22 @@ async fn run_gui() -> eframe::Result<()> {
     let mtu_state = net::mtu::MtuState::default();
     tokio::spawn(net::mtu::mtu_worker(rx_mtu, mtu_state.clone(), tx_dns.clone()));
 
+    let workers = Workers {
+        ping_tx: tx_req,
+        ping_state: shared_state,
+        l2_readiness,
+        l2_tx: tx_l2,
+        l2_status,
+        l2_pinger_tx: tx_l2_pinger,
+        l2_pinger_state,
+        l2_job_tx: tx_l2_jobs,
+        dhcp_state,
+        dns_servers: dns_shared,
+        dns_tx: tx_dns,
+        mtu_tx: tx_mtu,
+        mtu_state,
+    };
+
     let icon_data = eframe::icon_data::from_png_bytes(APP_ICON_PNG)
         .expect("embedded app icon (ico/statorius-icon.png) is not a valid PNG");
 
@@ -181,23 +197,7 @@ async fn run_gui() -> eframe::Result<()> {
                 eframe::egui::TextureOptions::default(),
             );
 
-            Ok(Box::new(StatoriusApp::new(
-                tx_req,
-                shared_state,
-                l2_readiness,
-                tx_l2,
-                l2_status,
-                tx_l2_pinger,
-                l2_pinger_state,
-                tx_l2_jobs,
-                dhcp_state,
-                dns_shared,
-                tx_dns,
-                tx_mtu,
-                mtu_state,
-                app_icon_texture,
-                graphics_panel,
-            )))
+            Ok(Box::new(StatoriusApp::new(workers, app_icon_texture, graphics_panel)))
         }),
     );
 
