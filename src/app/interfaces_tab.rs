@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn the_status_and_the_mtu_are_shown() {
-        let up = netdev::interface::flags::IFF_UP as u32;
+        let up = 1; // `IFF_UP`, whose type depends on the system
         for (flags, oper_state, text, color) in [
             (0, OperState::Down, "down", RED),
             (up, OperState::Up, "up", GREEN),
