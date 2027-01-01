@@ -3,9 +3,7 @@
     <option name="buildProfileId" value="release" />
     <option name="command" value="build --target x86_64-pc-windows-gnu" />
     <option name="workingDirectory" value="file://$PROJECT_DIR$" />
-    <envs>
-      <env name="LIBPCAP_LIB_DIR" value="$PROJECT_DIR$/npcap-sdk-1.16/Lib/x64" />
-    </envs>
+    <envs />
     <option name="emulateTerminal" value="true" />
     <option name="channel" value="DEFAULT" />
     <option name="requiredFeatures" value="true" />
