@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.0
+
+- No changes to the program itself since 0.9.0-rc18.
+
 ## 0.9.0-rc18
 
 - No changes to the program itself since 0.9.0-rc17.
