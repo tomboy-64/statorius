@@ -135,9 +135,9 @@ jobs:
           }
           exit $result
 
-  # Hints for the maintainer: no other job needs this one, so it never holds up
-  # a release. Newer versions of Clippy and new advisories can make it fail
-  # without any change to the code.
+  # Only the public release of a full version waits for this job. Tests and
+  # packages don't, because newer versions of Clippy and new advisories can make
+  # it fail without any change to the code.
   lint:
     name: Lint on ${{ matrix.os }}
     needs: determine_version
@@ -393,7 +393,7 @@ jobs:
   # to match Cargo.toml.
   create_release:
     name: Create GitHub Release
-    needs: [determine_version, package]
+    needs: [determine_version, package, lint]
     if: ${{ !contains(needs.determine_version.outputs.version, '-') }}
     runs-on: ubuntu-latest
     permissions:
