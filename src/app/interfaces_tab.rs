@@ -67,7 +67,7 @@ impl InterfacesTab {
     }
 
     /// Checks whether the in-flight refresh (if any) has finished, and
-    /// applies it - same shape as `ping_tab`'s `poll_dns_resolution`.
+    /// applies it - same shape as `ping_tab`'s `poll_lookups`.
     /// Called once per frame while the Interfaces tab is shown.
     ///
     /// Deliberately does NOT touch `open`: `adapters` is also

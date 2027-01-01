@@ -48,7 +48,7 @@ pub(super) struct L2PingTab {
     timeout_input: String,
     /// Method for the *next* pairing started from the add-form - see
     /// `L2PingMethod`. Each already-running pairing keeps whatever it was
-    /// started with, same relationship `ping_method_choice` has to the
+    /// started with, same relationship `PingForm::method` has to the
     /// plain Ping tab's running targets.
     method: L2PingMethod,
     /// VLANs entered so far this run, offered back as quick-select buttons.

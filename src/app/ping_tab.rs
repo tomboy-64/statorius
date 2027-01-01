@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,16 +8,17 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::net::dns::DnsCommand;
 use crate::net::dns_ping::{DnsPingQuery, DEFAULT_DNS_NAME, DEFAULT_DNS_PORT};
+use crate::net::dns_server::DnsServer;
 use crate::net::http_ping::{self, HttpRequest};
 use crate::net::scope;
-use crate::state::{PingEntry, PingKey, PingMethod, PingRequest, WorkerCommand, DEFAULT_ICMP_PAYLOAD_SIZE};
+use crate::state::{PingEntry, PingKey, PingMethod, PingRequest, SharedState, WorkerCommand, DEFAULT_ICMP_PAYLOAD_SIZE};
 
 use super::dns_tab::QUERY_TYPE_CHOICES;
 use super::widgets::{
     enter_pressed_in,
     render_cert_status, render_dns_history, render_dns_result, render_http_history, render_last_code_indicator, render_last_indicator, render_ping_average_indicator, render_since_indicator,
 };
-use super::{PingMethodChoice, StatoriusApp, list_files};
+use super::list_files;
 
 /// Entering more targets than this at once in the target box, by ranges
 /// (`a.b.c.d/n`) or one by one, is
@@ -55,7 +56,7 @@ const MAX_LIST_LOOKUPS: usize = 16;
 /// literal IPs are resolved immediately - no DNS round trip needed at all -
 /// while anything else is resolved, `MAX_LIST_LOOKUPS` at a time, against the
 /// same DNS servers the Ping tab's own single-hostname lookups use.
-pub(super) struct PingListLoadState {
+struct PingListLoadState {
     /// For the final summary message and the error window's title.
     path: PathBuf,
     /// Every hostname of the file, in its order.
@@ -85,24 +86,132 @@ impl PingListLoadState {
 
 /// A hostname from the target box that is being looked up, with the method and
 /// count selected when it was submitted.
-pub(super) struct PingLookup {
+struct PingLookup {
     name: String,
     method: PingMethod,
     count: Option<u32>,
     rx: oneshot::Receiver<Result<Vec<IpAddr>, String>>,
 }
 
-impl StatoriusApp {
+/// The Ping tab: its form, the lookups and lists it waits for, and the
+/// channels to the workers.
+pub(super) struct PingTab {
+    form: PingForm,
+    /// What is wrong with the form.
+    error: Option<String>,
+    /// The hostname lookups in flight for the target box.
+    lookups: Vec<PingLookup>,
+    /// Why lookups failed whose name isn't in the target box any longer, until
+    /// the next submit.
+    lookup_errors: Vec<String>,
+    /// `Some((text, reason))` when `text` (as typed into `form.target` at the
+    /// time) failed DNS resolution - `form.target` is shown in red
+    /// for exactly as long as it still equals `text`, and clears back to
+    /// normal the moment the user types anything else.
+    failed_lookup: Option<(String, String)>,
+    /// HTTP and DNS pingers whose history window is open.
+    history_open: BTreeSet<PingKey>,
+
+    /// `Some(filename-in-progress)` while the "save as" field is
+    /// open for the target list; `None` otherwise. Only one of this and
+    /// `list_load_input` is open at a time - same pattern as the DNS
+    /// tab's save/load pair.
+    list_save_input: Option<String>,
+    /// Same as `DnsTab::overwrite`, for the target list.
+    list_overwrite: Option<String>,
+    /// `Some(filename-in-progress)` while the "open" field is
+    /// open for the target list; `None` otherwise.
+    list_load_input: Option<String>,
+    /// Result of the last target-list save/load attempt, shown the same
+    /// way `DnsTab::io_message` is - `(is_error, message)`.
+    list_message: Option<(bool, String)>,
+    /// The `.ips` files being loaded: the first one's hostnames are
+    /// being looked up, the others wait for it - see `poll_list_load`.
+    list_loads: VecDeque<PingListLoadState>,
+    /// Set once a `.ips` load finishes with at least one entry that was
+    /// neither a valid IP nor a resolvable hostname - each already
+    /// formatted as `"<entry>: <reason>"`. Drives the error window; `None`
+    /// means nothing to show.
+    list_errors: Option<Vec<String>>,
+
+    tx: mpsc::UnboundedSender<WorkerCommand>,
+    state: SharedState,
+    dns_tx: mpsc::Sender<DnsCommand>,
+}
+
+/// The "Method" selector for *new* targets - a UI-only concept
+/// distinct from `state::PingMethod`, which is what actually gets sent once
+/// this (plus whatever's in the port/size field) is resolved into one. Each
+/// already-running target keeps its own `PingMethod` regardless of what this
+/// is currently set to - see `PingForm::method`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PingMethodChoice {
+    Icmp,
+    Tcp,
+    Udp,
+    Http,
+    Dns,
+}
+
+/// Everything entered above the list, for the *next* submission.
+#[derive(Clone, PartialEq)]
+struct PingForm {
+    target: String,
+    method: PingMethodChoice,
+    /// Shared text field for the port, when `method` is TCP,
+    /// UDP, HTTP or DNS - one field reused for all, since only one is ever shown
+    /// at a time.
+    port: String,
+    /// ICMP payload size in bytes, when `method` is ICMP.
+    /// Defaults to `state::DEFAULT_ICMP_PAYLOAD_SIZE` as text.
+    icmp_size: String,
+    /// Stop automatically after this many attempts - empty means
+    /// unlimited (`PingRequest::count: None`).
+    count: String,
+    /// Request path for an HTTP ping - empty means `/`.
+    http_path: String,
+    /// SSL button of an HTTP ping.
+    http_tls: bool,
+    /// `Host` name for an HTTP ping to an IP address - empty sends the
+    /// address. Not used when the target is a hostname, which is its own
+    /// `Host`.
+    http_host: String,
+    /// Query of a DNS ping: name (empty means `dns_ping::DEFAULT_DNS_NAME`),
+    /// record type and transport.
+    dns_name: String,
+    dns_type: RecordType,
+    dns_use_tcp: bool,
+}
+
+impl Default for PingForm {
+    fn default() -> Self {
+        Self {
+            target: String::new(),
+            method: PingMethodChoice::Icmp,
+            port: String::new(),
+            icmp_size: DEFAULT_ICMP_PAYLOAD_SIZE.to_string(),
+            count: String::new(),
+            http_path: String::new(),
+            http_tls: false,
+            http_host: String::new(),
+            dns_name: String::new(),
+            dns_type: RecordType::A,
+            dns_use_tcp: false,
+        }
+    }
+}
+
+impl PingForm {
     /// Builds a `PingMethod` from the Method selector and its associated
     /// port/size field, exactly as currently typed. An empty port defaults
     /// to `DEFAULT_UDP_PORT` for UDP, 80 or, with SSL, 443 for HTTP and
     /// `DEFAULT_DNS_PORT` for DNS; TCP has no such default and errors instead, same as a non-numeric payload
     /// size or port. `hostname` is the target if it is a name rather than an
     /// address; HTTP then asks for that name instead of the Host field's.
-    fn current_ping_method(&self, hostname: Option<&str>) -> Result<PingMethod, String> {
-        match self.ping_method_choice {
+    fn method(&self, hostname: Option<&str>) -> Result<PingMethod, String> {
+        match self.method {
             PingMethodChoice::Icmp => {
-                let text = self.ping_icmp_size_input.trim();
+                let text = self.icmp_size.trim();
                 let payload_size: usize = if text.is_empty() {
                     DEFAULT_ICMP_PAYLOAD_SIZE
                 } else {
@@ -113,7 +222,7 @@ impl StatoriusApp {
                 Ok(PingMethod::Icmp { payload_size })
             }
             PingMethodChoice::Tcp => {
-                let text = self.ping_port_input.trim();
+                let text = self.port.trim();
                 if text.is_empty() {
                     return Err("Enter a port, e.g. 443".to_owned());
                 }
@@ -123,7 +232,7 @@ impl StatoriusApp {
                 Ok(PingMethod::Tcp { port })
             }
             PingMethodChoice::Udp => {
-                let text = self.ping_port_input.trim();
+                let text = self.port.trim();
                 let port: u16 = if text.is_empty() {
                     DEFAULT_UDP_PORT
                 } else {
@@ -132,27 +241,27 @@ impl StatoriusApp {
                 Ok(PingMethod::Udp { port })
             }
             PingMethodChoice::Http => {
-                let text = self.ping_port_input.trim();
+                let text = self.port.trim();
                 let port: u16 = if text.is_empty() {
-                    http_ping::default_port(self.ping_http_tls)
+                    http_ping::default_port(self.http_tls)
                 } else {
                     text.parse().map_err(|_| format!("'{text}' isn't a valid port number"))?
                 };
-                let host = hostname.unwrap_or(&self.ping_http_host_input);
-                let request = HttpRequest::new(host, &self.ping_http_path_input, self.ping_http_tls)?;
+                let host = hostname.unwrap_or(&self.http_host);
+                let request = HttpRequest::new(host, &self.http_path, self.http_tls)?;
                 Ok(PingMethod::Http { port, request: Arc::new(request) })
             }
             PingMethodChoice::Dns => {
-                let text = self.ping_port_input.trim();
+                let text = self.port.trim();
                 let port: u16 = if text.is_empty() {
                     DEFAULT_DNS_PORT
                 } else {
                     text.parse().map_err(|_| format!("'{text}' isn't a valid port number"))?
                 };
                 let query = DnsPingQuery::new(
-                    &self.ping_dns_name_input,
-                    self.ping_dns_type,
-                    self.ping_dns_use_tcp,
+                    &self.dns_name,
+                    self.dns_type,
+                    self.dns_use_tcp,
                 )?;
                 Ok(PingMethod::Dns { port, query: Arc::new(query) })
             }
@@ -160,8 +269,8 @@ impl StatoriusApp {
     }
 
     /// Parses the Count field - empty means unlimited (`None`).
-    fn current_ping_count(&self) -> Result<Option<u32>, String> {
-        let text = self.ping_count_input.trim();
+    fn count(&self) -> Result<Option<u32>, String> {
+        let text = self.count.trim();
         if text.is_empty() {
             return Ok(None);
         }
@@ -172,6 +281,39 @@ impl StatoriusApp {
         }
         Ok(Some(count))
     }
+}
+
+impl PingTab {
+    pub(super) fn new(
+        tx: mpsc::UnboundedSender<WorkerCommand>,
+        state: SharedState,
+        dns_tx: mpsc::Sender<DnsCommand>,
+    ) -> Self {
+        Self {
+            form: PingForm::default(),
+            error: None,
+            lookups: Vec::new(),
+            lookup_errors: Vec::new(),
+            failed_lookup: None,
+            history_open: BTreeSet::new(),
+            list_save_input: None,
+            list_overwrite: None,
+            list_load_input: None,
+            list_message: None,
+            list_loads: VecDeque::new(),
+            list_errors: None,
+            tx,
+            state,
+            dns_tx,
+        }
+    }
+
+    /// Goes on with the lookups and the lists being loaded. Called once per
+    /// frame, with any tab open. `servers` are the DNS servers to ask.
+    pub(super) fn poll(&mut self, servers: &[DnsServer]) {
+        self.poll_lookups();
+        self.poll_list_load(servers);
+    }
 
     /// Starts (or restarts) continuous pinging of whatever is currently
     /// typed into the input box, using the Method/port-or-size/Count fields
@@ -180,7 +322,7 @@ impl StatoriusApp {
     /// into every host address in it and starts all of them, and anything
     /// that looks like neither falls back to the whole input being tried as
     /// a single hostname - a background DNS lookup is kicked off (see
-    /// `poll_dns_resolution`), and as soon as it answers every resolved
+    /// `poll_lookups`), and as soon as it answers every resolved
     /// address is pinged right away using the Method/port/Count captured
     /// here at submit time. The input box keeps the hostname as typed; the
     /// rows are keyed and sorted by IP, with the hostname shown as a label.
@@ -191,26 +333,26 @@ impl StatoriusApp {
     /// With HTTP selected, a pasted `http://` or `https://` URL is first
     /// spread over the target, port and path fields and the SSL button; the
     /// Host field is emptied.
-    fn submit_ping_target(&mut self) {
-        if self.ping_method_choice == PingMethodChoice::Http {
-            match http_ping::parse_url(&self.target_input) {
+    fn submit(&mut self, servers: &[DnsServer]) {
+        if self.form.method == PingMethodChoice::Http {
+            match http_ping::parse_url(&self.form.target) {
                 Some(Ok(url)) => {
-                    self.target_input = url.host;
-                    self.ping_http_tls = url.tls;
-                    self.ping_port_input = url.port.map(|p| p.to_string()).unwrap_or_default();
-                    self.ping_http_path_input = url.path;
+                    self.form.target = url.host;
+                    self.form.http_tls = url.tls;
+                    self.form.port = url.port.map(|p| p.to_string()).unwrap_or_default();
+                    self.form.http_path = url.path;
                     // The URL's own host is the one to ask for.
-                    self.ping_http_host_input.clear();
+                    self.form.http_host.clear();
                 }
                 Some(Err(e)) => {
-                    self.last_error = Some(e);
+                    self.error = Some(e);
                     return;
                 }
                 None => {}
             }
         }
 
-        let trimmed = self.target_input.trim().to_owned();
+        let trimmed = self.form.target.trim().to_owned();
 
         let parts: Vec<&str> = trimmed
             .split(',')
@@ -228,37 +370,37 @@ impl StatoriusApp {
                 match outcome {
                     Ok(addrs) => targets.extend(addrs),
                     Err(e) => {
-                        self.last_error = Some(e);
+                        self.error = Some(e);
                         return;
                     }
                 }
             }
             if targets.len() as u64 > MAX_SWEEP_HOSTS {
-                self.last_error = Some(format!(
+                self.error = Some(format!(
                     "These are {} addresses, too many to ping at once (limit: {MAX_SWEEP_HOSTS})",
                     targets.len()
                 ));
                 return;
             }
 
-            let method = match self.current_ping_method(None) {
+            let method = match self.form.method(None) {
                 Ok(m) => m,
                 Err(e) => {
-                    self.last_error = Some(e);
+                    self.error = Some(e);
                     return;
                 }
             };
-            let count = match self.current_ping_count() {
+            let count = match self.form.count() {
                 Ok(c) => c,
                 Err(e) => {
-                    self.last_error = Some(e);
+                    self.error = Some(e);
                     return;
                 }
             };
 
-            self.last_error = None;
-            self.dns_failed_for = None;
-            self.ping_lookup_errors.clear();
+            self.error = None;
+            self.failed_lookup = None;
+            self.lookup_errors.clear();
             let mut failures = Vec::new();
             for (target, scope) in targets {
                 let request =
@@ -268,7 +410,7 @@ impl StatoriusApp {
                 }
             }
             if !failures.is_empty() {
-                self.last_error = Some(format!("Failed to queue: {}", failures.join("; ")));
+                self.error = Some(format!("Failed to queue: {}", failures.join("; ")));
             }
             return;
         }
@@ -276,13 +418,13 @@ impl StatoriusApp {
         // Not (all) literal IPs/CIDRs - try the whole input as a hostname.
         if parts.len() > 1 {
             let name = parts.iter().zip(&expanded).find(|(_, e)| e.is_none()).map_or("", |(part, _)| part);
-            self.last_error = Some(format!(
+            self.error = Some(format!(
                 "Several targets at once have to be IP addresses or ranges. Enter '{name}' on its own."
             ));
             return;
         }
         if trimmed.contains(char::is_whitespace) {
-            self.last_error =
+            self.error =
                 Some(format!("'{trimmed}' isn't a hostname. Separate several IP addresses with commas."));
             return;
         }
@@ -290,50 +432,47 @@ impl StatoriusApp {
         // bad field is reported immediately instead of after a DNS round
         // trip - and so the lookup's result is pinged with what was
         // selected at submit time.
-        let method = match self.current_ping_method(Some(&trimmed)) {
+        let method = match self.form.method(Some(&trimmed)) {
             Ok(m) => m,
             Err(e) => {
-                self.last_error = Some(e);
+                self.error = Some(e);
                 return;
             }
         };
-        let count = match self.current_ping_count() {
+        let count = match self.form.count() {
             Ok(c) => c,
             Err(e) => {
-                self.last_error = Some(e);
+                self.error = Some(e);
                 return;
             }
         };
-        self.last_error = None;
-        self.dns_failed_for = None;
-        self.ping_lookup_errors.clear();
+        self.error = None;
+        self.failed_lookup = None;
+        self.lookup_errors.clear();
         // Pressing Enter again while waiting asks nothing new.
-        if self.ping_lookups.iter().any(|l| (&l.name, &l.method, l.count) == (&trimmed, &method, count)) {
+        if self.lookups.iter().any(|l| (&l.name, &l.method, l.count) == (&trimmed, &method, count)) {
             return;
         }
 
-        let servers = self.dns.checked_servers();
-
         let (respond_to, rx) = oneshot::channel();
-        let command = DnsCommand::Resolve { name: trimmed.clone(), servers, respond_to };
+        let command = DnsCommand::Resolve { name: trimmed.clone(), servers: servers.to_vec(), respond_to };
         if self.dns_tx.try_send(command).is_ok() {
-            self.ping_lookups.push(PingLookup { name: trimmed, method, count, rx });
+            self.lookups.push(PingLookup { name: trimmed, method, count, rx });
         } else {
-            self.dns_failed_for = Some((trimmed, "The lookup could not be started".to_owned()));
+            self.failed_lookup = Some((trimmed, "The lookup could not be started".to_owned()));
         }
     }
 
     /// Checks which hostname lookups have finished and applies their results: on
     /// success, every resolved A/AAAA address (ICMP) or just one of them
     /// (TCP/UDP/HTTP/DNS) is started as a ping target immediately (labelled
-    /// with the hostname, `target_input` is left untouched). On failure,
-    /// `dns_failed_for` is set so the input renders in red, with the reason
+    /// with the hostname, `form.target` is left untouched). On failure,
+    /// `failed_lookup` is set so the input renders in red, with the reason
     /// below, until the user edits it; if something else has been typed
-    /// meanwhile, the reason goes to `ping_lookup_errors`. Called once per
-    /// frame, with any tab open.
-    pub(super) fn poll_dns_resolution(&mut self) {
+    /// meanwhile, the reason goes to `lookup_errors`.
+    fn poll_lookups(&mut self) {
         let mut finished = Vec::new();
-        self.ping_lookups = std::mem::take(&mut self.ping_lookups)
+        self.lookups = std::mem::take(&mut self.lookups)
             .into_iter()
             .filter_map(|mut lookup| {
                 let outcome = match lookup.rx.try_recv() {
@@ -348,11 +487,11 @@ impl StatoriusApp {
         for (lookup, outcome) in finished {
             match outcome {
                 Ok(addrs) => self.start_resolved(lookup, addrs),
-                Err(reason) if lookup.name == self.target_input.trim() => {
-                    self.dns_failed_for = Some((lookup.name, reason));
+                Err(reason) if lookup.name == self.form.target.trim() => {
+                    self.failed_lookup = Some((lookup.name, reason));
                 }
-                Err(reason) if reason.contains(&lookup.name) => self.ping_lookup_errors.push(reason),
-                Err(reason) => self.ping_lookup_errors.push(format!("{}: {reason}", lookup.name)),
+                Err(reason) if reason.contains(&lookup.name) => self.lookup_errors.push(reason),
+                Err(reason) => self.lookup_errors.push(format!("{}: {reason}", lookup.name)),
             }
         }
     }
@@ -385,7 +524,7 @@ impl StatoriusApp {
             }
         }
         if !failures.is_empty() {
-            self.last_error = Some(format!("Failed to queue: {}", failures.join("; ")));
+            self.error = Some(format!("Failed to queue: {}", failures.join("; ")));
         }
     }
 
@@ -397,12 +536,12 @@ impl StatoriusApp {
     /// hostnames - resolving is strictly a *load*-time concern, so a saved
     /// file is exactly what a fresh load of it would reproduce with zero
     /// DNS activity.
-    fn save_ping_targets(&mut self, filename: &str, overwrite: bool) {
-        self.ping_list_overwrite = None;
+    fn save_list(&mut self, filename: &str, overwrite: bool) {
+        self.list_overwrite = None;
         let filename = match list_files::filename(filename, ".ips") {
             Ok(filename) => filename,
             Err(e) => {
-                self.ping_list_io_message = Some((true, e));
+                self.list_message = Some((true, e));
                 return;
             }
         };
@@ -417,42 +556,42 @@ impl StatoriusApp {
             .into_values()
             .collect();
         if targets.is_empty() {
-            self.ping_list_io_message = Some((true, "There are no targets to save".to_owned()));
+            self.list_message = Some((true, "There are no targets to save".to_owned()));
             return;
         }
         if !overwrite && list_files::exists(&filename) {
-            self.ping_list_io_message = None;
-            self.ping_list_overwrite = Some(filename);
+            self.list_message = None;
+            self.list_overwrite = Some(filename);
             return;
         }
         let contents = targets.join(NATIVE_NEWLINE);
 
         match list_files::save(&filename, &contents) {
             Ok(path) => {
-                self.ping_list_io_message = Some((
+                self.list_message = Some((
                     false,
                     format!("Saved {} target(s) to {}", targets.len(), path.display()),
                 ));
-                self.ping_list_save_input = None;
+                self.list_save_input = None;
             }
-            Err(e) => self.ping_list_io_message = Some((true, e)),
+            Err(e) => self.list_message = Some((true, e)),
         }
     }
 
     /// Reads `filename` (appending `.ips` if needed) and kicks off loading
     /// it: every line that parses as a literal IPv4/IPv6 address is used as
     /// is, and everything else is queued to be resolved as a hostname (both
-    /// A and AAAA - see `net::dns::resolve`) by `poll_ping_list_load` over
+    /// A and AAAA - see `net::dns::resolve`) by `poll_list_load` over
     /// the following frames. Nothing is actually started as a ping target
     /// yet - that only happens once every hostname has its result,
     /// so a file of several hostnames doesn't start pinging some of them
     /// noticeably before others.
-    fn load_ping_targets(&mut self, filename: &str) {
+    fn load_list(&mut self, filename: &str) {
         let list = list_files::filename(filename, ".ips").and_then(|filename| list_files::load(&filename));
         let (path, contents) = match list {
             Ok(list) => list,
             Err(e) => {
-                self.ping_list_io_message = Some((true, e));
+                self.list_message = Some((true, e));
                 return;
             }
         };
@@ -472,9 +611,9 @@ impl StatoriusApp {
             }
         }
 
-        self.ping_list_load_input = None;
-        self.ping_list_io_message = None;
-        self.ping_list_loads.push_back(PingListLoadState {
+        self.list_load_input = None;
+        self.list_message = None;
+        self.list_loads.push_back(PingListLoadState {
             path,
             lookups,
             literals,
@@ -487,14 +626,13 @@ impl StatoriusApp {
     /// the next lookups, and - once every hostname has its result - finalizes
     /// the batch: every address (literal IPs from the file, then the
     /// hostnames' in the order of the file) is started as a ping target, and
-    /// if anything failed to parse or resolve, `ping_list_errors` is set so the
+    /// if anything failed to parse or resolve, `list_errors` is set so the
     /// error window renders with the specific reason for each.
-    pub(super) fn poll_ping_list_load(&mut self) {
-        if self.ping_list_loads.is_empty() {
+    fn poll_list_load(&mut self, servers: &[DnsServer]) {
+        if self.list_loads.is_empty() {
             return;
         }
-        let servers = self.dns.checked_servers();
-        let load = &mut self.ping_list_loads[0];
+        let load = &mut self.list_loads[0];
         let mut running = 0;
         for (_, lookup) in &mut load.lookups {
             let ListLookup::Running(rx) = lookup else { continue };
@@ -510,7 +648,7 @@ impl StatoriusApp {
         let waiting = load.lookups.iter_mut().filter(|(_, lookup)| matches!(lookup, ListLookup::Waiting));
         for (name, lookup) in waiting.take(MAX_LIST_LOOKUPS - running) {
             let (respond_to, rx) = oneshot::channel();
-            let command = DnsCommand::Resolve { name: name.clone(), servers: servers.clone(), respond_to };
+            let command = DnsCommand::Resolve { name: name.clone(), servers: servers.to_vec(), respond_to };
             *lookup = match self.dns_tx.try_send(command) {
                 Ok(()) => ListLookup::Running(rx),
                 // The worker is busy, the next frame tries again.
@@ -522,7 +660,7 @@ impl StatoriusApp {
         }
 
         if load.left() == 0 {
-            let load = self.ping_list_loads.pop_front().expect("checked above");
+            let load = self.list_loads.pop_front().expect("checked above");
             let mut resolved: Vec<(IpAddr, u32, Option<String>)> =
                 load.literals.into_iter().map(|(ip, scope)| (ip, scope, None)).collect();
             let mut errors = load.errors;
@@ -549,7 +687,7 @@ impl StatoriusApp {
                 }
             }
 
-            self.ping_list_io_message = Some((
+            self.list_message = Some((
                 false,
                 format!(
                     "Loaded {} target(s) from {}",
@@ -560,51 +698,37 @@ impl StatoriusApp {
 
             errors.extend(failures);
             if !errors.is_empty() {
-                self.ping_list_errors.get_or_insert_default().extend(errors);
+                self.list_errors.get_or_insert_default().extend(errors);
             }
         }
     }
 
-    /// Everything entered above the list.
-    fn ping_form(&self) -> impl PartialEq + use<> {
-        let texts = [
-            &self.target_input,
-            &self.ping_port_input,
-            &self.ping_icmp_size_input,
-            &self.ping_count_input,
-            &self.ping_http_path_input,
-            &self.ping_http_host_input,
-            &self.ping_dns_name_input,
-        ];
-        let choices = (self.ping_method_choice, self.ping_http_tls, self.ping_dns_type, self.ping_dns_use_tcp);
-        (texts.map(String::clone), choices)
-    }
-
-    pub(super) fn ui_ping_tab(&mut self, ui: &mut egui::Ui) {
+    /// `servers` are the DNS servers to ask for the addresses of a hostname.
+    pub(super) fn ui(&mut self, ui: &mut egui::Ui, servers: &[DnsServer]) {
         // The failed-lookup highlight only applies to the exact text that
         // failed - the moment the user types anything else, this clears on
         // its own without needing an explicit "dismiss" action.
-        if self.dns_failed_for.as_ref().is_some_and(|(name, _)| name != self.target_input.trim()) {
-            self.dns_failed_for = None;
+        if self.failed_lookup.as_ref().is_some_and(|(name, _)| name != self.form.target.trim()) {
+            self.failed_lookup = None;
         }
 
-        let form = self.ping_form();
+        let form = self.form.clone();
         // The button, or Enter in any of the fields below.
         let mut submit = false;
         let (mut open_save, mut open_load) = (false, false);
         ui.horizontal(|ui| {
             ui.label("Target IP or hostname:");
 
-            let is_failed = self.dns_failed_for.is_some();
-            let text_edit = egui::TextEdit::singleline(&mut self.target_input)
+            let is_failed = self.failed_lookup.is_some();
+            let text_edit = egui::TextEdit::singleline(&mut self.form.target)
                 .text_color_opt(is_failed.then_some(egui::Color32::RED));
             let response = ui.add(text_edit);
 
             submit |= enter_pressed_in(&response);
             submit |= ui.button("Ping").clicked();
 
-            if !self.ping_lookups.is_empty() {
-                let names: Vec<&str> = self.ping_lookups.iter().map(|l| l.name.as_str()).collect();
+            if !self.lookups.is_empty() {
+                let names: Vec<&str> = self.lookups.iter().map(|l| l.name.as_str()).collect();
                 let hover = format!("Looking up {}", names.join(", "));
                 ui.weak("resolving\u{2026}").on_hover_text(hover);
             }
@@ -623,12 +747,12 @@ impl StatoriusApp {
                     .on_hover_text("Save the current target list to a .ips file")
                     .clicked();
                 if open_save {
-                    self.ping_list_load_input = None;
-                    self.ping_list_save_input = Some(String::new());
+                    self.list_load_input = None;
+                    self.list_save_input = Some(String::new());
                 }
                 if open_load {
-                    self.ping_list_save_input = None;
-                    self.ping_list_load_input = Some(String::new());
+                    self.list_save_input = None;
+                    self.list_load_input = Some(String::new());
                 }
             });
         });
@@ -636,7 +760,7 @@ impl StatoriusApp {
         ui.horizontal(|ui| {
             ui.label("Method:");
             egui::ComboBox::from_id_salt("ping_method_choice")
-                .selected_text(match self.ping_method_choice {
+                .selected_text(match self.form.method {
                     PingMethodChoice::Icmp => "ICMP",
                     PingMethodChoice::Tcp => "TCP",
                     PingMethodChoice::Udp => "UDP",
@@ -644,18 +768,18 @@ impl StatoriusApp {
                     PingMethodChoice::Dns => "DNS",
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Icmp, "ICMP");
-                    ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Tcp, "TCP");
-                    ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Udp, "UDP");
-                    ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Http, "HTTP");
-                    ui.selectable_value(&mut self.ping_method_choice, PingMethodChoice::Dns, "DNS");
+                    ui.selectable_value(&mut self.form.method, PingMethodChoice::Icmp, "ICMP");
+                    ui.selectable_value(&mut self.form.method, PingMethodChoice::Tcp, "TCP");
+                    ui.selectable_value(&mut self.form.method, PingMethodChoice::Udp, "UDP");
+                    ui.selectable_value(&mut self.form.method, PingMethodChoice::Http, "HTTP");
+                    ui.selectable_value(&mut self.form.method, PingMethodChoice::Dns, "DNS");
                 });
 
-            match self.ping_method_choice {
+            match self.form.method {
                 PingMethodChoice::Icmp => {
                     ui.label("Payload size:");
                     submit |= enter_pressed_in(&ui.add(
-                        egui::TextEdit::singleline(&mut self.ping_icmp_size_input)
+                        egui::TextEdit::singleline(&mut self.form.icmp_size)
                             .desired_width(50.0)
                             .hint_text(DEFAULT_ICMP_PAYLOAD_SIZE.to_string()),
                     )
@@ -668,7 +792,7 @@ impl StatoriusApp {
                 PingMethodChoice::Tcp => {
                     ui.label("Port:");
                     submit |= enter_pressed_in(&ui.add(
-                        egui::TextEdit::singleline(&mut self.ping_port_input)
+                        egui::TextEdit::singleline(&mut self.form.port)
                             .desired_width(50.0)
                             .hint_text("e.g. 443"),
                     )
@@ -677,7 +801,7 @@ impl StatoriusApp {
                 PingMethodChoice::Udp => {
                     ui.label("Port:");
                     submit |= enter_pressed_in(&ui.add(
-                        egui::TextEdit::singleline(&mut self.ping_port_input)
+                        egui::TextEdit::singleline(&mut self.form.port)
                             .desired_width(50.0)
                             .hint_text(DEFAULT_UDP_PORT.to_string()),
                     )
@@ -685,19 +809,19 @@ impl StatoriusApp {
                 }
                 PingMethodChoice::Http => {
                     let mut ssl = egui::RichText::new("SSL");
-                    if !self.ping_http_tls {
+                    if !self.form.http_tls {
                         ssl = ssl.strikethrough();
                     }
-                    let ssl = egui::Button::new(ssl).selected(self.ping_http_tls);
+                    let ssl = egui::Button::new(ssl).selected(self.form.http_tls);
                     let hover = "Use HTTPS and check the server's certificate. A bad certificate \
                                  is shown in yellow, the request is made regardless.";
                     if ui.add(ssl).on_hover_text(hover).clicked() {
-                        self.ping_http_tls = !self.ping_http_tls;
+                        self.form.http_tls = !self.form.http_tls;
                     }
-                    let default_port = http_ping::default_port(self.ping_http_tls);
+                    let default_port = http_ping::default_port(self.form.http_tls);
                     ui.label("Port:");
                     submit |= enter_pressed_in(&ui.add(
-                        egui::TextEdit::singleline(&mut self.ping_port_input)
+                        egui::TextEdit::singleline(&mut self.form.port)
                             .desired_width(50.0)
                             .hint_text(default_port.to_string()),
                     )
@@ -706,7 +830,7 @@ impl StatoriusApp {
                 PingMethodChoice::Dns => {
                     ui.label("Port:");
                     submit |= enter_pressed_in(&ui.add(
-                        egui::TextEdit::singleline(&mut self.ping_port_input)
+                        egui::TextEdit::singleline(&mut self.form.port)
                             .desired_width(50.0)
                             .hint_text(DEFAULT_DNS_PORT.to_string()),
                     )
@@ -716,7 +840,7 @@ impl StatoriusApp {
 
             ui.label("Count:");
             submit |= enter_pressed_in(&ui.add(
-                egui::TextEdit::singleline(&mut self.ping_count_input)
+                egui::TextEdit::singleline(&mut self.form.count)
                     .desired_width(40.0)
                     .hint_text("\u{221e}"), // ∞
             )
@@ -725,58 +849,58 @@ impl StatoriusApp {
             ui.label("Target box also takes a subnet, e.g. 192.168.1.0/24");
         });
 
-        if self.ping_method_choice == PingMethodChoice::Http {
+        if self.form.method == PingMethodChoice::Http {
             submit |= self.ui_http_fields(ui);
         }
-        if self.ping_method_choice == PingMethodChoice::Dns {
+        if self.form.method == PingMethodChoice::Dns {
             submit |= self.ui_dns_fields(ui);
         }
         // An error is about what was entered when it occurred.
-        if self.ping_form() != form {
-            self.last_error = None;
+        if self.form != form {
+            self.error = None;
         }
         if submit {
-            if self.target_input.trim().is_empty() {
-                self.last_error = Some("Enter a target, e.g. 192.168.1.1 or example.com".to_owned());
+            if self.form.target.trim().is_empty() {
+                self.error = Some("Enter a target, e.g. 192.168.1.1 or example.com".to_owned());
             } else {
-                self.submit_ping_target();
+                self.submit(servers);
             }
         }
 
-        if let Some((_, reason)) = &self.dns_failed_for {
+        if let Some((_, reason)) = &self.failed_lookup {
             ui.colored_label(egui::Color32::RED, reason);
         }
-        for error in &self.ping_lookup_errors {
+        for error in &self.lookup_errors {
             ui.colored_label(egui::Color32::RED, error);
         }
-        if let Some(err) = &self.last_error {
+        if let Some(err) = &self.error {
             ui.colored_label(egui::Color32::RED, err);
         }
 
-        let save_now = list_files::ask_name(ui, "ping_list_save", "Save as:", "Save", &mut self.ping_list_save_input, open_save, &mut self.ping_list_io_message);
+        let save_now = list_files::ask_name(ui, "ping_list_save", "Save as:", "Save", &mut self.list_save_input, open_save, &mut self.list_message);
         if let Some(name) = save_now {
-            self.save_ping_targets(&name, false);
+            self.save_list(&name, false);
         }
         // The question only applies to the name it was asked for.
-        let typed = self.ping_list_save_input.as_ref().and_then(|name| list_files::filename(name, ".ips").ok());
-        self.ping_list_overwrite.take_if(|existing| typed.as_ref() != Some(existing));
-        if let Some(existing) = self.ping_list_overwrite.clone() {
+        let typed = self.list_save_input.as_ref().and_then(|name| list_files::filename(name, ".ips").ok());
+        self.list_overwrite.take_if(|existing| typed.as_ref() != Some(existing));
+        if let Some(existing) = self.list_overwrite.clone() {
             if list_files::ask_to_overwrite(ui, &existing) {
-                self.save_ping_targets(&existing, true);
+                self.save_list(&existing, true);
             }
         }
 
-        let load_now = list_files::ask_name(ui, "ping_list_open", "Open:", "Open", &mut self.ping_list_load_input, open_load, &mut self.ping_list_io_message);
+        let load_now = list_files::ask_name(ui, "ping_list_open", "Open:", "Open", &mut self.list_load_input, open_load, &mut self.list_message);
         if let Some(name) = load_now {
-            self.load_ping_targets(&name);
+            self.load_list(&name);
         }
 
-        if !self.ping_list_loads.is_empty() {
-            let remaining: usize = self.ping_list_loads.iter().map(PingListLoadState::left).sum();
+        if !self.list_loads.is_empty() {
+            let remaining: usize = self.list_loads.iter().map(PingListLoadState::left).sum();
             ui.weak(format!("loading target list\u{2026} ({remaining} left)"));
         }
 
-        if let Some((is_error, message)) = &self.ping_list_io_message {
+        if let Some((is_error, message)) = &self.list_message {
             let color = if *is_error {
                 egui::Color32::RED
             } else {
@@ -832,7 +956,7 @@ impl StatoriusApp {
                         }
                         render_since_indicator(ui, &entry.last_updated, entry.started_at);
                         render_ping_average_indicator(ui, &entry.samples, warning.is_some());
-                        render_controls(ui, entry, &self.tx, &mut self.ping_history_open);
+                        render_controls(ui, entry, &self.tx, &mut self.history_open);
                         ui.end_row();
                     }
                 });
@@ -846,7 +970,7 @@ impl StatoriusApp {
         // it (either the titlebar X or the OK button) just dismisses it,
         // the successfully-resolved targets from the same load have
         // already been started regardless.
-        if let Some(errors) = self.ping_list_errors.clone() {
+        if let Some(errors) = self.list_errors.clone() {
             let mut still_open = true;
             let mut close_via_button = false;
             egui::Window::new("Some entries could not be loaded")
@@ -872,13 +996,13 @@ impl StatoriusApp {
                     }
                 });
             if !still_open || close_via_button {
-                self.ping_list_errors = None;
+                self.list_errors = None;
             }
         }
     }
 }
 
-impl StatoriusApp {
+impl PingTab {
     /// Path and Host for an HTTP ping. A hostname target already says which
     /// host to ask for, so the Host field then only displays it; for an IP
     /// address (or range) it is free to edit. Returns whether Enter was pressed.
@@ -887,14 +1011,14 @@ impl StatoriusApp {
         ui.horizontal(|ui| {
             ui.label("Path:");
             enter |= enter_pressed_in(&ui.add(
-                egui::TextEdit::singleline(&mut self.ping_http_path_input)
+                egui::TextEdit::singleline(&mut self.form.http_path)
                     .desired_width(180.0)
                     .hint_text("/"),
             )
                 .on_hover_text("Path to request, with an optional ?query. Empty = /"));
 
             ui.label("Host:");
-            match hostname_in(&self.target_input) {
+            match hostname_in(&self.form.target) {
                 Some(mut name) => {
                     ui.add_enabled(
                         false,
@@ -907,7 +1031,7 @@ impl StatoriusApp {
                 }
                 None => {
                     enter |= enter_pressed_in(&ui.add(
-                        egui::TextEdit::singleline(&mut self.ping_http_host_input)
+                        egui::TextEdit::singleline(&mut self.form.http_host)
                             .desired_width(180.0)
                             .hint_text("the IP address"),
                     )
@@ -923,15 +1047,15 @@ impl StatoriusApp {
     }
 }
 
-impl StatoriusApp {
+impl PingTab {
     /// What a DNS ping asks the server for. Returns whether Enter was pressed.
     fn ui_dns_fields(&mut self, ui: &mut egui::Ui) -> bool {
         let mut enter = false;
         ui.horizontal(|ui| {
             ui.label("Ask for:");
-            let hint = if self.ping_dns_type == RecordType::PTR { "203.0.113.5" } else { DEFAULT_DNS_NAME };
+            let hint = if self.form.dns_type == RecordType::PTR { "203.0.113.5" } else { DEFAULT_DNS_NAME };
             enter |= enter_pressed_in(&ui.add(
-                egui::TextEdit::singleline(&mut self.ping_dns_name_input)
+                egui::TextEdit::singleline(&mut self.form.dns_name)
                     .desired_width(180.0)
                     .hint_text(hint),
             )
@@ -941,13 +1065,13 @@ impl StatoriusApp {
                      counts, also NXDOMAIN or REFUSED - only none at all is a failure."
                 )));
             egui::ComboBox::from_id_salt("ping_dns_type")
-                .selected_text(self.ping_dns_type.to_string())
+                .selected_text(self.form.dns_type.to_string())
                 .show_ui(ui, |ui| {
                     for ty in QUERY_TYPE_CHOICES {
-                        ui.selectable_value(&mut self.ping_dns_type, *ty, ty.to_string());
+                        ui.selectable_value(&mut self.form.dns_type, *ty, ty.to_string());
                     }
                 });
-            ui.checkbox(&mut self.ping_dns_use_tcp, "TCP").on_hover_text(
+            ui.checkbox(&mut self.form.dns_use_tcp, "TCP").on_hover_text(
                 "Query over TCP instead of UDP. UDP switches to TCP by itself for a truncated \
                  response.",
             );
@@ -957,9 +1081,9 @@ impl StatoriusApp {
 
     /// One window per HTTP or DNS pinger whose History button was pressed.
     fn ui_history_windows(&mut self, ctx: &egui::Context, entries: &[PingEntry]) {
-        self.ping_history_open.retain(|key| entries.iter().any(|e| e.key == *key));
+        self.history_open.retain(|key| entries.iter().any(|e| e.key == *key));
         for entry in entries {
-            if !self.ping_history_open.contains(&entry.key) {
+            if !self.history_open.contains(&entry.key) {
                 continue;
             }
             let asked = match &entry.method {
@@ -984,7 +1108,7 @@ impl StatoriusApp {
                     }
                 });
             if !open {
-                self.ping_history_open.remove(&entry.key);
+                self.history_open.remove(&entry.key);
             }
         }
     }
@@ -992,7 +1116,7 @@ impl StatoriusApp {
 
 /// The hostname in the target box, `None` while it is empty or holds IP
 /// addresses or ranges. Only looks at the shape of the text, since it runs
-/// every frame; `submit_ping_target` does the real validation.
+/// every frame; `submit` does the real validation.
 fn hostname_in(input: &str) -> Option<String> {
     let host = match http_ping::parse_url(input) {
         Some(Ok(url)) => url.host,
@@ -1113,7 +1237,7 @@ pub(super) fn history_button<K: Ord + Clone>(
 /// One comma-separated part of the target box, expanded into its literal
 /// address(es) - a single IP, or every host address in a CIDR range.
 /// Returns `None` (not `Err`) for anything that isn't IP/CIDR shaped at
-/// all, since that's `submit_ping_target`'s cue to fall back to DNS
+/// all, since that's `submit`'s cue to fall back to DNS
 /// resolution instead of treating this as a mistyped range - only a part
 /// that clearly *looks* like a CIDR but is malformed or too large produces
 /// an actual error, since silently trying to resolve "10.0.0.0/33" as a
@@ -1248,18 +1372,18 @@ mod tests {
     #[test]
     fn a_large_sweep_is_queued_completely() {
         let mut t = test_app();
-        t.app.target_input = "10.0.0.0/23, 192.0.2.1".to_owned();
-        t.app.submit_ping_target();
-        assert_eq!(t.app.last_error, None);
+        t.app.ping.form.target = "10.0.0.0/23, 192.0.2.1".to_owned();
+        t.app.ping.submit(&[]);
+        assert_eq!(t.app.ping.error, None);
         assert_eq!(started(&mut t).len(), 511);
     }
 
     #[test]
     fn the_sweep_limit_holds_for_all_ranges_together() {
         let mut t = test_app();
-        t.app.target_input = "10.0.0.0/23, 10.0.2.0/23".to_owned();
-        t.app.submit_ping_target();
-        assert!(t.app.last_error.as_ref().unwrap().contains("1020 addresses"), "{:?}", t.app.last_error);
+        t.app.ping.form.target = "10.0.0.0/23, 10.0.2.0/23".to_owned();
+        t.app.ping.submit(&[]);
+        assert!(t.app.ping.error.as_ref().unwrap().contains("1020 addresses"), "{:?}", t.app.ping.error);
         assert!(started(&mut t).is_empty());
     }
 
@@ -1267,7 +1391,7 @@ mod tests {
     fn the_fields_decide_the_method() {
         use PingMethodChoice::*;
         let mut t = test_app();
-        t.app.target_input = "192.0.2.1".to_owned();
+        t.app.ping.form.target = "192.0.2.1".to_owned();
         for (choice, port, expected) in [
             (Icmp, "ignored", Ok("ICMP")),
             (Tcp, "", Err("Enter a port")),
@@ -1280,30 +1404,30 @@ mod tests {
             (Dns, "", Ok("DNS/53")),
             (Dns, "x", Err("port")),
         ] {
-            t.app.ping_method_choice = choice;
-            t.app.ping_port_input = port.to_owned();
-            t.app.submit_ping_target();
+            t.app.ping.form.method = choice;
+            t.app.ping.form.port = port.to_owned();
+            t.app.ping.submit(&[]);
             match expected {
                 Ok(label) => {
-                    assert_eq!(t.app.last_error, None);
+                    assert_eq!(t.app.ping.error, None);
                     assert_eq!(started(&mut t), [format!("192.0.2.1 {label}")]);
                 }
                 Err(text) => {
-                    assert!(t.app.last_error.as_ref().unwrap().contains(text), "{:?}", t.app.last_error);
+                    assert!(t.app.ping.error.as_ref().unwrap().contains(text), "{:?}", t.app.ping.error);
                     assert!(started(&mut t).is_empty());
                 }
             }
         }
-        t.app.ping_method_choice = Icmp;
+        t.app.ping.form.method = Icmp;
         for bad in ["big", "-1", "65508", "18446744073709551615"] {
-            t.app.ping_icmp_size_input = bad.to_owned();
-            assert!(t.app.current_ping_method(None).is_err(), "{bad}");
+            t.app.ping.form.icmp_size = bad.to_owned();
+            assert!(t.app.ping.form.method(None).is_err(), "{bad}");
         }
-        t.app.ping_icmp_size_input = "65507".to_owned();
-        assert_eq!(t.app.current_ping_method(None), Ok(PingMethod::Icmp { payload_size: 65_507 }));
-        t.app.ping_icmp_size_input = String::new();
+        t.app.ping.form.icmp_size = "65507".to_owned();
+        assert_eq!(t.app.ping.form.method(None), Ok(PingMethod::Icmp { payload_size: 65_507 }));
+        t.app.ping.form.icmp_size = String::new();
         assert_eq!(
-            t.app.current_ping_method(None),
+            t.app.ping.form.method(None),
             Ok(PingMethod::Icmp { payload_size: DEFAULT_ICMP_PAYLOAD_SIZE })
         );
     }
@@ -1311,47 +1435,47 @@ mod tests {
     #[test]
     fn a_pasted_https_url_fills_the_fields() {
         let mut t = test_app();
-        t.app.ping_method_choice = PingMethodChoice::Http;
-        t.app.target_input = "https://192.0.2.1:8443/status".to_owned();
-        t.app.submit_ping_target();
-        assert_eq!(t.app.target_input, "192.0.2.1");
-        assert_eq!((t.app.ping_port_input.as_str(), t.app.ping_http_tls), ("8443", true));
-        assert_eq!(t.app.ping_http_path_input, "/status");
+        t.app.ping.form.method = PingMethodChoice::Http;
+        t.app.ping.form.target = "https://192.0.2.1:8443/status".to_owned();
+        t.app.ping.submit(&[]);
+        assert_eq!(t.app.ping.form.target, "192.0.2.1");
+        assert_eq!((t.app.ping.form.port.as_str(), t.app.ping.form.http_tls), ("8443", true));
+        assert_eq!(t.app.ping.form.http_path, "/status");
         assert_eq!(started(&mut t), ["192.0.2.1 HTTPS/8443"]);
     }
 
     #[test]
     fn a_pasted_url_replaces_the_host_field() {
         let mut t = test_app();
-        t.app.ping_method_choice = PingMethodChoice::Http;
-        t.app.ping_http_host_input = "old.example".to_owned();
-        t.app.target_input = "http://192.0.2.1/status".to_owned();
-        t.app.submit_ping_target();
+        t.app.ping.form.method = PingMethodChoice::Http;
+        t.app.ping.form.http_host = "old.example".to_owned();
+        t.app.ping.form.target = "http://192.0.2.1/status".to_owned();
+        t.app.ping.submit(&[]);
         let Ok(WorkerCommand::Start(started)) = t.pings.try_recv() else { panic!("not started") };
         let PingMethod::Http { port, request } = started.method else { panic!("not HTTP") };
         assert_eq!(request.url(started.target, port), "http://192.0.2.1/status");
-        assert_eq!(t.app.ping_http_host_input, "");
+        assert_eq!(t.app.ping.form.http_host, "");
     }
 
     #[test]
     fn the_count_is_empty_or_positive() {
         let mut t = test_app();
         for (text, count) in [("", Some(None)), (" 3 ", Some(Some(3))), ("0", None), ("-1", None), ("x", None)] {
-            t.app.ping_count_input = text.to_owned();
-            assert_eq!(t.app.current_ping_count().ok(), count, "{text:?}");
+            t.app.ping.form.count = text.to_owned();
+            assert_eq!(t.app.ping.form.count().ok(), count, "{text:?}");
         }
     }
 
     /// Submits a hostname and answers its lookup.
     fn resolve(t: &mut TestApp, answer: Result<Vec<IpAddr>, String>) {
-        t.app.target_input = "example.com".to_owned();
-        t.app.submit_ping_target();
+        t.app.ping.form.target = "example.com".to_owned();
+        t.app.ping.submit(&[]);
         let Ok(DnsCommand::Resolve { name, respond_to, .. }) = t.lookups.try_recv() else {
             panic!("no lookup")
         };
         assert_eq!(name, "example.com");
         respond_to.send(answer).unwrap();
-        t.app.poll_dns_resolution();
+        t.app.ping.poll_lookups();
     }
 
     #[test]
@@ -1361,14 +1485,14 @@ mod tests {
         resolve(&mut t, Ok(addresses.clone()));
         assert_eq!(started(&mut t), ["2001:db8::1 ICMP", "192.0.2.1 ICMP", "192.0.2.2 ICMP"]);
 
-        t.app.ping_method_choice = PingMethodChoice::Tcp;
-        t.app.ping_port_input = "22".to_owned();
+        t.app.ping.form.method = PingMethodChoice::Tcp;
+        t.app.ping.form.port = "22".to_owned();
         resolve(&mut t, Ok(addresses));
         assert_eq!(started(&mut t), ["192.0.2.1 TCP/22"]);
 
         resolve(&mut t, Err("NXDOMAIN".to_owned()));
         assert!(started(&mut t).is_empty());
-        assert_eq!(t.app.dns_failed_for, Some(("example.com".to_owned(), "NXDOMAIN".to_owned())));
+        assert_eq!(t.app.ping.failed_lookup, Some(("example.com".to_owned(), "NXDOMAIN".to_owned())));
     }
 
     #[test]
@@ -1381,17 +1505,17 @@ mod tests {
             ("192.0.2.1", PingMethod::Tcp { port: 22 }), // one line per address
             ("2001:db8::1", icmp),
         ] {
-            t.app.state.ensure_target(ip(target), 0, method, None, Some("name".to_owned()));
+            t.app.ping.state.ensure_target(ip(target), 0, method, None, Some("name".to_owned()));
         }
         // The extension is added.
-        t.app.save_ping_targets(file.name.trim_end_matches(".ips"), false);
-        assert!(!t.app.ping_list_io_message.as_ref().unwrap().0, "{:?}", t.app.ping_list_io_message);
+        t.app.ping.save_list(file.name.trim_end_matches(".ips"), false);
+        assert!(!t.app.ping.list_message.as_ref().unwrap().0, "{:?}", t.app.ping.list_message);
 
         let mut t = test_app();
-        t.app.load_ping_targets(&file.name);
-        t.app.poll_ping_list_load();
+        t.app.ping.load_list(&file.name);
+        t.app.ping.poll_list_load(&[]);
         assert_eq!(started(&mut t), ["192.0.2.1 ICMP", "2001:db8::1 ICMP"]);
-        assert_eq!(t.app.ping_list_errors, None);
+        assert_eq!(t.app.ping.list_errors, None);
     }
 
     #[test]
@@ -1399,12 +1523,12 @@ mod tests {
         let file = ListFile::new("mixed.ips");
         std::fs::write(&file.path, "good.example\r\n\r\n  192.0.2.1  \nfe80::1\nbad.example\n").unwrap();
         let mut t = test_app();
-        t.app.load_ping_targets(&file.name);
-        t.app.poll_ping_list_load();
+        t.app.ping.load_list(&file.name);
+        t.app.ping.poll_list_load(&[]);
         for (expected, answer) in
             [("good.example", Ok(vec![ip("192.0.2.9")])), ("bad.example", Err("NXDOMAIN".to_owned()))]
         {
-            t.app.poll_ping_list_load();
+            t.app.ping.poll_list_load(&[]);
             let Ok(DnsCommand::Resolve { name, respond_to, .. }) = t.lookups.try_recv() else {
                 panic!("no lookup")
             };
@@ -1412,9 +1536,9 @@ mod tests {
             assert!(started(&mut t).is_empty(), "started before the list was complete");
             respond_to.send(answer).unwrap();
         }
-        t.app.poll_ping_list_load();
+        t.app.ping.poll_list_load(&[]);
         assert_eq!(started(&mut t), ["192.0.2.1 ICMP", "192.0.2.9 ICMP"]);
-        let errors = t.app.ping_list_errors.unwrap();
+        let errors = t.app.ping.list_errors.unwrap();
         assert_eq!(errors.len(), 2);
         assert!(errors[0].starts_with("fe80::1: ") && errors[1] == "bad.example: NXDOMAIN", "{errors:?}");
     }
@@ -1426,14 +1550,15 @@ mod tests {
         t.app.dns.shared.set(vec![system, unchecked]);
         t.app.dns.selected.insert(unchecked, false);
         t.app.dns.manual_servers.push(added);
-        t.app.target_input = "example.com".to_owned();
-        t.app.submit_ping_target();
+        let mut screen = Screen::new(t);
+        screen.write(0, "example.com");
+        screen.press_enter();
         let file = ListFile::new("lookup.ips");
         std::fs::write(&file.path, "example.org\n").unwrap();
-        t.app.load_ping_targets(&file.name);
-        t.app.poll_ping_list_load();
+        screen.app.ping.load_list(&file.name);
+        screen.draw();
         for expected in ["example.com", "example.org"] {
-            let Ok(DnsCommand::Resolve { name, servers, .. }) = t.lookups.try_recv() else { panic!("no lookup") };
+            let Ok(DnsCommand::Resolve { name, servers, .. }) = screen.lookups.try_recv() else { panic!("no lookup") };
             assert_eq!((name.as_str(), servers), (expected, vec![system, added]));
         }
     }
@@ -1445,7 +1570,7 @@ mod tests {
         screen.press_enter();
         let file = ListFile::new("tabs.ips");
         std::fs::write(&file.path, "example.org\n").unwrap();
-        screen.app.load_ping_targets(&file.name);
+        screen.app.ping.load_list(&file.name);
         screen.click("About");
         for address in ["192.0.2.1", "192.0.2.2"] {
             let Ok(DnsCommand::Resolve { respond_to, .. }) = screen.lookups.try_recv() else { panic!("no lookup") };
@@ -1462,9 +1587,9 @@ mod tests {
             ("192.0.2.1, web.example", "Enter 'web.example' on its own"),
             ("192.0.2.1 192.0.2.2", "commas"),
         ] {
-            t.app.target_input = text.to_owned();
-            t.app.submit_ping_target();
-            assert!(t.app.last_error.as_ref().unwrap().contains(expected), "{:?}", t.app.last_error);
+            t.app.ping.form.target = text.to_owned();
+            t.app.ping.submit(&[]);
+            assert!(t.app.ping.error.as_ref().unwrap().contains(expected), "{:?}", t.app.ping.error);
             assert!(started(&mut t).is_empty() && t.lookups.try_recv().is_err());
         }
     }
@@ -1537,17 +1662,17 @@ mod tests {
         let files = ["first.ips", "second.ips"].map(ListFile::new);
         std::fs::write(&files[0].path, "good.example\n192.0.2.1\nfe80::1\n").unwrap();
         std::fs::write(&files[1].path, "192.0.2.2\nfe80::2\n").unwrap();
-        t.app.load_ping_targets(&files[0].name);
-        t.app.poll_ping_list_load();
-        t.app.load_ping_targets(&files[1].name);
-        t.app.poll_ping_list_load();
+        t.app.ping.load_list(&files[0].name);
+        t.app.ping.poll_list_load(&[]);
+        t.app.ping.load_list(&files[1].name);
+        t.app.ping.poll_list_load(&[]);
         let Ok(DnsCommand::Resolve { respond_to, .. }) = t.lookups.try_recv() else { panic!("no lookup") };
         respond_to.send(Ok(vec![ip("192.0.2.9")])).unwrap();
         for _ in 0..3 {
-            t.app.poll_ping_list_load();
+            t.app.ping.poll_list_load(&[]);
         }
         assert_eq!(started(&mut t), ["192.0.2.1 ICMP", "192.0.2.9 ICMP", "192.0.2.2 ICMP"]);
-        assert_eq!(t.app.ping_list_errors.unwrap().len(), 2);
+        assert_eq!(t.app.ping.list_errors.unwrap().len(), 2);
     }
 
     /// The channel of the test takes 8 lookups, that of the program as many as
@@ -1558,10 +1683,10 @@ mod tests {
         let names: Vec<String> = (0..20).map(|n| format!("{n}.example\n")).collect();
         std::fs::write(&file.path, names.concat()).unwrap();
         let mut t = test_app();
-        t.app.load_ping_targets(&file.name);
+        t.app.ping.load_list(&file.name);
         let mut lookups = Vec::new();
         for expected in [8, 16, 16] {
-            t.app.poll_ping_list_load();
+            t.app.ping.poll_list_load(&[]);
             while let Ok(DnsCommand::Resolve { respond_to, .. }) = t.lookups.try_recv() {
                 lookups.push(respond_to);
             }
@@ -1575,34 +1700,34 @@ mod tests {
         for (n, lookup) in lookups.drain(..).enumerate().rev() {
             answer(n + 1, lookup);
         }
-        t.app.poll_ping_list_load();
+        t.app.ping.poll_list_load(&[]);
         for n in 16..20 {
             let Ok(DnsCommand::Resolve { respond_to, .. }) = t.lookups.try_recv() else { panic!("no lookup") };
             answer(n, respond_to);
         }
-        t.app.poll_ping_list_load();
+        t.app.ping.poll_list_load(&[]);
         assert!(started(&mut t).is_empty(), "started before the list was complete");
         answer(0, first);
-        t.app.poll_ping_list_load();
+        t.app.ping.poll_list_load(&[]);
         assert_eq!(started(&mut t), (0..20).map(|n| format!("192.0.2.{n} ICMP")).collect::<Vec<_>>());
-        assert_eq!(t.app.ping_list_errors, None);
+        assert_eq!(t.app.ping.list_errors, None);
     }
 
     #[test]
     fn an_empty_target_list_is_not_saved() {
         let file = ListFile::new("empty.ips");
         let mut t = test_app();
-        t.app.save_ping_targets(&file.name, true);
-        assert!(t.app.ping_list_io_message.unwrap().1.contains("no targets"));
+        t.app.ping.save_list(&file.name, true);
+        assert!(t.app.ping.list_message.unwrap().1.contains("no targets"));
         assert!(!file.path.exists());
     }
 
     #[test]
     fn a_missing_list_is_an_error() {
         let mut t = test_app();
-        t.app.load_ping_targets("test-there-is-no-such-list");
-        assert!(t.app.ping_list_io_message.unwrap().0);
-        assert!(t.app.ping_list_loads.is_empty());
+        t.app.ping.load_list("test-there-is-no-such-list");
+        assert!(t.app.ping.list_message.unwrap().0);
+        assert!(t.app.ping.list_loads.is_empty());
     }
 
     #[test]
@@ -1610,7 +1735,7 @@ mod tests {
         let mut screen = Screen::new(test_app());
         screen.choose(0, "HTTP");
         for on in [false, true, false] {
-            assert_eq!((screen.app.ping_http_tls, screen.is_struck_out("SSL")), (on, !on));
+            assert_eq!((screen.app.ping.form.http_tls, screen.is_struck_out("SSL")), (on, !on));
             screen.click("SSL");
         }
     }
@@ -1621,10 +1746,10 @@ mod tests {
         let request = HttpRequest::new("www.example.com", &"long/".repeat(200), false).unwrap();
         let method = PingMethod::Http { port: 80, request: Arc::new(request) };
         let key = method.key(ip("192.0.2.1"), 0);
-        screen.app.state.ensure_target(ip("192.0.2.1"), 0, method, None, None);
+        screen.app.ping.state.ensure_target(ip("192.0.2.1"), 0, method, None, None);
         screen.draw();
         screen.click("History");
-        assert!(screen.app.ping_history_open.contains(&key));
+        assert!(screen.app.ping.history_open.contains(&key));
     }
 
     #[test]
@@ -1679,12 +1804,12 @@ mod tests {
 
         let method = PingMethod::Tcp { port: 443 };
         let key = method.key(ip("192.0.2.1"), 0);
-        screen.app.state.ensure_target(ip("192.0.2.1"), 0, method, Some(3), Some("web".to_owned()));
+        screen.app.ping.state.ensure_target(ip("192.0.2.1"), 0, method, Some(3), Some("web".to_owned()));
         screen.draw();
         assert!(screen.shows("TCP/443") && screen.shows("web") && screen.shows("0s ago*"));
         screen.click("\u{23f9}");
         assert!(matches!(screen.pings.try_recv(), Ok(WorkerCommand::Stop(k)) if k == key));
-        screen.app.state.set_running(&key, false);
+        screen.app.ping.state.set_running(&key, false);
         screen.draw();
         screen.click("\u{25b6}");
         // Resumes with everything it was started with.
@@ -1703,7 +1828,7 @@ mod tests {
             assert!(screen.shows("Port:") && screen.shows(port), "{method}: {:?}", screen.texts());
         }
         screen.click("SSL");
-        assert!(screen.app.ping_http_tls && screen.shows("443"));
+        assert!(screen.app.ping.form.http_tls && screen.shows("443"));
         assert!(screen.shows("Path:") && screen.shows("the IP address"));
         // A hostname target is also the host to ask for.
         screen.write(0, "www.example.com");
@@ -1712,9 +1837,9 @@ mod tests {
         screen.choose(0, "DNS");
         assert!(screen.shows("Ask for:"));
         screen.choose(1, "PTR");
-        assert!(screen.app.ping_dns_type == RecordType::PTR && screen.shows("203.0.113.5"));
+        assert!(screen.app.ping.form.dns_type == RecordType::PTR && screen.shows("203.0.113.5"));
         screen.click("TCP");
-        assert!(screen.app.ping_dns_use_tcp);
+        assert!(screen.app.ping.form.dns_use_tcp);
     }
 
     #[test]
@@ -1740,7 +1865,7 @@ mod tests {
         let file = ListFile::new("clicked.ips");
         let mut screen = Screen::new(test_app());
         let icmp = PingMethod::Icmp { payload_size: 56 };
-        screen.app.state.ensure_target(ip("192.0.2.1"), 0, icmp, None, None);
+        screen.app.ping.state.ensure_target(ip("192.0.2.1"), 0, icmp, None, None);
         screen.click("\u{1F4BE}");
         screen.write(3, "never.ips");
         screen.click("Cancel");
@@ -1794,12 +1919,12 @@ mod tests {
     fn list_with(method: PingMethod, results: &[PingResult], cert: Option<CertReport>) -> (Screen, PingKey) {
         let screen = Screen::new(test_app());
         let key = method.key(ip("192.0.2.1"), 0);
-        screen.app.state.ensure_target(key.target, 0, method, None, None);
+        screen.app.ping.state.ensure_target(key.target, 0, method, None, None);
         if let Some(cert) = cert {
-            screen.app.state.record_certificate(&key, Arc::new(cert));
+            screen.app.ping.state.record_certificate(&key, Arc::new(cert));
         }
         for result in results {
-            screen.app.state.record_result(&key, result.clone());
+            screen.app.ping.state.record_result(&key, result.clone());
         }
         let mut screen = screen;
         screen.draw();
@@ -1908,7 +2033,7 @@ mod tests {
         let results = [status(200), status(200), status(503), rejected()];
         let (mut screen, key) = list_with(https(), &results, Some(cert("AA:AA:AA:AA:AA", 60, &[])));
         let renewed = cert("BB:BB:BB:BB:BB", 90, &[Problem::UnknownIssuer]);
-        screen.app.state.record_certificate(&key, Arc::new(renewed));
+        screen.app.ping.state.record_certificate(&key, Arc::new(renewed));
         screen.draw();
         screen.click("History (2 codes, 2 certificates)");
         assert!(screen.shows("4 requests, 3 answered, 1 without a status code"));
@@ -1926,9 +2051,9 @@ mod tests {
         assert!(!screen.shows("Timeline"));
         // A deleted pinger takes its window along.
         screen.click("History (2 codes, 2 certificates)");
-        screen.app.state.remove(&key);
+        screen.app.ping.state.remove(&key);
         screen.draw();
-        assert!(!screen.shows("Timeline") && screen.app.ping_history_open.is_empty());
+        assert!(!screen.shows("Timeline") && screen.app.ping.history_open.is_empty());
     }
 
     fn reply(code: u16, records: &[&str], copies: u32, details: bool) -> DnsReply {
@@ -1996,7 +2121,7 @@ mod tests {
         assert!(respond_to.send(Err("no answer".to_owned())).is_ok());
         screen.draw();
         screen.type_text("list");
-        assert_eq!(screen.app.ping_list_save_input.as_deref(), Some("mylist"));
+        assert_eq!(screen.app.ping.list_save_input.as_deref(), Some("mylist"));
     }
 
     /// The list is narrower than the window.
@@ -2004,7 +2129,7 @@ mod tests {
     fn the_mouse_wheel_scrolls_the_list_wherever_it_points_below_the_form() {
         let mut screen = Screen::new(test_app());
         for n in 1..100 {
-            screen.app.state.ensure_target(ip(&format!("192.0.2.{n}")), 0, PingMethod::Tcp { port: 22 }, None, None);
+            screen.app.ping.state.ensure_target(ip(&format!("192.0.2.{n}")), 0, PingMethod::Tcp { port: 22 }, None, None);
         }
         screen.draw();
         let first_row = |screen: &Screen| screen.texts().iter().any(|(text, _)| text == "192.0.2.1");

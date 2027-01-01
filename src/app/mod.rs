@@ -8,8 +8,7 @@ use crate::net::l2::L2Readiness;
 use crate::net::l2_manager::{L2Command, L2JobRequest, SharedL2Status};
 use crate::net::mtu::{MtuCommand, MtuState};
 use crate::net::l2_pinger::{L2PingerCommand, L2PingerState};
-use crate::state::{PingKey, SharedState, WorkerCommand};
-use hickory_resolver::proto::rr::RecordType;
+use crate::state::{SharedState, WorkerCommand};
 
 mod about_tab;
 mod dhcp_tab;
@@ -29,7 +28,7 @@ use interfaces_tab::InterfacesTab;
 use l2_mode::L2Mode;
 use l2_tab::L2PingTab;
 use mtu_tab::MtuTab;
-use ping_tab::PingListLoadState;
+use ping_tab::PingTab;
 
 /// Which tab is currently shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,56 +42,10 @@ enum ActiveTab {
     About,
 }
 
-/// The Ping tab's "Method" selector for *new* targets - a UI-only concept
-/// distinct from `state::PingMethod`, which is what actually gets sent once
-/// this (plus whatever's in the port/size field) is resolved into one. Each
-/// already-running target keeps its own `PingMethod` regardless of what this
-/// is currently set to - see `ping_tab::current_ping_method`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PingMethodChoice {
-    Icmp,
-    Tcp,
-    Udp,
-    Http,
-    Dns,
-}
-
 pub struct StatoriusApp {
-    target_input: String,
-    /// Method selector for the *next* submission from `target_input` -
-    /// see `PingMethodChoice`.
-    ping_method_choice: PingMethodChoice,
-    /// Shared text field for the port, when `ping_method_choice` is TCP,
-    /// UDP, HTTP or DNS - one field reused for all, since only one is ever shown
-    /// at a time.
-    ping_port_input: String,
-    /// Request path for an HTTP ping - empty means `/`.
-    ping_http_path_input: String,
-    /// SSL button of an HTTP ping.
-    ping_http_tls: bool,
-    /// `Host` name for an HTTP ping to an IP address - empty sends the
-    /// address. Not used when the target is a hostname, which is its own
-    /// `Host`.
-    ping_http_host_input: String,
-    /// Query of a DNS ping: name (empty means `dns_ping::DEFAULT_DNS_NAME`),
-    /// record type and transport.
-    ping_dns_name_input: String,
-    ping_dns_type: RecordType,
-    ping_dns_use_tcp: bool,
-    /// HTTP and DNS pingers whose history window is open.
-    ping_history_open: std::collections::BTreeSet<PingKey>,
-    /// ICMP payload size in bytes, when `ping_method_choice` is ICMP.
-    /// Defaults to `state::DEFAULT_ICMP_PAYLOAD_SIZE` as text.
-    ping_icmp_size_input: String,
-    /// Stop automatically after this many attempts - empty means
-    /// unlimited (`PingRequest::count: None`).
-    ping_count_input: String,
-    tx: mpsc::UnboundedSender<WorkerCommand>,
-    state: SharedState,
-    last_error: Option<String>,
-
     active_tab: ActiveTab,
 
+    ping: PingTab,
     l2: L2Mode,
     l2_ping: L2PingTab,
     dhcp: DhcpTab,
@@ -100,43 +53,6 @@ pub struct StatoriusApp {
     dns: DnsTab,
     mtu: MtuTab,
     about: AboutTab,
-
-    /// Sends one-off `DnsCommand::Resolve` jobs to the background
-    /// `dns_worker` task - used by the Ping tab when Enter is pressed on
-    /// something that isn't already a literal IP address.
-    dns_tx: mpsc::Sender<DnsCommand>,
-    /// The hostname lookups in flight for the Ping tab's target box.
-    ping_lookups: Vec<ping_tab::PingLookup>,
-    /// Why lookups failed whose name isn't in the target box any longer, until
-    /// the next submit.
-    ping_lookup_errors: Vec<String>,
-    /// `Some((text, reason))` when `text` (as typed into `target_input` at the
-    /// time) failed DNS resolution - the Ping tab renders `target_input` in red
-    /// for exactly as long as it still equals `text`, and clears back to
-    /// normal the moment the user types anything else.
-    dns_failed_for: Option<(String, String)>,
-    /// `Some(filename-in-progress)` while the Ping tab's "save as" field is
-    /// open for the target list; `None` otherwise. Only one of this and
-    /// `ping_list_load_input` is open at a time - same pattern as the DNS
-    /// tab's save/load pair.
-    ping_list_save_input: Option<String>,
-    /// Same as `DnsTab::overwrite`, for the target list.
-    ping_list_overwrite: Option<String>,
-    /// `Some(filename-in-progress)` while the Ping tab's "open" field is
-    /// open for the target list; `None` otherwise.
-    ping_list_load_input: Option<String>,
-    /// Result of the last target-list save/load attempt, shown the same
-    /// way `DnsTab::io_message` is - `(is_error, message)`.
-    ping_list_io_message: Option<(bool, String)>,
-    /// The `.ips` files being loaded: the first one's hostnames are
-    /// being looked up, the others wait for it - see
-    /// `ping_tab::poll_ping_list_load`.
-    ping_list_loads: std::collections::VecDeque<PingListLoadState>,
-    /// Set once a `.ips` load finishes with at least one entry that was
-    /// neither a valid IP nor a resolvable hostname - each already
-    /// formatted as `"<entry>: <reason>"`. Drives the error window; `None`
-    /// means nothing to show.
-    ping_list_errors: Option<Vec<String>>,
 }
 
 /// The channels to the background tasks and the states they write, from which
@@ -162,39 +78,15 @@ pub struct Workers {
 impl StatoriusApp {
     pub fn new(workers: Workers, app_icon_texture: egui::TextureHandle, graphics: crate::graphics::GraphicsPanel) -> Self {
         Self {
-            target_input: String::new(),
-            ping_method_choice: PingMethodChoice::Icmp,
-            ping_port_input: String::new(),
-            ping_http_path_input: String::new(),
-            ping_http_tls: false,
-            ping_http_host_input: String::new(),
-            ping_dns_name_input: String::new(),
-            ping_dns_type: RecordType::A,
-            ping_dns_use_tcp: false,
-            ping_history_open: std::collections::BTreeSet::new(),
-            ping_icmp_size_input: crate::state::DEFAULT_ICMP_PAYLOAD_SIZE.to_string(),
-            ping_count_input: String::new(),
-            tx: workers.ping_tx,
-            state: workers.ping_state,
-            last_error: None,
             active_tab: ActiveTab::Ping,
+            ping: PingTab::new(workers.ping_tx, workers.ping_state, workers.dns_tx.clone()),
             l2: L2Mode::new(workers.l2_readiness, workers.l2_tx, workers.l2_status),
             l2_ping: L2PingTab::new(workers.l2_pinger_tx, workers.l2_pinger_state, workers.l2_job_tx),
             dhcp: DhcpTab::new(workers.dhcp_state),
             interfaces: InterfacesTab::new(),
-            dns: DnsTab::new(workers.dns_servers, workers.dns_tx.clone()),
+            dns: DnsTab::new(workers.dns_servers, workers.dns_tx),
             mtu: MtuTab::new(workers.mtu_tx, workers.mtu_state),
             about: AboutTab::new(app_icon_texture, graphics),
-            dns_tx: workers.dns_tx,
-            ping_lookups: Vec::new(),
-            ping_lookup_errors: Vec::new(),
-            dns_failed_for: None,
-            ping_list_save_input: None,
-            ping_list_overwrite: None,
-            ping_list_load_input: None,
-            ping_list_io_message: None,
-            ping_list_loads: std::collections::VecDeque::new(),
-            ping_list_errors: None,
         }
     }
 }
@@ -205,8 +97,8 @@ impl eframe::App for StatoriusApp {
     // all take `&mut Ui` uniformly.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Lookups go on while another tab is open.
-        self.poll_dns_resolution();
-        self.poll_ping_list_load();
+        let servers = self.dns.checked_servers();
+        self.ping.poll(&servers);
         self.l2_ping.forget_validation_when_inactive(&self.l2);
         self.l2.update_readiness();
 
@@ -216,7 +108,7 @@ impl eframe::App for StatoriusApp {
             ui.separator();
 
             match self.active_tab {
-                ActiveTab::Ping => self.ui_ping_tab(ui),
+                ActiveTab::Ping => self.ping.ui(ui, &servers),
                 ActiveTab::L2Ping => self.l2_ping.ui(ui, &self.l2),
                 ActiveTab::Dhcp => self.dhcp.ui(ui, &self.l2),
                 ActiveTab::Interfaces => self.interfaces.ui(ui),
