@@ -673,8 +673,11 @@ impl Scanner {
     /// an HTTP request.
     async fn find_request(&mut self, port: u16) -> bool {
         let host = self.state.update(|scan| scan.request.target.clone());
-        let get = format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: statorius\r\nConnection: close\r\n\r\n")
-            .into_bytes();
+        let get = format!(
+            "GET / HTTP/1.1\r\nHost: {}\r\nUser-Agent: statorius\r\nConnection: close\r\n\r\n",
+            host_header(&host)
+        )
+        .into_bytes();
         let mut requests = vec![
             ("a TLS handshake", tls::client_hello(&host, false)),
             ("a TLS 1.2 handshake", tls::client_hello(&host, true)),
@@ -829,6 +832,14 @@ impl Scanner {
             scan.log(Probe::Result, scan.mtu(), String::new(), outcome, None, detail);
             scan.finish(end);
         });
+    }
+}
+
+/// An IPv6 address needs brackets there, and its zone means nothing to others.
+pub(super) fn host_header(target: &str) -> String {
+    match target.split('%').next() {
+        Some(address) if address.contains(':') => format!("[{address}]"),
+        _ => target.to_owned(),
     }
 }
 

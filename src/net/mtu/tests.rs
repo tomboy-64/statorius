@@ -378,6 +378,18 @@ async fn silent_routers_do_not_stop_the_search_for_the_hop() {
 }
 
 #[test]
+fn the_host_header_is_valid() {
+    for (target, host) in [
+        ("example.com", "example.com"),
+        ("192.0.2.1", "192.0.2.1"),
+        ("2001:db8::1", "[2001:db8::1]"),
+        ("fe80::1%eth0", "[fe80::1]"),
+    ] {
+        assert_eq!(scanner::host_header(target), host);
+    }
+}
+
+#[test]
 fn the_statistics_are_right() {
     let mut baseline = Baseline::default();
     for rtt in [10, 20, 30] {
