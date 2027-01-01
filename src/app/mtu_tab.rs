@@ -337,6 +337,13 @@ fn render_status(ui: &mut egui::Ui, scan: &Scan) {
     ui.add(egui::ProgressBar::new(scan.progress()).desired_height(16.0).text(scan.status()).fill(color));
 }
 
+/// Everything up to `scan.base` is known to pass. If nothing larger is tried,
+/// the scale begins at 0, or it would have no length.
+fn scale_ends(scan: &Scan) -> (u32, u32) {
+    let high = scan.largest.unwrap_or(1500);
+    (if scan.base < high { scan.base } else { 0 }, high)
+}
+
 /// Sizes to label on a scale: the ends, and round numbers between them.
 fn ticks(low: u32, high: u32) -> Vec<u32> {
     let step = [10, 20, 40, 50, 100, 200, 500, 1000, 2000, 5000]
@@ -367,8 +374,7 @@ fn render_scale(ui: &mut egui::Ui, scan: &Scan) {
         ("TCP out", "One TCP segment to the port, which the target has to acknowledge", &scan.tcp_out),
         ("TCP in", "What the target sends if the announced MSS allows packets of this size", &scan.tcp_in),
     ];
-    let low = scan.base;
-    let high = scan.largest.unwrap_or(1500).max(low + 1);
+    let (low, high) = scale_ends(scan);
 
     let size = vec2(ui.available_width(), LANE * lanes.len() as f32 + 18.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());

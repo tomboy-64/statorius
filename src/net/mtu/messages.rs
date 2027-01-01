@@ -258,10 +258,11 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
         };
         add(message);
     }
-    if scan.base < BASE_SIZE && scan.baseline.answered() > 0 && !scan.ipv6() {
+    let usual_base = scan.largest.map_or(BASE_SIZE, |largest| largest.min(BASE_SIZE));
+    if scan.base < usual_base && scan.baseline.answered() > 0 {
         add(Message::new(
             Info,
-            format!("Pings of {BASE_SIZE} bytes don't pass"),
+            format!("Pings of {usual_base} bytes don't pass"),
             format!("{} bytes do, so the search starts there.", scan.base),
         ));
     }

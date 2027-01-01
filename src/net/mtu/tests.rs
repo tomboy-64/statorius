@@ -296,7 +296,14 @@ async fn narrow_paths_and_small_sizes_work() {
         let messages = scan.messages();
         let more = messages.iter().find(|message| message.title == "The path may carry more").unwrap();
         assert!(more.text.contains("no more than 1000 bytes were to be tried"), "{}", more.text);
+        assert_eq!(scan.base, 1000);
+        assert_silent_about(&scan, "bytes don't pass");
     }
+    let lossy = Path { loses: Some(5), ..Path::default() };
+    let scan = lossy.scan(|request| (request.largest, request.port) = (Some(1000), None)).await;
+    let messages = scan.messages();
+    let loss = messages.iter().find(|message| message.title.contains("packet loss")).unwrap();
+    assert!(loss.text.contains("pings of 1000 bytes"), "{}", loss.text);
 }
 
 #[tokio::test]

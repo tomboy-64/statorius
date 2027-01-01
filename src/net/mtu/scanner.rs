@@ -67,8 +67,11 @@ pub struct Scanner {
 
 impl Scanner {
     pub fn new(prober: Box<dyn Prober>, state: MtuState, largest: u32) -> Self {
-        let ipv6 = state.update(|scan| scan.ipv6());
         let base = BASE_SIZE.min(largest);
+        let ipv6 = state.update(|scan| {
+            scan.base = base;
+            scan.ipv6()
+        });
         Self {
             prober,
             state,

@@ -42,6 +42,14 @@ fn scales_have_round_labels() {
 }
 
 #[test]
+fn the_scale_fits_small_sizes() {
+    let mut scan = Scan::new(form("192.0.2.1", "", "1000").request().unwrap());
+    assert_eq!(scale_ends(&scan), (1280, 1500));
+    (scan.base, scan.largest) = (1000, Some(1000));
+    assert_eq!(scale_ends(&scan), (0, 1000));
+}
+
+#[test]
 fn a_scan_is_started_shown_and_stopped() {
     let mut screen = Screen::new(test_app());
     screen.click("MTU");
