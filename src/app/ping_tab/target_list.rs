@@ -137,12 +137,7 @@ impl TargetLists {
         }
 
         self.dialog.close();
-        self.loads.push_back(ListLoad {
-            path,
-            lookups,
-            literals,
-            errors,
-        });
+        self.loads.push_back(ListLoad { path, lookups, literals, errors });
     }
 
     /// Drives an in-progress `.ips` load, one step per frame (a list opened
@@ -182,9 +177,7 @@ impl TargetLists {
                 Ok(()) => ListLookup::Running(rx),
                 // The worker is busy, the next frame tries again.
                 Err(mpsc::error::TrySendError::Full(_)) => break,
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    ListLookup::Done(Err("DNS worker unavailable".to_owned()))
-                }
+                Err(mpsc::error::TrySendError::Closed(_)) => ListLookup::Done(Err("DNS worker unavailable".to_owned())),
             };
         }
 
@@ -236,10 +229,7 @@ impl TargetLists {
                 .open(&mut still_open)
                 .show(ctx, |ui| {
                     let count = errors.len();
-                    ui.label(format!(
-                        "{count} entr{} could not be added:",
-                        if count == 1 { "y" } else { "ies" }
-                    ));
+                    ui.label(format!("{count} entr{} could not be added:", if count == 1 { "y" } else { "ies" }));
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                         for err in &errors {

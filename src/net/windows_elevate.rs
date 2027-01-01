@@ -13,10 +13,7 @@ use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, SE_ERR_ACCESSDENIED, ShellExe
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// Whether this process already runs with administrator rights.

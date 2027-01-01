@@ -5,11 +5,11 @@ use hickory_resolver::proto::rr::RecordType;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::net::dns::{DnsCommand, SharedDnsServers};
-use crate::net::dns_server::DnsServer;
 use crate::net::dns_query::{DnsAnswer, QueryOptions, QueryOutcome, ResponseFlags, TraceHop, TraceOutcome};
+use crate::net::dns_server::DnsServer;
 
-use super::widgets::enter_pressed_in;
 use super::list_files::{ListDialog, ListRequest};
+use super::widgets::enter_pressed_in;
 
 /// Record types offered in the Query panel's dropdown - the common ones a
 /// network engineer would actually reach for, not every one of the ~35
@@ -150,15 +150,9 @@ impl DnsTab {
         // row, directly above the server list itself.
         let mut add_now = false;
         ui.horizontal(|ui| {
-            let add_clicked = ui
-                .button("+")
-                .on_hover_text("Add this address to the server list below")
-                .clicked();
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.add_input)
-                    .desired_width(140.0)
-                    .hint_text("Add server IP"),
-            );
+            let add_clicked = ui.button("+").on_hover_text("Add this address to the server list below").clicked();
+            let response =
+                ui.add(egui::TextEdit::singleline(&mut self.add_input).desired_width(140.0).hint_text("Add server IP"));
             add_now = enter_pressed_in(&response) || add_clicked;
             if response.changed() {
                 self.add_error = None;
@@ -203,10 +197,7 @@ impl DnsTab {
                         ui.horizontal(|ui| {
                             ui.checkbox(selected, ip.to_string());
                             if is_manual
-                                && ui
-                                .small_button("x")
-                                .on_hover_text("Remove this manually-added server")
-                                .clicked()
+                                && ui.small_button("x").on_hover_text("Remove this manually-added server").clicked()
                             {
                                 remove_ip = Some(*ip);
                             }
@@ -347,11 +338,7 @@ impl DnsTab {
 
         ui.horizontal(|ui| {
             ui.label("Name:");
-            let hint = if self.query_type == RecordType::PTR {
-                "203.0.113.5 (or a name)"
-            } else {
-                "example.com"
-            };
+            let hint = if self.query_type == RecordType::PTR { "203.0.113.5 (or a name)" } else { "example.com" };
             // Stays enabled while busy, as it would lose the keyboard otherwise.
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.query_input)
@@ -364,13 +351,14 @@ impl DnsTab {
                 self.query_error = None;
             }
 
-            egui::ComboBox::from_id_salt("dns_query_type")
-                .selected_text(self.query_type.to_string())
-                .show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("dns_query_type").selected_text(self.query_type.to_string()).show_ui(
+                ui,
+                |ui| {
                     for ty in QUERY_TYPE_CHOICES {
                         ui.selectable_value(&mut self.query_type, *ty, ty.to_string());
                     }
-                });
+                },
+            );
 
             let query_clicked = ui.add_enabled(!busy, egui::Button::new("Query")).clicked();
             if !busy && (query_clicked || enter_pressed) {
@@ -382,29 +370,23 @@ impl DnsTab {
         });
 
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(!trace, |ui| {
-                ui.checkbox(&mut self.query_recursion_desired, "Recursion desired")
-            })
+            ui.add_enabled_ui(!trace, |ui| ui.checkbox(&mut self.query_recursion_desired, "Recursion desired"))
                 .inner
                 .on_hover_text(
                     "dig's +[no]recurse (the RD bit). Always off during +trace - each hop is asked \
                  only what it itself knows.",
                 );
-            ui.add_enabled_ui(!trace, |ui| ui.checkbox(&mut self.query_use_tcp, "TCP"))
-                .inner
-                .on_hover_text(
-                    "dig's +tcp - use TCP even if UDP would do. +trace always starts over UDP, \
+            ui.add_enabled_ui(!trace, |ui| ui.checkbox(&mut self.query_use_tcp, "TCP")).inner.on_hover_text(
+                "dig's +tcp - use TCP even if UDP would do. +trace always starts over UDP, \
                      retrying a hop over TCP itself if that server's reply comes back \
                      truncated.",
-                );
+            );
             ui.checkbox(&mut self.query_dnssec_ok, "+dnssec").on_hover_text(
                 "Sets the EDNS DO bit and shows any DNSSEC records (RRSIG/DNSKEY/...) the \
                  server includes. This only requests and displays them - it doesn't validate \
                  the signatures.",
             );
-            ui.add_enabled_ui(!trace, |ui| {
-                ui.checkbox(&mut self.query_checking_disabled, "+cdflag")
-            })
+            ui.add_enabled_ui(!trace, |ui| ui.checkbox(&mut self.query_checking_disabled, "+cdflag"))
                 .inner
                 .on_hover_text(
                     "Sets the CD bit, so an upstream validating resolver won't withhold an answer \
@@ -529,8 +511,7 @@ impl DnsTab {
                 Err(oneshot::error::TryRecvError::Empty) => {}
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.query_rx = None;
-                    self.query_error =
-                        Some("The query worker went away before answering".to_owned());
+                    self.query_error = Some("The query worker went away before answering".to_owned());
                 }
             }
         }
@@ -543,8 +524,7 @@ impl DnsTab {
                 Err(oneshot::error::TryRecvError::Empty) => {}
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.trace_rx = None;
-                    self.query_error =
-                        Some("The trace worker went away before answering".to_owned());
+                    self.query_error = Some("The trace worker went away before answering".to_owned());
                 }
             }
         }
@@ -647,18 +627,14 @@ fn format_flags(flags: &ResponseFlags) -> String {
     if flags.checking_disabled {
         parts.push("cd");
     }
-    if parts.is_empty() {
-        "-".to_owned()
-    } else {
-        parts.join(" ")
-    }
+    if parts.is_empty() { "-".to_owned() } else { parts.join(" ") }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{ActiveTab, StatoriusApp};
     use crate::app::test_support::{ListFile, Screen, test_app};
+    use crate::app::{ActiveTab, StatoriusApp};
     use std::time::Duration;
 
     #[test]
@@ -677,7 +653,8 @@ mod tests {
     }
 
     fn selected(app: &StatoriusApp) -> Vec<String> {
-        app.dns.combined_servers()
+        app.dns
+            .combined_servers()
             .into_iter()
             .filter(|ip| *app.dns.selected.get(ip).unwrap_or(&true))
             .map(|ip| ip.to_string())
@@ -744,9 +721,7 @@ mod tests {
         t.app.dns.query_type = RecordType::MX;
         t.app.dns.submit_query();
         assert_eq!(t.app.dns.query_error, None);
-        let Ok(DnsCommand::Query { name, servers, options, .. }) = t.lookups.try_recv() else {
-            panic!("no query")
-        };
+        let Ok(DnsCommand::Query { name, servers, options, .. }) = t.lookups.try_recv() else { panic!("no query") };
         assert_eq!((name.as_str(), options.record_type), ("example.com", RecordType::MX));
         assert_eq!(servers, [DnsServer::parse("192.0.2.53").unwrap()]);
     }
@@ -868,9 +843,7 @@ mod tests {
         }
         screen.click("Query");
         assert!(!screen.enabled("Query"));
-        let Ok(DnsCommand::Query { options, respond_to, .. }) = screen.lookups.try_recv() else {
-            panic!("no query")
-        };
+        let Ok(DnsCommand::Query { options, respond_to, .. }) = screen.lookups.try_recv() else { panic!("no query") };
         assert_eq!(options.record_type, RecordType::MX);
         assert!(!options.recursion_desired && options.use_tcp && options.dnssec_ok && options.checking_disabled);
         let outcome = |server: &str, result| QueryOutcome {
@@ -906,9 +879,7 @@ mod tests {
         assert!(!screen.enabled("Recursion desired") && !screen.enabled("TCP") && !screen.enabled("+cdflag"));
         screen.write(1, "example.com");
         screen.press_enter();
-        let Ok(DnsCommand::Trace { name, respond_to, .. }) = screen.lookups.try_recv() else {
-            panic!("no trace")
-        };
+        let Ok(DnsCommand::Trace { name, respond_to, .. }) = screen.lookups.try_recv() else { panic!("no trace") };
         assert_eq!(name, "example.com");
         let hop = |server: &str, label: Option<&str>, answer| TraceHop {
             server: server.parse().unwrap(),

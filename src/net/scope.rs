@@ -17,8 +17,7 @@ use std::sync::Mutex;
 pub fn needs_scope(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V6(v6) => {
-            v6.is_unicast_link_local()
-                || (v6.is_multicast() && matches!(v6.segments()[0] & 0x000f, 1 | 2))
+            v6.is_unicast_link_local() || (v6.is_multicast() && matches!(v6.segments()[0] & 0x000f, 1 | 2))
         }
         IpAddr::V4(_) => false,
     }
@@ -32,11 +31,7 @@ pub fn parse_zone(zone: &str) -> Result<u32, String> {
         return Err("no interface after '%'".to_owned());
     }
     if let Ok(index) = zone.parse::<u32>() {
-        return if index == 0 {
-            Err("interface index 0 is not a valid zone".to_owned())
-        } else {
-            Ok(index)
-        };
+        return if index == 0 { Err("interface index 0 is not a valid zone".to_owned()) } else { Ok(index) };
     }
     super::interfaces::list()
         .into_iter()
@@ -63,11 +58,7 @@ pub fn zone_name(index: u32) -> String {
 
 /// `10.0.0.1`, or `fe80::1%eth0` for a scoped address.
 pub fn format_target(ip: IpAddr, scope: u32) -> String {
-    if scope == 0 {
-        ip.to_string()
-    } else {
-        format!("{ip}%{}", zone_name(scope))
-    }
+    if scope == 0 { ip.to_string() } else { format!("{ip}%{}", zone_name(scope)) }
 }
 
 /// Parses one literal target: `ip` or `ip%zone`.
@@ -92,14 +83,14 @@ pub fn parse_literal(text: &str) -> Option<Result<(IpAddr, u32), String>> {
     };
 
     match zone {
-        None if needs_scope(ip) => Some(Err(format!(
-            "{ip} is link-local and needs an interface, e.g. {ip}%eth0 (or {ip}%<index> on Windows)"
-        ))),
+        None if needs_scope(ip) => {
+            Some(Err(format!("{ip} is link-local and needs an interface, e.g. {ip}%eth0 (or {ip}%<index> on Windows)")))
+        }
         None => Some(Ok((ip, 0))),
         Some(_) if ip.is_ipv4() => Some(Err("a zone (%...) only applies to IPv6 addresses".to_owned())),
-        Some(_) if !needs_scope(ip) => Some(Err(format!(
-            "a zone only applies to link-local addresses (fe80::/10, ff01::, ff02::), not {ip}"
-        ))),
+        Some(_) if !needs_scope(ip) => {
+            Some(Err(format!("a zone only applies to link-local addresses (fe80::/10, ff01::, ff02::), not {ip}")))
+        }
         Some(zone) => Some(parse_zone(zone).map(|scope| (ip, scope))),
     }
 }

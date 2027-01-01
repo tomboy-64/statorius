@@ -8,7 +8,7 @@ use hickory_resolver::proto::rr::RecordType;
 
 use crate::app::dns_tab::QUERY_TYPE_CHOICES;
 use crate::app::widgets::enter_pressed_in;
-use crate::net::dns_ping::{DnsPingQuery, DEFAULT_DNS_NAME, DEFAULT_DNS_PORT};
+use crate::net::dns_ping::{DEFAULT_DNS_NAME, DEFAULT_DNS_PORT, DnsPingQuery};
 use crate::net::http_ping::{self, HttpRequest};
 use crate::state::{DEFAULT_ICMP_PAYLOAD_SIZE, PingMethod, PingRequest};
 
@@ -253,13 +253,11 @@ impl PingForm {
         let mut enter = false;
         ui.horizontal(|ui| {
             ui.label("Method:");
-            egui::ComboBox::from_id_salt("ping_method_choice")
-                .selected_text(self.method.label())
-                .show_ui(ui, |ui| {
-                    for choice in PingMethodChoice::ALL {
-                        ui.selectable_value(&mut self.method, choice, choice.label());
-                    }
-                });
+            egui::ComboBox::from_id_salt("ping_method_choice").selected_text(self.method.label()).show_ui(ui, |ui| {
+                for choice in PingMethodChoice::ALL {
+                    ui.selectable_value(&mut self.method, choice, choice.label());
+                }
+            });
 
             if self.method == PingMethodChoice::Http {
                 self.ui_ssl_button(ui);
@@ -270,9 +268,7 @@ impl PingForm {
             };
 
             ui.label("Count:");
-            let field = egui::TextEdit::singleline(&mut self.count)
-                .desired_width(40.0)
-                .hint_text("\u{221e}"); // ∞
+            let field = egui::TextEdit::singleline(&mut self.count).desired_width(40.0).hint_text("\u{221e}"); // ∞
             let hover = "Stop automatically after this many attempts. Empty = unlimited.";
             enter |= enter_pressed_in(&ui.add(field).on_hover_text(hover));
 
@@ -331,36 +327,33 @@ impl PingForm {
         let mut enter = false;
         ui.horizontal(|ui| {
             ui.label("Path:");
-            enter |= enter_pressed_in(&ui.add(
-                egui::TextEdit::singleline(&mut self.http_path)
-                    .desired_width(180.0)
-                    .hint_text("/"),
-            )
-                .on_hover_text("Path to request, with an optional ?query. Empty = /"));
+            enter |= enter_pressed_in(
+                &ui.add(egui::TextEdit::singleline(&mut self.http_path).desired_width(180.0).hint_text("/"))
+                    .on_hover_text("Path to request, with an optional ?query. Empty = /"),
+            );
 
             ui.label("Host:");
             match hostname_in(&self.target) {
                 Some(mut name) => {
-                    ui.add_enabled(
-                        false,
-                        egui::TextEdit::singleline(&mut name).desired_width(180.0),
-                    )
+                    ui.add_enabled(false, egui::TextEdit::singleline(&mut name).desired_width(180.0))
                         .on_disabled_hover_text(
                             "The target is a hostname, so the server is asked for that name. To \
                              ask for another one, enter the server's IP address as target.",
                         );
                 }
                 None => {
-                    enter |= enter_pressed_in(&ui.add(
-                        egui::TextEdit::singleline(&mut self.http_host)
-                            .desired_width(180.0)
-                            .hint_text("the IP address"),
-                    )
+                    enter |= enter_pressed_in(
+                        &ui.add(
+                            egui::TextEdit::singleline(&mut self.http_host)
+                                .desired_width(180.0)
+                                .hint_text("the IP address"),
+                        )
                         .on_hover_text(
                             "Name to ask the server at this IP address for (Host header), e.g. \
                              www.example.com. Needed if it serves several sites. Empty = the IP \
                              address itself.",
-                        ));
+                        ),
+                    );
                 }
             }
         });
@@ -373,23 +366,19 @@ impl PingForm {
         ui.horizontal(|ui| {
             ui.label("Ask for:");
             let hint = if self.dns_type == RecordType::PTR { "203.0.113.5" } else { DEFAULT_DNS_NAME };
-            enter |= enter_pressed_in(&ui.add(
-                egui::TextEdit::singleline(&mut self.dns_name)
-                    .desired_width(180.0)
-                    .hint_text(hint),
-            )
-                .on_hover_text(format!(
-                    "Name to ask the target, a DNS server, for. Empty = {DEFAULT_DNS_NAME}, \
+            enter |= enter_pressed_in(
+                &ui.add(egui::TextEdit::singleline(&mut self.dns_name).desired_width(180.0).hint_text(hint))
+                    .on_hover_text(format!(
+                        "Name to ask the target, a DNS server, for. Empty = {DEFAULT_DNS_NAME}, \
                      '.' = the root zone. With type PTR also an IP address. Every response \
                      counts, also NXDOMAIN or REFUSED - only none at all is a failure."
-                )));
-            egui::ComboBox::from_id_salt("ping_dns_type")
-                .selected_text(self.dns_type.to_string())
-                .show_ui(ui, |ui| {
-                    for ty in QUERY_TYPE_CHOICES {
-                        ui.selectable_value(&mut self.dns_type, *ty, ty.to_string());
-                    }
-                });
+                    )),
+            );
+            egui::ComboBox::from_id_salt("ping_dns_type").selected_text(self.dns_type.to_string()).show_ui(ui, |ui| {
+                for ty in QUERY_TYPE_CHOICES {
+                    ui.selectable_value(&mut self.dns_type, *ty, ty.to_string());
+                }
+            });
             ui.checkbox(&mut self.dns_use_tcp, "TCP").on_hover_text(
                 "Query over TCP instead of UDP. UDP switches to TCP by itself for a truncated \
                  response.",

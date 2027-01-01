@@ -1,20 +1,20 @@
+use eframe::egui;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
-use eframe::egui;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::net::l2::L2Readiness;
 use crate::net::l2_ipc::L2DuplicateOutcome;
 use crate::net::l2_manager::{L2JobRequest, L2Status};
-use crate::net::l2_pinger::{L2PingEntry, L2Phase, L2PingerCommand, L2PingerKey, L2PingerState, L2PingMethod};
+use crate::net::l2_pinger::{L2Phase, L2PingEntry, L2PingMethod, L2PingerCommand, L2PingerKey, L2PingerState};
 
+use super::l2_mode::{L2_IS_OFF, L2Mode};
 use super::ping_tab::history_button;
 use super::widgets::{
     enter_pressed_in, render_average_indicator, render_last_indicator, render_mac_history, render_mac_indicator,
     render_since_indicator,
 };
-use super::l2_mode::{L2_IS_OFF, L2Mode};
 
 /// How long after a duplicate check that failed the next one is made.
 const CHECK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -115,14 +115,10 @@ impl L2PingTab {
                     self.check_rx = None;
                     self.validation = match outcome {
                         L2DuplicateOutcome::Clear => L2InputValidation::Clear,
-                        L2DuplicateOutcome::Duplicate { macs } => {
-                            L2InputValidation::Duplicate(macs)
-                        }
+                        L2DuplicateOutcome::Duplicate { macs } => L2InputValidation::Duplicate(macs),
                         // Inconclusive - the field itself parses fine, but we
                         // couldn't confirm it's clear, so don't claim green.
-                        L2DuplicateOutcome::Error(reason) => {
-                            L2InputValidation::Unchecked(reason, Instant::now())
-                        }
+                        L2DuplicateOutcome::Error(reason) => L2InputValidation::Unchecked(reason, Instant::now()),
                     };
                 }
                 Err(oneshot::error::TryRecvError::Empty) => return, // still checking
@@ -134,12 +130,7 @@ impl L2PingTab {
             }
         }
 
-        let key = format!(
-            "{}|{}|{}",
-            self.source_input.trim(),
-            self.vlan_input.trim(),
-            l2.status.network(),
-        );
+        let key = format!("{}|{}|{}", self.source_input.trim(), self.vlan_input.trim(), l2.status.network(),);
         let retry = matches!(&self.validation,
             L2InputValidation::Unchecked(_, at) if at.elapsed() >= CHECK_RETRY_INTERVAL);
         if key == self.validated_for && !retry {
@@ -186,28 +177,22 @@ impl L2PingTab {
     /// Adds (or restarts) a pinger in the L2 Pingers list from the add-form.
     fn submit(&mut self, l2: &L2Mode) {
         let Some(source_ip) = parse_ip(&self.source_input) else {
-            self.error = Some(
-                "Enter a valid source IP address, e.g. 192.168.1.50 or 2001:db8::50".to_owned(),
-            );
+            self.error = Some("Enter a valid source IP address, e.g. 192.168.1.50 or 2001:db8::50".to_owned());
             return;
         };
         let Some((target, prefix)) = parse_cidr(&self.target_input) else {
             self.error = Some(
-                "Enter a valid target IP address with a subnet mask, e.g. 192.168.1.5/24 or 2001:db8::1/64"
-                    .to_owned(),
+                "Enter a valid target IP address with a subnet mask, e.g. 192.168.1.5/24 or 2001:db8::1/64".to_owned(),
             );
             return;
         };
         if source_ip.is_ipv4() != target.is_ipv4() {
-            self.error = Some(
-                "Source IP and target IP must be the same address family (both IPv4 or both IPv6)"
-                    .to_owned(),
-            );
+            self.error =
+                Some("Source IP and target IP must be the same address family (both IPv4 or both IPv6)".to_owned());
             return;
         }
         if self.method == L2PingMethod::Timestamp && !source_ip.is_ipv4() {
-            self.error =
-                Some("ICMP Timestamp is IPv4-only - pick ICMP or ARP/NDP for an IPv6 pairing".to_owned());
+            self.error = Some("ICMP Timestamp is IPv4-only - pick ICMP or ARP/NDP for an IPv6 pairing".to_owned());
             return;
         }
 
@@ -237,14 +222,8 @@ impl L2PingTab {
         }
 
         self.error = None;
-        let command = L2PingerCommand::Start {
-            source_ip,
-            target,
-            prefix_len: prefix,
-            vlan,
-            timeout,
-            method: self.method,
-        };
+        let command =
+            L2PingerCommand::Start { source_ip, target, prefix_len: prefix, vlan, timeout, method: self.method };
         if let Err(e) = self.tx.try_send(command) {
             self.error = Some(format!("Failed to queue L2 pinger: {e}"));
         }
@@ -259,9 +238,7 @@ impl L2PingTab {
 
         if l2.render_notice(ui) {
             ui.separator();
-        } else if let (L2Readiness::NeedsElevation { .. }, L2Status::Standby) =
-            (&l2.readiness, l2.status.get())
-        {
+        } else if let (L2Readiness::NeedsElevation { .. }, L2Status::Standby) = (&l2.readiness, l2.status.get()) {
             ui.weak("The first L2 ping asks for administrator rights once.");
         }
 
@@ -271,39 +248,47 @@ impl L2PingTab {
         let mut fields = Vec::new();
         ui.horizontal(|ui| {
             ui.label("Source IP:");
-            fields.push(ui.add(
-                egui::TextEdit::singleline(&mut self.source_input)
-                    .id(egui::Id::new("l2_pinger_source"))
-                    .desired_width(140.0)
-                    .hint_text("192.168.1.50 or 2001:db8::50"),
-            ));
+            fields.push(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.source_input)
+                        .id(egui::Id::new("l2_pinger_source"))
+                        .desired_width(140.0)
+                        .hint_text("192.168.1.50 or 2001:db8::50"),
+                ),
+            );
             render_l2_input_indicator(ui, &self.validation);
         });
 
         ui.horizontal(|ui| {
             ui.label("VLAN:");
-            fields.push(ui.add(
-                egui::TextEdit::singleline(&mut self.vlan_input)
-                    .id(egui::Id::new("l2_pinger_vlan"))
-                    .desired_width(50.0)
-                    .hint_text("none"),
-            ));
+            fields.push(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.vlan_input)
+                        .id(egui::Id::new("l2_pinger_vlan"))
+                        .desired_width(50.0)
+                        .hint_text("none"),
+                ),
+            );
 
             ui.label("Target IP/mask:");
-            fields.push(ui.add(
-                egui::TextEdit::singleline(&mut self.target_input)
-                    .id(egui::Id::new("l2_pinger_target"))
-                    .desired_width(150.0)
-                    .hint_text("192.168.1.5/24 or 2001:db8::1/64"),
-            ));
+            fields.push(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.target_input)
+                        .id(egui::Id::new("l2_pinger_target"))
+                        .desired_width(150.0)
+                        .hint_text("192.168.1.5/24 or 2001:db8::1/64"),
+                ),
+            );
 
             ui.label("Timeout (ms):");
-            fields.push(ui.add(
-                egui::TextEdit::singleline(&mut self.timeout_input)
-                    .id(egui::Id::new("l2_pinger_timeout"))
-                    .desired_width(60.0)
-                    .hint_text(DEFAULT_TIMEOUT_MS.to_string()),
-            ));
+            fields.push(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.timeout_input)
+                        .id(egui::Id::new("l2_pinger_timeout"))
+                        .desired_width(60.0)
+                        .hint_text(DEFAULT_TIMEOUT_MS.to_string()),
+                ),
+            );
 
             let enter_pressed = fields.iter().any(enter_pressed_in);
             // An error is about what was entered when it occurred.
@@ -317,21 +302,14 @@ impl L2PingTab {
 
         ui.horizontal(|ui| {
             ui.label("Method:");
-            egui::ComboBox::from_id_salt("l2_pinger_method")
-                .selected_text(method_name(self.method))
-                .show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("l2_pinger_method").selected_text(method_name(self.method)).show_ui(
+                ui,
+                |ui| {
                     ui.selectable_value(&mut self.method, L2PingMethod::Icmp, "ICMP");
-                    ui.selectable_value(
-                        &mut self.method,
-                        L2PingMethod::ArpNdp,
-                        "ARP/NDP",
-                    );
-                    ui.selectable_value(
-                        &mut self.method,
-                        L2PingMethod::Timestamp,
-                        "Timestamp",
-                    );
-                });
+                    ui.selectable_value(&mut self.method, L2PingMethod::ArpNdp, "ARP/NDP");
+                    ui.selectable_value(&mut self.method, L2PingMethod::Timestamp, "Timestamp");
+                },
+            );
             ui.weak(match self.method {
                 L2PingMethod::Icmp => "Full ICMP echo request/reply.",
                 L2PingMethod::ArpNdp => {
@@ -373,44 +351,34 @@ impl L2PingTab {
         let entries = self.state.snapshot();
         let mut resumed = None;
         egui::ScrollArea::both().id_salt("l2_pinger_scroll").auto_shrink(false).show(ui, |ui| {
-            egui::Grid::new("l2_pinger_grid")
-                .num_columns(10)
-                .striped(true)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    ui.strong("Source");
-                    ui.strong("Target");
-                    ui.strong("VLAN");
-                    ui.strong("Method");
-                    ui.strong("MAC");
-                    ui.strong("Round");
-                    ui.strong("Last");
-                    ui.strong("Since");
-                    ui.strong(format!("Avg ({})", crate::state::HISTORY_LEN));
-                    ui.strong("");
-                    ui.end_row();
+            egui::Grid::new("l2_pinger_grid").num_columns(10).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.strong("Source");
+                ui.strong("Target");
+                ui.strong("VLAN");
+                ui.strong("Method");
+                ui.strong("MAC");
+                ui.strong("Round");
+                ui.strong("Last");
+                ui.strong("Since");
+                ui.strong(format!("Avg ({})", crate::state::HISTORY_LEN));
+                ui.strong("");
+                ui.end_row();
 
-                    for entry in &entries {
-                        ui.label(entry.source_ip.to_string());
-                        ui.label(format!("{}/{}", entry.target, entry.prefix_len));
-                        ui.label(
-                            entry
-                                .vlan
-                                .map(|v| v.to_string())
-                                .unwrap_or_else(|| "-".to_owned()),
-                        );
-                        ui.label(method_name(entry.method));
-                        render_mac_indicator(ui, &entry.neighbors);
-                        render_l2_phase_indicator(ui, entry);
-                        render_last_indicator(ui, &entry.last_result);
-                        render_since_indicator(ui, &entry.last_updated, entry.started_at);
-                        render_average_indicator(ui, &entry.history);
-                        let history_open = &mut self.history_open;
-                        resumed =
-                            render_l2_pinger_controls(ui, entry, &self.tx, history_open).or(resumed.take());
-                        ui.end_row();
-                    }
-                });
+                for entry in &entries {
+                    ui.label(entry.source_ip.to_string());
+                    ui.label(format!("{}/{}", entry.target, entry.prefix_len));
+                    ui.label(entry.vlan.map(|v| v.to_string()).unwrap_or_else(|| "-".to_owned()));
+                    ui.label(method_name(entry.method));
+                    render_mac_indicator(ui, &entry.neighbors);
+                    render_l2_phase_indicator(ui, entry);
+                    render_last_indicator(ui, &entry.last_result);
+                    render_since_indicator(ui, &entry.last_updated, entry.started_at);
+                    render_average_indicator(ui, &entry.history);
+                    let history_open = &mut self.history_open;
+                    resumed = render_l2_pinger_controls(ui, entry, &self.tx, history_open).or(resumed.take());
+                    ui.end_row();
+                }
+            });
         });
         if let Some(command) = resumed {
             self.error = l2.request().err();
@@ -499,31 +467,27 @@ fn parse_vlan(s: &str) -> Result<Option<u16>, String> {
 /// (invalid) / yellow (checking, or couldn't) / red (duplicate) / green (clear).
 fn render_l2_input_indicator(ui: &mut egui::Ui, validation: &L2InputValidation) {
     let (color, hover_text) = match validation {
-        L2InputValidation::Invalid => (
-            egui::Color32::BLACK,
-            "Not a valid IPv4/IPv6 address (e.g. 192.168.1.50 or 2001:db8::50)".to_owned(),
-        ),
+        L2InputValidation::Invalid => {
+            (egui::Color32::BLACK, "Not a valid IPv4/IPv6 address (e.g. 192.168.1.50 or 2001:db8::50)".to_owned())
+        }
         L2InputValidation::InvalidVlan(reason) => (egui::Color32::BLACK, reason.clone()),
         L2InputValidation::NotChecked => (
             egui::Color32::from_gray(120),
             "Valid. Whether it is already in use is checked once the first L2 ping has started L2 mode.".to_owned(),
         ),
-        L2InputValidation::Checking => (
-            egui::Color32::from_rgb(210, 180, 20),
-            "Checking whether this IP is already in use...".to_owned(),
-        ),
+        L2InputValidation::Checking => {
+            (egui::Color32::from_rgb(210, 180, 20), "Checking whether this IP is already in use...".to_owned())
+        }
         L2InputValidation::Unchecked(reason, _) => (
             egui::Color32::from_rgb(210, 180, 20),
             format!("Couldn't check whether this IP is already in use: {reason}. Trying again shortly."),
         ),
-        L2InputValidation::Duplicate(macs) => (
-            egui::Color32::from_rgb(210, 60, 60),
-            format!("Duplicate IP! Already answered by: {}", macs.join(", ")),
-        ),
-        L2InputValidation::Clear => (
-            egui::Color32::from_rgb(60, 170, 60),
-            "Valid, and not currently in use.".to_owned(),
-        ),
+        L2InputValidation::Duplicate(macs) => {
+            (egui::Color32::from_rgb(210, 60, 60), format!("Duplicate IP! Already answered by: {}", macs.join(", ")))
+        }
+        L2InputValidation::Clear => {
+            (egui::Color32::from_rgb(60, 170, 60), "Valid, and not currently in use.".to_owned())
+        }
     };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 6.0, color);
@@ -547,37 +511,21 @@ fn phase_light(entry: &L2PingEntry) -> (egui::Color32, String) {
     }
     let duplicate_macs = &entry.duplicate_macs;
     match entry.phase {
-        L2Phase::Idle => (
-            egui::Color32::from_gray(90),
-            "Idle - waiting for the next round.".to_owned(),
-        ),
-        L2Phase::CheckingDuplicate => (
-            egui::Color32::from_rgb(210, 180, 20),
-            "Checking the source IP for duplicates...".to_owned(),
-        ),
+        L2Phase::Idle => (egui::Color32::from_gray(90), "Idle - waiting for the next round.".to_owned()),
+        L2Phase::CheckingDuplicate => {
+            (egui::Color32::from_rgb(210, 180, 20), "Checking the source IP for duplicates...".to_owned())
+        }
         L2Phase::Duplicate => (
             egui::Color32::from_rgb(210, 60, 60),
             if duplicate_macs.is_empty() {
                 "Duplicate source IP detected.".to_owned()
             } else {
-                format!(
-                    "Duplicate source IP detected - MACs seen: {}",
-                    duplicate_macs.join(", ")
-                )
+                format!("Duplicate source IP detected - MACs seen: {}", duplicate_macs.join(", "))
             },
         ),
-        L2Phase::InFlight => (
-            egui::Color32::from_rgb(20, 160, 170),
-            "Ping in flight...".to_owned(),
-        ),
-        L2Phase::Success => (
-            egui::Color32::from_rgb(60, 170, 60),
-            "Response arrived.".to_owned(),
-        ),
-        L2Phase::Failed => (
-            egui::Color32::from_rgb(210, 60, 60),
-            "No response (or an error) this round.".to_owned(),
-        ),
+        L2Phase::InFlight => (egui::Color32::from_rgb(20, 160, 170), "Ping in flight...".to_owned()),
+        L2Phase::Success => (egui::Color32::from_rgb(60, 170, 60), "Response arrived.".to_owned()),
+        L2Phase::Failed => (egui::Color32::from_rgb(210, 60, 60), "No response (or an error) this round.".to_owned()),
     }
 }
 
@@ -594,11 +542,7 @@ fn render_l2_pinger_controls(
     let key = entry.key();
     ui.horizontal(|ui| {
         let toggle_symbol = if entry.running { "\u{23f9}" } else { "\u{25b6}" };
-        let toggle_hover = if entry.running {
-            "Stop pinging this target"
-        } else {
-            "Resume pinging this target"
-        };
+        let toggle_hover = if entry.running { "Stop pinging this target" } else { "Resume pinging this target" };
         if ui.small_button(toggle_symbol).on_hover_text(toggle_hover).clicked() {
             if entry.running {
                 let _ = tx.try_send(L2PingerCommand::Stop(key));
@@ -614,11 +558,7 @@ fn render_l2_pinger_controls(
             }
         }
 
-        if ui
-            .small_button("X")
-            .on_hover_text("Delete this pinger")
-            .clicked()
-        {
+        if ui.small_button("X").on_hover_text("Delete this pinger").clicked() {
             let _ = tx.try_send(L2PingerCommand::Delete(key));
         }
 
@@ -652,8 +592,8 @@ fn parse_timeout(s: &str) -> Result<Duration, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{ActiveTab, StatoriusApp};
     use crate::app::test_support::{Screen, test_app};
+    use crate::app::{ActiveTab, StatoriusApp};
     use crate::net::l2_ipc::{L2DuplicateOutcome, L2Neighbor};
     use crate::state::PingResult;
 
@@ -697,8 +637,7 @@ mod tests {
     #[test]
     fn a_stopped_pinger_has_no_round_going_on() {
         let t = test_app();
-        let key: L2PingerKey =
-            ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap(), None, L2PingMethod::Icmp);
+        let key: L2PingerKey = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap(), None, L2PingMethod::Icmp);
         let state = &t.app.l2_ping.state;
         state.ensure_target(key.0, key.1, 24, key.2, Duration::from_secs(1), key.3);
         state.set_phase(key, L2Phase::CheckingDuplicate);
@@ -902,8 +841,7 @@ mod tests {
     #[test]
     fn another_mac_address_stands_out_and_the_earlier_ones_are_listed() {
         let mut screen = l2_tab();
-        let key: L2PingerKey =
-            ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap(), Some(12), L2PingMethod::Icmp);
+        let key: L2PingerKey = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap(), Some(12), L2PingMethod::Icmp);
         let state = screen.app.l2_ping.state.clone();
         state.ensure_target(key.0, key.1, 24, key.2, Duration::from_secs(1), key.3);
         let record = |mac: &str, gateway: Option<&str>| {

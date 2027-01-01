@@ -82,12 +82,8 @@ impl PingBackend for IcmpSocketBackend {
         let payload = vec![0u8; self.payload_size];
         let answer = match &self.client {
             #[cfg(target_os = "linux")]
-            IcmpClient::Unprivileged(socket) => {
-                socket.ping(target, self.scope, &payload, ICMP_TIMEOUT).await
-            }
-            IcmpClient::Raw(socket) => {
-                socket.ping(target, self.scope, self.ident, seq, &payload, ICMP_TIMEOUT).await
-            }
+            IcmpClient::Unprivileged(socket) => socket.ping(target, self.scope, &payload, ICMP_TIMEOUT).await,
+            IcmpClient::Raw(socket) => socket.ping(target, self.scope, self.ident, seq, &payload, ICMP_TIMEOUT).await,
         };
         match answer {
             Ok(Some((Answer::Reply, rtt))) => PingResult::Success(rtt),
@@ -182,14 +178,10 @@ fn icmp_failure(e: &std::io::Error) -> PingResult {
 /// What a failed TCP connection attempt to `port` says about the target.
 pub(super) fn connect_failure(e: std::io::Error, port: u16) -> PingResult {
     match e.kind() {
-        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset => {
-            PingResult::Rejected {
-                short: "refused (RST)".to_owned(),
-                detail: format!(
-                    "TCP RST in reply to the SYN: host is up, port {port} is closed ({e})"
-                ),
-            }
-        }
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset => PingResult::Rejected {
+            short: "refused (RST)".to_owned(),
+            detail: format!("TCP RST in reply to the SYN: host is up, port {port} is closed ({e})"),
+        },
         _ => match classify_unreachable(&e) {
             Some((short, detail)) => PingResult::Rejected { short, detail },
             None => PingResult::Error(e.to_string()),
@@ -231,11 +223,7 @@ impl TcpConnectBackend {
 impl PingBackend for TcpConnectBackend {
     async fn ping_once(&mut self, target: IpAddr, _seq: u16) -> PingResult {
         let addr = socket_addr(target, self.port, self.scope);
-        let socket = match if target.is_ipv4() {
-            TcpSocket::new_v4()
-        } else {
-            TcpSocket::new_v6()
-        } {
+        let socket = match if target.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() } {
             Ok(s) => s,
             Err(e) => return PingResult::Error(format!("socket create failed: {e}")),
         };
@@ -279,15 +267,10 @@ impl UdpProbeBackend {
 /// so both count as the explicit "port unreachable"; other unreachable
 /// codes map via `classify_unreachable`; anything else is a local error.
 pub(super) fn udp_failure(e: std::io::Error, port: u16) -> PingResult {
-    if matches!(
-        e.kind(),
-        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-    ) {
+    if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset) {
         return PingResult::Rejected {
             short: "port unreachable".to_owned(),
-            detail: format!(
-                "ICMP port unreachable for UDP/{port}: host is up, nothing listens there ({e})"
-            ),
+            detail: format!("ICMP port unreachable for UDP/{port}: host is up, nothing listens there ({e})"),
         };
     }
     match classify_unreachable(&e) {
@@ -347,7 +330,10 @@ mod tests {
     fn without_a_route_every_method_says_so() {
         let error = || std::io::Error::from(std::io::ErrorKind::NetworkUnreachable);
         for result in [icmp_failure(&error()), connect_failure(error(), 80), udp_failure(error(), 53)] {
-            assert!(matches!(&result, PingResult::Rejected { short, .. } if short == "network unreachable"), "{result:?}");
+            assert!(
+                matches!(&result, PingResult::Rejected { short, .. } if short == "network unreachable"),
+                "{result:?}"
+            );
         }
         let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         assert!(matches!(icmp_failure(&other), PingResult::Error(_)));
@@ -415,13 +401,8 @@ mod tests {
     #[tokio::test]
     async fn tcp_unroutable_times_out_or_is_rejected() {
         // TEST-NET-1: sandbox may drop (Timeout) or answer unreachable.
-        let r = TcpConnectBackend::new(80, 0)
-            .ping_once(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 0)
-            .await;
-        assert!(
-            matches!(r, PingResult::Timeout | PingResult::Rejected { .. } | PingResult::Error(_)),
-            "{r:?}"
-        );
+        let r = TcpConnectBackend::new(80, 0).ping_once(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 0).await;
+        assert!(matches!(r, PingResult::Timeout | PingResult::Rejected { .. } | PingResult::Error(_)), "{r:?}");
     }
 
     #[test]

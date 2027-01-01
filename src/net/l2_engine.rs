@@ -32,16 +32,15 @@ use pnet_base::MacAddr;
 use tokio::sync::{mpsc, oneshot};
 
 use super::gateway;
-use super::l2_ipc::{L2DuplicateOutcome, L2Neighbor, L2Ping, L2PingMethod, L2PingOutcome};
 use super::l2_frame::{
-    self, build_arp_probe, build_arp_reply, build_arp_request, build_ethernet_frame,
-    build_icmp_echo_request, build_icmp_timestamp_request, build_icmpv6_echo_request,
-    build_ipv4_packet, build_ipv6_packet, build_neighbor_advertisement, build_neighbor_solicitation,
-    multicast_mac_for_ipv6, parse_arp_reply, parse_arp_request, parse_icmp_echo_reply,
-    parse_icmp_timestamp_reply, parse_icmpv6_echo_reply, parse_ipv4, parse_ipv6, parse_link,
-    parse_neighbor_advertisement, parse_neighbor_solicitation, solicited_node_multicast,
-    InterfaceContext, BROADCAST_MAC,
+    self, BROADCAST_MAC, InterfaceContext, build_arp_probe, build_arp_reply, build_arp_request, build_ethernet_frame,
+    build_icmp_echo_request, build_icmp_timestamp_request, build_icmpv6_echo_request, build_ipv4_packet,
+    build_ipv6_packet, build_neighbor_advertisement, build_neighbor_solicitation, multicast_mac_for_ipv6,
+    parse_arp_reply, parse_arp_request, parse_icmp_echo_reply, parse_icmp_timestamp_reply, parse_icmpv6_echo_reply,
+    parse_ipv4, parse_ipv6, parse_link, parse_neighbor_advertisement, parse_neighbor_solicitation,
+    solicited_node_multicast,
 };
+use super::l2_ipc::{L2DuplicateOutcome, L2Neighbor, L2Ping, L2PingMethod, L2PingOutcome};
 
 /// One outstanding piece of work for the engine. Each variant carries its
 /// own `oneshot` reply channel, so callers just `await` their own result
@@ -52,7 +51,10 @@ use super::l2_frame::{
 /// `l2_manager`/`l2_pinger` - address-family-agnostic; only this file
 /// actually branches on which family it is.
 pub enum L2Job {
-    Ping { ping: L2Ping, respond_to: oneshot::Sender<L2PingOutcome> },
+    Ping {
+        ping: L2Ping,
+        respond_to: oneshot::Sender<L2PingOutcome>,
+    },
     /// Check whether `candidate` (an address the user is considering using
     /// as a source) is already claimed by someone else on the network.
     CheckDuplicate {
@@ -65,7 +67,10 @@ pub enum L2Job {
     NetworkChanged(InterfaceContext),
     /// Work on this interface from now on: another one, or the same after it
     /// was gone. The capture that is open is of no use then.
-    Reopen { ctx: InterfaceContext, respond_to: oneshot::Sender<Result<(), String>> },
+    Reopen {
+        ctx: InterfaceContext,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 /// (VLAN, IP) -> MAC, so a continuously-pinged target doesn't need a fresh
@@ -143,9 +148,7 @@ pub const OPEN_FAILED: &str = "failed to open";
 /// doing anything else downstream (dispatching jobs, starting the DHCP
 /// sniffer's own handle on the same interface). Call once, from the helper
 /// process's startup.
-pub fn spawn_engine(
-    ctx: InterfaceContext,
-) -> (mpsc::UnboundedSender<L2Job>, oneshot::Receiver<Result<(), String>>) {
+pub fn spawn_engine(ctx: InterfaceContext) -> (mpsc::UnboundedSender<L2Job>, oneshot::Receiver<Result<(), String>>) {
     let (tx, rx) = mpsc::unbounded_channel::<L2Job>();
     let (ready_tx, ready_rx) = oneshot::channel();
     tokio::task::spawn_blocking(move || engine_loop(ctx, rx, ready_tx));
@@ -188,12 +191,7 @@ fn engine_loop(
                 };
                 let _ = respond_to.send(outcome);
             }
-            L2Job::CheckDuplicate {
-                candidate,
-                vlan,
-                timeout,
-                respond_to,
-            } => {
+            L2Job::CheckDuplicate { candidate, vlan, timeout, respond_to } => {
                 let outcome = do_duplicate_check(&mut cap, &ctx, candidate, vlan, timeout);
                 let _ = respond_to.send(outcome);
             }
@@ -379,20 +377,16 @@ fn default_interface(devices: &[crate::pcap::Device]) -> Option<String> {
 /// send/wait loop for reads.
 ///
 /// See `device_of` for how the interface is found.
-pub(crate) fn open_capture(ctx: &InterfaceContext) -> Result<crate::pcap::Capture<crate::pcap::Active>, crate::pcap::Error> {
-    let device = device_of(&ctx.name, ctx.ipv4, crate::pcap::Device::list()?)
-        .ok_or_else(|| {
-            crate::pcap::Error::Failed(format!(
-                "no pcap device found matching interface '{}' (name or address {})",
-                ctx.name, ctx.ipv4
-            ))
-        })?;
-    crate::pcap::Capture::from_device(device)?
-        .promisc(true)
-        .snaplen(65535)
-        .immediate_mode(true)
-        .timeout(100)
-        .open()
+pub(crate) fn open_capture(
+    ctx: &InterfaceContext,
+) -> Result<crate::pcap::Capture<crate::pcap::Active>, crate::pcap::Error> {
+    let device = device_of(&ctx.name, ctx.ipv4, crate::pcap::Device::list()?).ok_or_else(|| {
+        crate::pcap::Error::Failed(format!(
+            "no pcap device found matching interface '{}' (name or address {})",
+            ctx.name, ctx.ipv4
+        ))
+    })?;
+    crate::pcap::Capture::from_device(device)?.promisc(true).snaplen(65535).immediate_mode(true).timeout(100).open()
 }
 
 /// The capture device of the interface. By name first: on Linux and macOS,
@@ -410,13 +404,10 @@ fn is_device_of(device: &crate::pcap::Device, name: &str) -> bool {
 }
 
 fn device_of(name: &str, ipv4: Ipv4Addr, mut devices: Vec<crate::pcap::Device>) -> Option<crate::pcap::Device> {
-    let position = devices
-        .iter()
-        .position(|d| is_device_of(d, name))
-        .or_else(|| {
-            let has_address = |d: &crate::pcap::Device| d.addresses.iter().any(|a| a.addr == IpAddr::V4(ipv4));
-            devices.iter().position(has_address)
-        })?;
+    let position = devices.iter().position(|d| is_device_of(d, name)).or_else(|| {
+        let has_address = |d: &crate::pcap::Device| d.addresses.iter().any(|a| a.addr == IpAddr::V4(ipv4));
+        devices.iter().position(has_address)
+    })?;
     Some(devices.swap_remove(position))
 }
 
@@ -643,9 +634,7 @@ fn do_ping(
         (IpAddr::V6(src), IpAddr::V6(dst)) => {
             do_ping_v6(cap, ctx, neighbor_cache, src, dst, prefix_len, vlan, identifier, timeout)
         }
-        _ => L2PingOutcome::Error(
-            "Source IP and target IP must be the same address family".to_owned(),
-        ),
+        _ => L2PingOutcome::Error("Source IP and target IP must be the same address family".to_owned()),
     }
 }
 
@@ -718,15 +707,8 @@ fn do_ping_v4(
                         parse_arp_request(&packet.data[link.payload_offset..])
                         && asking_about == source_ip
                     {
-                        let reply_payload =
-                            build_arp_reply(ctx.mac, source_ip, req_mac, req_ip);
-                        let reply_frame = build_ethernet_frame(
-                            req_mac,
-                            ctx.mac,
-                            vlan,
-                            0x0806,
-                            &reply_payload,
-                        );
+                        let reply_payload = build_arp_reply(ctx.mac, source_ip, req_mac, req_ip);
+                        let reply_frame = build_ethernet_frame(req_mac, ctx.mac, vlan, 0x0806, &reply_payload);
                         let _ = cap.sendpacket(reply_frame);
                     }
                     continue;
@@ -821,8 +803,7 @@ fn do_ping_v6(
                     if solicited == source_ip
                         && let Some(requester_mac) = requester_mac
                     {
-                        let na_payload =
-                            build_neighbor_advertisement(ctx.mac, source_ip, ip.source);
+                        let na_payload = build_neighbor_advertisement(ctx.mac, source_ip, ip.source);
                         let na_packet = build_ipv6_packet(
                             source_ip,
                             ip.source,
@@ -830,18 +811,12 @@ fn do_ping_v6(
                             l2_frame::ndp_hop_limit(),
                             &na_payload,
                         );
-                        let na_frame = build_ethernet_frame(
-                            requester_mac,
-                            ctx.mac,
-                            vlan,
-                            0x86DD,
-                            &na_packet,
-                        );
+                        let na_frame = build_ethernet_frame(requester_mac, ctx.mac, vlan, 0x86DD, &na_packet);
                         let _ = cap.sendpacket(na_frame);
                     }
-                        // No Source Link-Layer Address option means we have
-                        // no MAC to send our answer to - nothing we can do
-                        // for this particular solicitation.
+                    // No Source Link-Layer Address option means we have
+                    // no MAC to send our answer to - nothing we can do
+                    // for this particular solicitation.
                     continue;
                 }
 
@@ -1097,10 +1072,7 @@ pub(super) mod veth_tests {
     const OLD_DEVICE: MacAddr = MacAddr(2, 0, 0, 0, 9, 9);
 
     pub fn ip(args: &str) -> bool {
-        Command::new("ip")
-            .args(args.split_whitespace())
-            .output()
-            .is_ok_and(|output| output.status.success())
+        Command::new("ip").args(args.split_whitespace()).output().is_ok_and(|output| output.status.success())
     }
 
     /// The first three octets of a network of this test alone, also among test
@@ -1122,8 +1094,7 @@ pub(super) mod veth_tests {
         /// answers; without, it is left to the test.
         pub fn new(id: &str, near_ipv4: &str, far_ipv4: Option<&str>) -> Option<Self> {
             let pid = std::process::id();
-            let mut cable =
-                Self { near: format!("sn{id}{pid}"), far: format!("sf{id}{pid}"), namespace: None };
+            let mut cable = Self { near: format!("sn{id}{pid}"), far: format!("sf{id}{pid}"), namespace: None };
             let (near, far) = (cable.near.clone(), cable.far.clone());
             // Fixed MAC addresses, as udev may replace random ones a moment later.
             // Different for each cable: one of this computer's own is no other
@@ -1258,16 +1229,12 @@ pub(super) mod veth_tests {
         }
         ignore(0);
 
-        let L2DuplicateOutcome::Duplicate { macs } = do_duplicate_check(&mut cap, &ctx, host, None, TIMEOUT)
-        else {
+        let L2DuplicateOutcome::Duplicate { macs } = do_duplicate_check(&mut cap, &ctx, host, None, TIMEOUT) else {
             panic!("the host's address was reported as free")
         };
         assert_eq!(macs, ["02:00:00:00:03:01"]);
         let started = Instant::now();
-        assert!(matches!(
-            do_duplicate_check(&mut cap, &ctx, free, None, TIMEOUT),
-            L2DuplicateOutcome::Clear
-        ));
+        assert!(matches!(do_duplicate_check(&mut cap, &ctx, free, None, TIMEOUT), L2DuplicateOutcome::Clear));
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
@@ -1656,13 +1623,8 @@ pub(super) mod veth_tests {
         let Some(cable) = Cable::new("c", &format!("{near_ipv4}/24"), None) else { return };
         let mut ctx = cable.context(&near_ipv4);
         let far = Device::list().unwrap().into_iter().find(|d| d.name == cable.far).unwrap();
-        let far_cap = Capture::from_device(far)
-            .unwrap()
-            .promisc(true)
-            .immediate_mode(true)
-            .timeout(100)
-            .open()
-            .unwrap();
+        let far_cap =
+            Capture::from_device(far).unwrap().promisc(true).immediate_mode(true).timeout(100).open().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let far_mac = MacAddr::new(2, 0, 0, 0, 8, 8); // none of this computer's
         let far_stop = stop.clone();
@@ -1686,10 +1648,7 @@ pub(super) mod veth_tests {
                 L2DuplicateOutcome::Duplicate { macs } => assert_eq!(macs, [far_mac.to_string()]),
                 other => panic!("{vlan:?}: {other:?}"),
             }
-            assert!(matches!(
-                do_duplicate_check(&mut cap, &ctx, free, vlan, TIMEOUT),
-                L2DuplicateOutcome::Clear
-            ));
+            assert!(matches!(do_duplicate_check(&mut cap, &ctx, free, vlan, TIMEOUT), L2DuplicateOutcome::Clear));
         }
         let (link_local_us, far_away) = (addr("fe80::1"), addr(BEHIND_ROUTER));
         let ping = do_ping(&mut cap, &ctx, &mut cache, link_local_us, link_local_host, 64, None, 5, TIMEOUT);

@@ -16,18 +16,15 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use pnet_base::MacAddr;
-use pnet_packet::arp::{ArpHardwareTypes, ArpOperations, ArpPacket, MutableArpPacket};
-use pnet_packet::icmp::{
-    echo_reply, echo_request, IcmpCode, IcmpPacket, IcmpTypes, MutableIcmpPacket,
-};
 use pnet_packet::Packet;
+use pnet_packet::arp::{ArpHardwareTypes, ArpOperations, ArpPacket, MutableArpPacket};
+use pnet_packet::icmp::{IcmpCode, IcmpPacket, IcmpTypes, MutableIcmpPacket, echo_reply, echo_request};
 use pnet_packet::icmpv6::ndp::{
-    MutableNeighborAdvertPacket, MutableNeighborSolicitPacket, NdpOptionTypes,
-    NeighborAdvertPacket, NeighborSolicitPacket,
+    MutableNeighborAdvertPacket, MutableNeighborSolicitPacket, NdpOptionTypes, NeighborAdvertPacket,
+    NeighborSolicitPacket,
 };
 use pnet_packet::icmpv6::{
-    echo_reply as icmpv6_echo_reply, echo_request as icmpv6_echo_request, Icmpv6Packet,
-    Icmpv6Types,
+    Icmpv6Packet, Icmpv6Types, echo_reply as icmpv6_echo_reply, echo_request as icmpv6_echo_request,
 };
 use pnet_packet::ip::IpNextHeaderProtocols;
 use pnet_packet::ipv4::{Ipv4Packet, MutableIpv4Packet};
@@ -122,8 +119,7 @@ pub fn same_network_v6((ours, prefix_len): (Ipv6Addr, u8), other: Ipv6Addr) -> b
 /// interface do we actually send raw frames on" comes down to: always the
 /// default one, never a user-selected interface.
 pub fn resolve_default_interface() -> Result<InterfaceContext, String> {
-    let iface = interfaces::default()
-        .map_err(|e| format!("Could not determine the default network interface: {e}"))?;
+    let iface = interfaces::default().map_err(|e| format!("Could not determine the default network interface: {e}"))?;
     context_of(iface)
 }
 
@@ -140,24 +136,11 @@ pub fn own_macs() -> Vec<MacAddr> {
 }
 
 fn context_of(iface: netdev::Interface) -> Result<InterfaceContext, String> {
-    let mac_bytes = iface
-        .mac_addr
-        .as_ref()
-        .ok_or_else(|| "The network interface has no MAC address".to_owned())?
-        .octets();
-    let mac = MacAddr::new(
-        mac_bytes[0],
-        mac_bytes[1],
-        mac_bytes[2],
-        mac_bytes[3],
-        mac_bytes[4],
-        mac_bytes[5],
-    );
+    let mac_bytes =
+        iface.mac_addr.as_ref().ok_or_else(|| "The network interface has no MAC address".to_owned())?.octets();
+    let mac = MacAddr::new(mac_bytes[0], mac_bytes[1], mac_bytes[2], mac_bytes[3], mac_bytes[4], mac_bytes[5]);
 
-    let ipv4_net = iface
-        .ipv4
-        .first()
-        .ok_or_else(|| "The network interface has no IPv4 address".to_owned())?;
+    let ipv4_net = iface.ipv4.first().ok_or_else(|| "The network interface has no IPv4 address".to_owned())?;
 
     // IPv6 is best-effort: absence just means V6 pings will fail cleanly
     // later, not that the whole interface resolution fails.
@@ -198,11 +181,7 @@ pub fn build_ethernet_frame(
             .expect("ethernet header buffer is exactly the right size");
         eth.set_destination(dst_mac);
         eth.set_source(src_mac);
-        eth.set_ethertype(EtherType::new(if vlan.is_some() {
-            ETHERTYPE_VLAN
-        } else {
-            inner_ethertype
-        }));
+        eth.set_ethertype(EtherType::new(if vlan.is_some() { ETHERTYPE_VLAN } else { inner_ethertype }));
     }
 
     let mut offset = ETH_HEADER_LEN;
@@ -255,12 +234,7 @@ pub fn parse_link(frame: &[u8]) -> Option<ParsedLink> {
             payload_offset: ETH_HEADER_LEN + VLAN_TAG_LEN,
         })
     } else {
-        Some(ParsedLink {
-            source,
-            vlan: None,
-            ethertype,
-            payload_offset: ETH_HEADER_LEN,
-        })
+        Some(ParsedLink { source, vlan: None, ethertype, payload_offset: ETH_HEADER_LEN })
     }
 }
 
@@ -366,11 +340,7 @@ pub fn parse_arp_request(payload: &[u8]) -> Option<(Ipv4Addr, MacAddr, Ipv4Addr)
     if arp.get_operation() != ArpOperations::Request {
         return None;
     }
-    Some((
-        arp.get_sender_proto_addr(),
-        arp.get_sender_hw_addr(),
-        arp.get_target_proto_addr(),
-    ))
+    Some((arp.get_sender_proto_addr(), arp.get_sender_hw_addr(), arp.get_target_proto_addr()))
 }
 
 // ---------------------------------------------------------------------
@@ -383,11 +353,7 @@ pub fn parse_arp_request(payload: &[u8]) -> Option<(Ipv4Addr, MacAddr, Ipv4Addr)
 /// `ff02::1:ffXX:XXXX`, where the low 24 bits come from `target` itself.
 pub fn solicited_node_multicast(target: Ipv6Addr) -> Ipv6Addr {
     let o = target.octets();
-    Ipv6Addr::new(
-        0xff02, 0, 0, 0, 0, 0x0001,
-        0xff00 | (o[13] as u16),
-        ((o[14] as u16) << 8) | (o[15] as u16),
-    )
+    Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0x0001, 0xff00 | (o[13] as u16), ((o[14] as u16) << 8) | (o[15] as u16))
 }
 
 /// The Ethernet multicast MAC an IPv6 multicast address maps onto (RFC
@@ -409,8 +375,7 @@ pub fn build_neighbor_solicitation(src_mac: MacAddr, src_ip: Ipv6Addr, target_ip
     let total_len = NDP_FIXED_LEN + if with_lladdr { NDP_LLADDR_OPTION_LEN } else { 0 };
     let mut buf = vec![0u8; total_len];
     {
-        let mut ns = MutableNeighborSolicitPacket::new(&mut buf)
-            .expect("neighbor solicitation buffer sized correctly");
+        let mut ns = MutableNeighborSolicitPacket::new(&mut buf).expect("neighbor solicitation buffer sized correctly");
         ns.set_icmpv6_type(Icmpv6Types::NeighborSolicit);
         ns.set_icmpv6_code(pnet_packet::icmpv6::ndp::Icmpv6Codes::NoCode);
         ns.set_reserved(0);
@@ -425,8 +390,7 @@ pub fn build_neighbor_solicitation(src_mac: MacAddr, src_ip: Ipv6Addr, target_ip
         &src_ip,
         &solicited_node_multicast(target_ip),
     );
-    let mut ns =
-        MutableNeighborSolicitPacket::new(&mut buf).expect("neighbor solicitation buffer sized correctly");
+    let mut ns = MutableNeighborSolicitPacket::new(&mut buf).expect("neighbor solicitation buffer sized correctly");
     ns.set_checksum(checksum);
     buf
 }
@@ -441,10 +405,7 @@ pub fn parse_neighbor_advertisement(l4_payload: &[u8]) -> Option<(Ipv6Addr, Opti
         return None;
     }
     let target_addr = na.get_target_addr();
-    let mac = read_lladdr_option(
-        &l4_payload[NDP_FIXED_LEN.min(l4_payload.len())..],
-        NdpOptionTypes::TargetLLAddr,
-    );
+    let mac = read_lladdr_option(&l4_payload[NDP_FIXED_LEN.min(l4_payload.len())..], NdpOptionTypes::TargetLLAddr);
     Some((target_addr, mac))
 }
 
@@ -459,10 +420,7 @@ pub fn parse_neighbor_solicitation(l4_payload: &[u8]) -> Option<(Ipv6Addr, Optio
         return None;
     }
     let target_addr = ns.get_target_addr();
-    let mac = read_lladdr_option(
-        &l4_payload[NDP_FIXED_LEN.min(l4_payload.len())..],
-        NdpOptionTypes::SourceLLAddr,
-    );
+    let mac = read_lladdr_option(&l4_payload[NDP_FIXED_LEN.min(l4_payload.len())..], NdpOptionTypes::SourceLLAddr);
     Some((target_addr, mac))
 }
 
@@ -473,16 +431,11 @@ pub fn parse_neighbor_solicitation(l4_payload: &[u8]) -> Option<(Ipv6Addr, Optio
 /// for IPv4: without proxy-answering this, a spoofed `source_ip` that isn't
 /// otherwise claimed has nobody to resolve it, and any reply to it is
 /// silently dropped by whoever's trying to send it.
-pub fn build_neighbor_advertisement(
-    claimed_mac: MacAddr,
-    claimed_ip: Ipv6Addr,
-    requester_ip: Ipv6Addr,
-) -> Vec<u8> {
+pub fn build_neighbor_advertisement(claimed_mac: MacAddr, claimed_ip: Ipv6Addr, requester_ip: Ipv6Addr) -> Vec<u8> {
     let total_len = NDP_FIXED_LEN + NDP_LLADDR_OPTION_LEN;
     let mut buf = vec![0u8; total_len];
     {
-        let mut na = MutableNeighborAdvertPacket::new(&mut buf)
-            .expect("neighbor advertisement buffer sized correctly");
+        let mut na = MutableNeighborAdvertPacket::new(&mut buf).expect("neighbor advertisement buffer sized correctly");
         na.set_icmpv6_type(Icmpv6Types::NeighborAdvert);
         na.set_icmpv6_code(pnet_packet::icmpv6::ndp::Icmpv6Codes::NoCode);
         na.set_flags(0x60); // Solicited (bit 6) + Override (bit 5)
@@ -491,13 +444,9 @@ pub fn build_neighbor_advertisement(
         na.set_checksum(0);
     }
     write_lladdr_option(&mut buf[NDP_FIXED_LEN..], NdpOptionTypes::TargetLLAddr, claimed_mac);
-    let checksum = pnet_packet::icmpv6::checksum(
-        &Icmpv6Packet::new(&buf).expect("just built this"),
-        &claimed_ip,
-        &requester_ip,
-    );
-    let mut na =
-        MutableNeighborAdvertPacket::new(&mut buf).expect("neighbor advertisement buffer sized correctly");
+    let checksum =
+        pnet_packet::icmpv6::checksum(&Icmpv6Packet::new(&buf).expect("just built this"), &claimed_ip, &requester_ip);
+    let mut na = MutableNeighborAdvertPacket::new(&mut buf).expect("neighbor advertisement buffer sized correctly");
     na.set_checksum(checksum);
     buf
 }
@@ -515,10 +464,7 @@ fn write_lladdr_option(buf: &mut [u8], option_type: pnet_packet::icmpv6::ndp::Nd
 /// type and return its MAC, if present. Options are TLV-ish: 1 byte type, 1
 /// byte length-in-8-byte-units (including the type/length bytes
 /// themselves), then `length*8 - 2` bytes of data.
-fn read_lladdr_option(
-    options: &[u8],
-    option_type: pnet_packet::icmpv6::ndp::NdpOptionType,
-) -> Option<MacAddr> {
+fn read_lladdr_option(options: &[u8], option_type: pnet_packet::icmpv6::ndp::NdpOptionType) -> Option<MacAddr> {
     let mut i = 0;
     while i + 2 <= options.len() {
         let this_type = options[i];
@@ -724,8 +670,7 @@ pub fn build_icmp_echo_request(identifier: u16, sequence: u16) -> Vec<u8> {
     let payload = b"statorius-l2";
     let mut buf = vec![0u8; echo_request::MutableEchoRequestPacket::minimum_packet_size() + payload.len()];
     {
-        let mut echo = echo_request::MutableEchoRequestPacket::new(&mut buf)
-            .expect("icmp echo buffer sized correctly");
+        let mut echo = echo_request::MutableEchoRequestPacket::new(&mut buf).expect("icmp echo buffer sized correctly");
         echo.set_icmp_type(IcmpTypes::EchoRequest);
         echo.set_icmp_code(echo_request::IcmpCodes::NoCode);
         echo.set_identifier(identifier);
@@ -734,8 +679,7 @@ pub fn build_icmp_echo_request(identifier: u16, sequence: u16) -> Vec<u8> {
         echo.set_checksum(0);
     }
     let checksum = pnet_packet::icmp::checksum(&IcmpPacket::new(&buf).expect("just built this"));
-    let mut echo =
-        echo_request::MutableEchoRequestPacket::new(&mut buf).expect("icmp echo buffer sized correctly");
+    let mut echo = echo_request::MutableEchoRequestPacket::new(&mut buf).expect("icmp echo buffer sized correctly");
     echo.set_checksum(checksum);
     buf
 }
@@ -759,20 +703,12 @@ pub fn parse_icmp_echo_reply(l4_payload: &[u8]) -> Option<(u16, u16)> {
 
 /// Build an ICMPv6 echo request payload (checksummed against the IPv6
 /// pseudo-header) for `identifier`/`sequence`.
-pub fn build_icmpv6_echo_request(
-    src: Ipv6Addr,
-    dst: Ipv6Addr,
-    identifier: u16,
-    sequence: u16,
-) -> Vec<u8> {
+pub fn build_icmpv6_echo_request(src: Ipv6Addr, dst: Ipv6Addr, identifier: u16, sequence: u16) -> Vec<u8> {
     let payload = b"statorius-l2";
-    let mut buf = vec![
-        0u8;
-        icmpv6_echo_request::MutableEchoRequestPacket::minimum_packet_size() + payload.len()
-    ];
+    let mut buf = vec![0u8; icmpv6_echo_request::MutableEchoRequestPacket::minimum_packet_size() + payload.len()];
     {
-        let mut echo = icmpv6_echo_request::MutableEchoRequestPacket::new(&mut buf)
-            .expect("icmpv6 echo buffer sized correctly");
+        let mut echo =
+            icmpv6_echo_request::MutableEchoRequestPacket::new(&mut buf).expect("icmpv6 echo buffer sized correctly");
         echo.set_icmpv6_type(Icmpv6Types::EchoRequest);
         echo.set_icmpv6_code(icmpv6_echo_request::Icmpv6Codes::NoCode);
         echo.set_identifier(identifier);
@@ -780,13 +716,9 @@ pub fn build_icmpv6_echo_request(
         echo.set_payload(payload);
         echo.set_checksum(0);
     }
-    let checksum = pnet_packet::icmpv6::checksum(
-        &Icmpv6Packet::new(&buf).expect("just built this"),
-        &src,
-        &dst,
-    );
-    let mut echo = icmpv6_echo_request::MutableEchoRequestPacket::new(&mut buf)
-        .expect("icmpv6 echo buffer sized correctly");
+    let checksum = pnet_packet::icmpv6::checksum(&Icmpv6Packet::new(&buf).expect("just built this"), &src, &dst);
+    let mut echo =
+        icmpv6_echo_request::MutableEchoRequestPacket::new(&mut buf).expect("icmpv6 echo buffer sized correctly");
     echo.set_checksum(checksum);
     buf
 }
@@ -827,8 +759,7 @@ const ICMP_TIMESTAMP_BODY_LEN: usize = 16;
 pub fn build_icmp_timestamp_request(identifier: u16, sequence: u16) -> Vec<u8> {
     let mut buf = vec![0u8; IcmpPacket::minimum_packet_size() + ICMP_TIMESTAMP_BODY_LEN];
     {
-        let mut icmp =
-            MutableIcmpPacket::new(&mut buf).expect("icmp timestamp buffer sized correctly");
+        let mut icmp = MutableIcmpPacket::new(&mut buf).expect("icmp timestamp buffer sized correctly");
         icmp.set_icmp_type(IcmpTypes::Timestamp);
         icmp.set_icmp_code(IcmpCode::new(0));
         icmp.set_checksum(0);
@@ -882,10 +813,8 @@ pub(super) mod tests {
 
     /// The Internet checksum of data that includes its own checksum.
     fn sums_to_all_ones(data: &[u8]) -> bool {
-        let mut sum: u32 = data
-            .chunks(2)
-            .map(|c| u32::from(u16::from_be_bytes([c[0], c.get(1).copied().unwrap_or(0)])))
-            .sum();
+        let mut sum: u32 =
+            data.chunks(2).map(|c| u32::from(u16::from_be_bytes([c[0], c.get(1).copied().unwrap_or(0)]))).sum();
         while sum > 0xffff {
             sum = (sum & 0xffff) + (sum >> 16);
         }
@@ -916,14 +845,9 @@ pub(super) mod tests {
     #[test]
     fn duplicate_address_probe_has_no_link_layer_option() {
         let candidate: Ipv6Addr = "2001:db8::5".parse().unwrap();
-        let probe =
-            build_neighbor_solicitation(MacAddr::new(2, 0, 0, 0, 0, 1), Ipv6Addr::UNSPECIFIED, candidate);
+        let probe = build_neighbor_solicitation(MacAddr::new(2, 0, 0, 0, 0, 1), Ipv6Addr::UNSPECIFIED, candidate);
         assert_eq!(probe.len(), 24);
-        assert!(icmpv6_checksum_is_valid(
-            Ipv6Addr::UNSPECIFIED,
-            solicited_node_multicast(candidate),
-            &probe
-        ));
+        assert!(icmpv6_checksum_is_valid(Ipv6Addr::UNSPECIFIED, solicited_node_multicast(candidate), &probe));
         assert_eq!(parse_neighbor_solicitation(&probe), Some((candidate, None)));
     }
 
@@ -966,13 +890,8 @@ pub(super) mod tests {
 
     #[test]
     fn ipv4_options_move_the_payload() {
-        let mut packet = build_ipv4_packet(
-            Ipv4Addr::LOCALHOST,
-            Ipv4Addr::LOCALHOST,
-            udp_protocol(),
-            0,
-            &[0, 0, 0, 0, 1, 2, 3, 4],
-        );
+        let mut packet =
+            build_ipv4_packet(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, udp_protocol(), 0, &[0, 0, 0, 0, 1, 2, 3, 4]);
         packet[0] = 0x46; // header length 24
         assert_eq!(parse_ipv4(&packet).unwrap().l4_offset, 24);
         packet[0] = 0x44; // shorter than an IPv4 header can be
@@ -1118,11 +1037,7 @@ pub(super) mod tests {
         assert!(!ctx.is_on_link(Ipv4Addr::new(192, 168, 8, 0)));
         assert!(ctx.is_on_link_v6("2001:db8:0:1:ffff::".parse().unwrap()));
         assert!(!ctx.is_on_link_v6("2001:db8:0:2::1".parse().unwrap()));
-        for (target, from) in [
-            ("2001:db8:0:1::5", "2001:db8:0:1::1"),
-            ("fd00::5", "fd00::1"),
-            ("fe80::5", "fe80::1"),
-        ] {
+        for (target, from) in [("2001:db8:0:1::5", "2001:db8:0:1::1"), ("fd00::5", "fd00::1"), ("fe80::5", "fe80::1")] {
             let target = target.parse().unwrap();
             assert!(ctx.is_on_link_v6(target), "{target}");
             assert_eq!(ctx.ipv6_towards(target), Some(from.parse().unwrap()));

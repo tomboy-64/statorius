@@ -33,12 +33,7 @@ fn resize_premultiplied(src: &RgbaImage, size: u32) -> RgbaImage {
         );
     }
 
-    let resized = image::imageops::resize(
-        &premultiplied,
-        size,
-        size,
-        image::imageops::FilterType::Lanczos3,
-    );
+    let resized = image::imageops::resize(&premultiplied, size, size, image::imageops::FilterType::Lanczos3);
 
     let mut out = RgbaImage::new(size, size);
     for (x, y, px) in resized.enumerate_pixels() {
@@ -65,8 +60,8 @@ fn resize_premultiplied(src: &RgbaImage, size: u32) -> RgbaImage {
 /// image, which would skip the premultiplied-alpha handling above for
 /// every size but the largest).
 fn write_windows_ico(master: &RgbaImage, out_path: &std::path::Path) {
-    use image::codecs::ico::{IcoEncoder, IcoFrame};
     use image::ExtendedColorType;
+    use image::codecs::ico::{IcoEncoder, IcoFrame};
 
     let sizes = [16u32, 24, 32, 48, 64, 128, 256];
     let mut frames = Vec::with_capacity(sizes.len());
@@ -77,11 +72,9 @@ fn write_windows_ico(master: &RgbaImage, out_path: &std::path::Path) {
         frames.push(frame);
     }
 
-    let file = std::fs::File::create(out_path)
-        .unwrap_or_else(|e| panic!("failed to create {}: {e}", out_path.display()));
-    IcoEncoder::new(file)
-        .encode_images(&frames)
-        .expect("failed to write statorius.ico");
+    let file =
+        std::fs::File::create(out_path).unwrap_or_else(|e| panic!("failed to create {}: {e}", out_path.display()));
+    IcoEncoder::new(file).encode_images(&frames).expect("failed to write statorius.ico");
 }
 
 fn main() {
@@ -98,9 +91,7 @@ fn main() {
     // src/main.rs) - same 256px size on every platform, embedded via
     // `include_bytes!(concat!(env!("OUT_DIR"), "/statorius-icon.png"))`.
     let runtime_icon = resize_premultiplied(&master, 256);
-    runtime_icon
-        .save(out_dir.join("statorius-icon.png"))
-        .expect("failed to write generated statorius-icon.png");
+    runtime_icon.save(out_dir.join("statorius-icon.png")).expect("failed to write generated statorius-icon.png");
 
     // Windows-only: embed a freshly-generated multi-resolution .ico into
     // the .exe as a PE resource. This is intentionally a *separate*

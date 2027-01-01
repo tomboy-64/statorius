@@ -99,15 +99,10 @@ pub fn handle(error: &eframe::Error, choice: BackendChoice) -> ! {
     }
 
     let log_path = graphics::config_dir().map(|d| d.join("startup-error.log"));
-    let library_report = if kind == FailureKind::Graphics {
-        graphics::library_report()
-    } else {
-        String::new()
-    };
+    let library_report = if kind == FailureKind::Graphics { graphics::library_report() } else { String::new() };
     let log_text = log_path.as_ref().map(|p| p.display().to_string());
     let users_backend = graphics::users_backend();
-    let text =
-        report_text(&error.to_string(), kind, users_backend.as_deref(), &library_report, log_text.as_deref());
+    let text = report_text(&error.to_string(), kind, users_backend.as_deref(), &library_report, log_text.as_deref());
 
     if let Some(path) = &log_path {
         if let Some(dir) = path.parent() {

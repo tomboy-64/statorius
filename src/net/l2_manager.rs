@@ -21,9 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::dhcp_state::DhcpState;
 use super::l2::L2Readiness;
-use super::l2_ipc::{
-    self, L2DuplicateOutcome, L2Message, L2Ping, L2PingOutcome, ServerStream,
-};
+use super::l2_ipc::{self, L2DuplicateOutcome, L2Message, L2Ping, L2PingOutcome, ServerStream};
 
 /// Only `Standby` allows starting the helper, and starting it ends `Standby`.
 /// Only the user leads back there, by switching L2 mode on. So however often
@@ -37,10 +35,14 @@ pub enum L2Status {
     #[default]
     Standby,
     Starting,
-    Active { detail: String },
+    Active {
+        detail: String,
+    },
     /// The helper couldn't start, elevation was declined, or it is gone. Like
     /// `Off`, plus the reason.
-    Failed { reason: String },
+    Failed {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -79,7 +81,9 @@ pub enum L2Command {
     /// is in `Standby`.
     Start,
     /// The checkbox is ticked; `start` if something is waiting for the helper.
-    SwitchOn { start: bool },
+    SwitchOn {
+        start: bool,
+    },
     SwitchOff,
 }
 
@@ -87,7 +91,10 @@ pub enum L2Command {
 /// wants to perform a raw ping or duplicate check (today: `l2_pinger`).
 /// Fails immediately (not queued) if L2 isn't `Active` right now.
 pub enum L2JobRequest {
-    Ping { ping: L2Ping, respond_to: oneshot::Sender<L2PingOutcome> },
+    Ping {
+        ping: L2Ping,
+        respond_to: oneshot::Sender<L2PingOutcome>,
+    },
     /// Check whether `candidate` (a source address under consideration,
     /// *not* a ping target) is already claimed by someone else.
     CheckDuplicate {
@@ -104,10 +111,9 @@ impl L2JobRequest {
             L2JobRequest::Ping { ping, respond_to } => {
                 (L2Message::PingRequest { id, ping }, PendingReply::Ping(respond_to))
             }
-            L2JobRequest::CheckDuplicate { candidate, vlan, timeout, respond_to } => (
-                L2Message::DuplicateCheckRequest { id, candidate, vlan, timeout },
-                PendingReply::Duplicate(respond_to),
-            ),
+            L2JobRequest::CheckDuplicate { candidate, vlan, timeout, respond_to } => {
+                (L2Message::DuplicateCheckRequest { id, candidate, vlan, timeout }, PendingReply::Duplicate(respond_to))
+            }
         }
     }
 }
@@ -389,8 +395,8 @@ async fn start_session(
             }
         }
     })
-        .await
-        .map_err(|_| "Timed out waiting for the L2 helper's status.".to_owned())??;
+    .await
+    .map_err(|_| "Timed out waiting for the L2 helper's status.".to_owned())??;
 
     // From here on, a dedicated task owns the read half and just forwards
     // every subsequent message into a plain channel. This is what lets the
@@ -406,15 +412,7 @@ async fn start_session(
         // `event_tx` drops here; the manager loop sees that as `None`.
     });
 
-    Ok((
-        L2Session {
-            write_half,
-            reader_task,
-            child,
-        },
-        event_rx,
-        detail,
-    ))
+    Ok((L2Session { write_half, reader_task, child }, event_rx, detail))
 }
 
 /// Why L2 mode doesn't work without a network interface.
@@ -423,12 +421,11 @@ pub(super) fn no_interface(reason: String) -> String {
 }
 
 fn launch_helper(readiness: &L2Readiness, endpoint: &str) -> Result<Option<Child>, String> {
-    let exe =
-        env::current_exe().map_err(|e| format!("Couldn't locate our own executable: {e}"))?;
+    let exe = env::current_exe().map_err(|e| format!("Couldn't locate our own executable: {e}"))?;
     match readiness {
-        L2Readiness::Ready { .. } => spawn_unprivileged(&exe, endpoint)
-            .map(Some)
-            .map_err(|e| format!("Failed to start the L2 helper: {e}")),
+        L2Readiness::Ready { .. } => {
+            spawn_unprivileged(&exe, endpoint).map(Some).map_err(|e| format!("Failed to start the L2 helper: {e}"))
+        }
         L2Readiness::NeedsElevation { .. } => {
             // The helper needs an interface too, and only finds out that there
             // is none once it has been elevated. No reason to ask for that.
@@ -617,8 +614,7 @@ mod tests {
         let (manager, mut helper) = active().await;
         assert_eq!(manager.dhcp.sniffer_error().as_deref(), Some("no sniffer"));
 
-        let (first, second, check) =
-            (manager.ping().await, manager.ping().await, manager.check_duplicate().await);
+        let (first, second, check) = (manager.ping().await, manager.ping().await, manager.check_duplicate().await);
         let mut ids = Vec::new();
         for _ in 0..2 {
             let Some(L2Message::PingRequest { id, ping }) = helper.receive().await else {
@@ -634,7 +630,13 @@ mod tests {
         helper.send(L2Message::PingResponse { id: 999, outcome: L2PingOutcome::Timeout { neighbor: None } }).await;
         helper.send(L2Message::DuplicateCheckResponse { id, outcome: L2DuplicateOutcome::Clear }).await;
         helper
-            .send(L2Message::PingResponse { id: ids[1], outcome: L2PingOutcome::Success { rtt: Duration::from_micros(2), neighbor: l2_ipc::L2Neighbor { mac: String::new(), gateway: None } } })
+            .send(L2Message::PingResponse {
+                id: ids[1],
+                outcome: L2PingOutcome::Success {
+                    rtt: Duration::from_micros(2),
+                    neighbor: l2_ipc::L2Neighbor { mac: String::new(), gateway: None },
+                },
+            })
             .await;
         helper.send(L2Message::PingResponse { id: ids[0], outcome: L2PingOutcome::Timeout { neighbor: None } }).await;
         assert!(matches!(check.await, Ok(L2DuplicateOutcome::Clear)));
@@ -685,9 +687,8 @@ mod tests {
 
         // A process that ends without connecting, like a declined elevation
         // prompt: the test program itself, which doesn't know `--l2-helper`.
-        let manager = start_manager(|_, endpoint| {
-            launch_helper(&L2Readiness::Ready { detail: String::new() }, endpoint)
-        });
+        let manager =
+            start_manager(|_, endpoint| launch_helper(&L2Readiness::Ready { detail: String::new() }, endpoint));
         manager.commands.send(L2Command::Start).await.unwrap();
         let status = manager.status_when(|s| matches!(s, L2Status::Failed { .. })).await;
         assert!(matches!(status, L2Status::Failed { reason } if reason.contains("exited before connecting")));
@@ -892,7 +893,10 @@ mod tests {
     #[tokio::test]
     async fn a_real_helper_does_every_job() {
         use crate::net::dhcp_sniffer::tests::v6_frame;
-        use crate::net::l2_engine::{open_capture, veth_tests::{Cable, ip, network}};
+        use crate::net::l2_engine::{
+            open_capture,
+            veth_tests::{Cable, ip, network},
+        };
 
         let _endpoint = ENDPOINT.lock().await;
         let net = network(3);
@@ -1015,16 +1019,17 @@ mod tests {
         for i in 0..20 {
             let (respond_to, answer) = oneshot::channel();
             let candidate = format!("{net}.{}", 100 + i).parse().unwrap();
-            let job = L2JobRequest::CheckDuplicate { candidate, vlan: None, timeout: Duration::from_secs(1), respond_to };
+            let job =
+                L2JobRequest::CheckDuplicate { candidate, vlan: None, timeout: Duration::from_secs(1), respond_to };
             assert!(manager.jobs.send(job).await.is_ok());
             answers.push(answer);
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
         let running = || {
             let out = std::process::Command::new("ip").args(["netns", "pids", &ns]).output().unwrap();
-            String::from_utf8_lossy(&out.stdout).split_whitespace().any(|pid| {
-                std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
-            })
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .any(|pid| std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z ")))
         };
         assert!(running());
         let started = std::time::Instant::now();
@@ -1070,16 +1075,17 @@ mod tests {
         for i in 0..100 {
             let (respond_to, answer) = oneshot::channel();
             let candidate = format!("{net}.{}", 100 + i).parse().unwrap();
-            let job = L2JobRequest::CheckDuplicate { candidate, vlan: None, timeout: Duration::from_secs(1), respond_to };
+            let job =
+                L2JobRequest::CheckDuplicate { candidate, vlan: None, timeout: Duration::from_secs(1), respond_to };
             assert!(manager.jobs.send(job).await.is_ok());
             answers.push(answer);
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
         let running = || {
             let out = std::process::Command::new("ip").args(["netns", "pids", &ns]).output().unwrap();
-            String::from_utf8_lossy(&out.stdout).split_whitespace().any(|pid| {
-                std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
-            })
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .any(|pid| std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z ")))
         };
         assert!(running());
         let started = std::time::Instant::now();

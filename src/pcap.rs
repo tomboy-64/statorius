@@ -129,11 +129,7 @@ fn library_candidates() -> Vec<String> {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        vec![
-            "libpcap.so.1".to_owned(),
-            "libpcap.so.0.8".to_owned(),
-            "libpcap.so".to_owned(),
-        ]
+        vec!["libpcap.so.1".to_owned(), "libpcap.so.0.8".to_owned(), "libpcap.so".to_owned()]
     }
 }
 
@@ -227,9 +223,7 @@ fn load_api() -> Result<Api, String> {
 /// library isn't re-probed on every call).
 fn api() -> Result<&'static Api, Error> {
     static API: OnceLock<Result<Api, String>> = OnceLock::new();
-    API.get_or_init(load_api)
-        .as_ref()
-        .map_err(|e| Error::NotLoaded(e.clone()))
+    API.get_or_init(load_api).as_ref().map_err(|e| Error::NotLoaded(e.clone()))
 }
 
 /// Whether the library can be loaded at all. Opens no device.
@@ -278,9 +272,21 @@ unsafe fn sockaddr_to_ip(sa: *const c_void) -> Option<IpAddr> {
     let p = sa as *const u8;
 
     // BSD/macOS: { u8 sa_len; u8 sa_family; ... }. Others: { u16 sa_family; ... }.
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
     let family = unsafe { *p.add(1) } as u16;
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
     let family = unsafe { ptr::read_unaligned(p as *const u16) };
 
     const AF_INET: u16 = 2;
@@ -290,7 +296,14 @@ unsafe fn sockaddr_to_ip(sa: *const c_void) -> Option<IpAddr> {
     const AF_INET6: u16 = 30;
     #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
     const AF_INET6: u16 = 28; // FreeBSD; NetBSD/OpenBSD use 24 - unverified, unused by this app
-    #[cfg(not(any(windows, target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
     const AF_INET6: u16 = 10; // Linux
 
     if family == AF_INET {
@@ -350,11 +363,7 @@ impl Device {
 }
 
 unsafe fn cstr_to_string(p: *const c_char) -> Option<String> {
-    if p.is_null() {
-        None
-    } else {
-        Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
-    }
+    if p.is_null() { None } else { Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()) }
 }
 
 fn errbuf_to_string(buf: &[c_char]) -> String {
@@ -510,9 +519,7 @@ impl Capture<Active> {
         match rc {
             1 if !hdr.is_null() && !data.is_null() => {
                 let len = unsafe { (*hdr).caplen } as usize;
-                Ok(Packet {
-                    data: unsafe { std::slice::from_raw_parts(data, len) },
-                })
+                Ok(Packet { data: unsafe { std::slice::from_raw_parts(data, len) } })
             }
             0 => Err(Error::TimeoutExpired),
             _ => {
@@ -545,33 +552,21 @@ impl Capture<Active> {
         let api = api()?;
         let buf = buf.as_ref();
         let rc = unsafe { (api.sendpacket)(self.handle, buf.as_ptr(), buf.len() as c_int) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(Error::Failed(self.last_error()))
-        }
+        if rc == 0 { Ok(()) } else { Err(Error::Failed(self.last_error())) }
     }
 
     /// Install a BPF capture filter (tcpdump syntax).
     pub fn filter(&mut self, program: &str, optimize: bool) -> Result<(), Error> {
         let api = api()?;
-        let c = CString::new(program)
-            .map_err(|_| Error::Failed("filter contains a NUL byte".to_owned()))?;
-        let mut prog = BpfProgram {
-            bf_len: 0,
-            bf_insns: ptr::null_mut(),
-        };
+        let c = CString::new(program).map_err(|_| Error::Failed("filter contains a NUL byte".to_owned()))?;
+        let mut prog = BpfProgram { bf_len: 0, bf_insns: ptr::null_mut() };
         // 0xffffffff = PCAP_NETMASK_UNKNOWN
         let rc = unsafe { (api.compile)(self.handle, &mut prog, c.as_ptr(), optimize as c_int, 0xffff_ffff) };
         if rc != 0 {
             return Err(Error::Failed(self.last_error()));
         }
         let rc = unsafe { (api.setfilter)(self.handle, &mut prog) };
-        let result = if rc == 0 {
-            Ok(())
-        } else {
-            Err(Error::Failed(self.last_error()))
-        };
+        let result = if rc == 0 { Ok(()) } else { Err(Error::Failed(self.last_error())) };
         unsafe { (api.freecode)(&mut prog) };
         result
     }
@@ -620,9 +615,7 @@ mod tests {
     fn a_read_on_a_silent_network_times_out() {
         let Ok(devs) = Device::list() else { return };
         let Some(lo) = devs.into_iter().find(|d| d.flags.is_loopback()) else { return };
-        let Ok(mut cap) =
-            Capture::from_device(lo).unwrap().immediate_mode(true).timeout(100).open()
-        else {
+        let Ok(mut cap) = Capture::from_device(lo).unwrap().immediate_mode(true).timeout(100).open() else {
             eprintln!("skipped: cannot open loopback (no privileges)");
             return;
         };
@@ -644,13 +637,8 @@ mod tests {
     fn loopback_inject_and_capture() {
         let Ok(devs) = Device::list() else { return };
         let Some(lo) = devs.into_iter().find(|d| d.flags.is_loopback()) else { return };
-        let Ok(mut cap) = Capture::from_device(lo)
-            .unwrap()
-            .promisc(true)
-            .snaplen(65535)
-            .immediate_mode(true)
-            .timeout(100)
-            .open()
+        let Ok(mut cap) =
+            Capture::from_device(lo).unwrap().promisc(true).snaplen(65535).immediate_mode(true).timeout(100).open()
         else {
             eprintln!("skipped: cannot open loopback (no privileges)");
             return;

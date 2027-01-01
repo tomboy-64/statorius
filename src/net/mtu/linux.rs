@@ -89,7 +89,9 @@ impl SystemProber {
                 Ok((stream, rtt))
             }
             Ok(Err(e)) => Err(match e.kind() {
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset => NoConnection::Refused(start.elapsed()),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset => {
+                    NoConnection::Refused(start.elapsed())
+                }
                 io::ErrorKind::TimedOut => NoConnection::Silence,
                 _ => NoConnection::Failed(e.to_string()),
             }),
@@ -120,7 +122,14 @@ impl TcpInfo {
         let info = unsafe {
             let mut info: libc::tcp_info = zeroed();
             let mut length = size_of::<libc::tcp_info>() as libc::socklen_t;
-            if libc::getsockopt(stream.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, (&raw mut info).cast(), &mut length) != 0 {
+            if libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&raw mut info).cast(),
+                &mut length,
+            ) != 0
+            {
                 return Err(io::Error::last_os_error());
             }
             info
@@ -146,7 +155,11 @@ impl Prober for SystemProber {
         if self.socket.is_none() {
             match EchoProbe::open(self.address.is_ipv6()) {
                 Ok(socket) => self.socket = Some(socket),
-                Err(e) => return Echo::Failed(format!("this system doesn't allow pings here ({e}), see net.ipv4.ping_group_range")),
+                Err(e) => {
+                    return Echo::Failed(format!(
+                        "this system doesn't allow pings here ({e}), see net.ipv4.ping_group_range"
+                    ));
+                }
             }
         }
         let seq = self.next_seq;
@@ -250,7 +263,8 @@ impl Prober for SystemProber {
 
 impl EchoProbe {
     fn open(ipv6: bool) -> io::Result<Self> {
-        let (domain, protocol) = if ipv6 { (libc::AF_INET6, libc::IPPROTO_ICMPV6) } else { (libc::AF_INET, libc::IPPROTO_ICMP) };
+        let (domain, protocol) =
+            if ipv6 { (libc::AF_INET6, libc::IPPROTO_ICMPV6) } else { (libc::AF_INET, libc::IPPROTO_ICMP) };
         let open = |kind| {
             // SAFETY: a plain system call; the descriptor is owned by nobody else.
             unsafe {
@@ -279,11 +293,20 @@ impl EchoProbe {
         Ok(Self { fd: unsafe { AsyncFd::register(socket) }?, raw })
     }
 
-    async fn ping(&self, target: IpAddr, zone: u32, size: u32, seq: u16, ttl: Option<u8>, wait: Duration) -> io::Result<Echo> {
+    async fn ping(
+        &self,
+        target: IpAddr,
+        zone: u32,
+        size: u32,
+        seq: u16,
+        ttl: Option<u8>,
+        wait: Duration,
+    ) -> io::Result<Echo> {
         let ipv6 = target.is_ipv6();
         let fd = self.fd.get_ref().as_raw_fd();
         let hops = ttl.map_or(-1, i32::from); // -1: the default
-        let (level, option) = if ipv6 { (libc::SOL_IPV6, libc::IPV6_UNICAST_HOPS) } else { (libc::SOL_IP, libc::IP_TTL) };
+        let (level, option) =
+            if ipv6 { (libc::SOL_IPV6, libc::IPV6_UNICAST_HOPS) } else { (libc::SOL_IP, libc::IP_TTL) };
         set_raw_option(fd, level, option, hops)?;
 
         let ident = std::process::id() as u16;
@@ -333,7 +356,14 @@ impl EchoProbe {
         loop {
             // SAFETY: the pointers and sizes are those of `request` and `address`.
             let sent = unsafe {
-                libc::sendto(self.fd.get_ref().as_raw_fd(), request.as_ptr().cast(), request.len(), 0, (&raw const address).cast(), length)
+                libc::sendto(
+                    self.fd.get_ref().as_raw_fd(),
+                    request.as_ptr().cast(),
+                    request.len(),
+                    0,
+                    (&raw const address).cast(),
+                    length,
+                )
             };
             attempt += 1;
             match io::Error::last_os_error() {
@@ -386,7 +416,9 @@ impl EchoProbe {
                 if matches!(origin, (libc::SOL_IP, libc::IP_RECVERR) | (libc::SOL_IPV6, libc::IPV6_RECVERR)) {
                     let error: *const libc::sock_extended_err = libc::CMSG_DATA(entry).cast();
                     let mut offender: libc::sockaddr_storage = zeroed();
-                    let available = (*entry).cmsg_len as usize - (libc::CMSG_LEN(0) as usize) - size_of::<libc::sock_extended_err>();
+                    let available = (*entry).cmsg_len as usize
+                        - (libc::CMSG_LEN(0) as usize)
+                        - size_of::<libc::sock_extended_err>();
                     std::ptr::copy_nonoverlapping(
                         error.add(1).cast::<u8>(),
                         (&raw mut offender).cast(),
@@ -435,9 +467,10 @@ impl Arrived {
                 Echo::TooBig { mtu: Some(error.ee_info).filter(|mtu| *mtu > 0), from: Some(who), rtt }
             }
             (false, 11, 0) | (true, 3, 0) => Echo::Expired { from: who, rtt },
-            (false, 3 | 11 | 12, _) | (true, 1..=4, _) => {
-                Echo::Unreachable(format!("{who} reports that it can't be delivered (ICMP type {} code {})", error.ee_type, error.ee_code))
-            }
+            (false, 3 | 11 | 12, _) | (true, 1..=4, _) => Echo::Unreachable(format!(
+                "{who} reports that it can't be delivered (ICMP type {} code {})",
+                error.ee_type, error.ee_code
+            )),
             _ => return None,
         })
     }

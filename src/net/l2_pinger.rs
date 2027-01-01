@@ -26,12 +26,12 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 
-use super::{interruptible_sleep, TargetHandle, STOP_POLL_INTERVAL};
 use super::history::History;
-use super::l2_ipc::{L2DuplicateOutcome, L2Neighbor, L2Ping, L2PingOutcome};
 pub use super::l2_ipc::L2PingMethod;
+use super::l2_ipc::{L2DuplicateOutcome, L2Neighbor, L2Ping, L2PingOutcome};
 use super::l2_manager::{L2JobRequest, L2Status, SharedL2Status};
-use crate::state::{PingResult, HISTORY_LEN};
+use super::{STOP_POLL_INTERVAL, TargetHandle, interruptible_sleep};
+use crate::state::{HISTORY_LEN, PingResult};
 
 /// (source IP, target, VLAN, method) - the unique identity of one row in the L2
 /// Pingers list. What answers in one VLAN or to one method says nothing about
@@ -167,11 +167,7 @@ impl L2PingerState {
             return;
         };
         entry.attempts += 1;
-        let sample = if let PingResult::Success(d) = &result {
-            Some(*d)
-        } else {
-            None
-        };
+        let sample = if let PingResult::Success(d) = &result { Some(*d) } else { None };
         if sample.is_some() {
             entry.successes += 1;
             entry.last_updated = Some(Instant::now());
@@ -238,14 +234,7 @@ pub async fn l2_pinger_worker(
 
     while let Some(command) = rx.recv().await {
         match command {
-            L2PingerCommand::Start {
-                source_ip,
-                target,
-                prefix_len,
-                vlan,
-                timeout,
-                method,
-            } => {
+            L2PingerCommand::Start { source_ip, target, prefix_len, vlan, timeout, method } => {
                 let key = (source_ip, target, vlan, method);
                 if let Some(old) = handles.remove(&key) {
                     old.stop_flag.store(true, Ordering::Relaxed);
@@ -275,7 +264,7 @@ pub async fn l2_pinger_worker(
                         task_l2_status,
                         task_stop_flag,
                     )
-                        .await;
+                    .await;
                 });
 
                 handles.insert(key, TargetHandle { stop_flag, task });
@@ -336,10 +325,7 @@ async fn run_rounds(
             L2DuplicateOutcome::Duplicate { macs } => {
                 state.set_duplicate_macs(key, macs);
                 state.set_phase(key, L2Phase::Duplicate);
-                state.record_result(
-                    key,
-                    PingResult::Error("duplicate source IP detected".to_owned()),
-                );
+                state.record_result(key, PingResult::Error("duplicate source IP detected".to_owned()));
                 interruptible_sleep(ROUND_SLEEP, &stop_flag).await;
                 continue;
             }
@@ -402,20 +388,11 @@ async fn check_duplicate(
     timeout: Duration,
 ) -> L2DuplicateOutcome {
     let (tx, rx) = oneshot::channel();
-    if job_tx
-        .send(L2JobRequest::CheckDuplicate {
-            candidate: source_ip,
-            vlan,
-            timeout,
-            respond_to: tx,
-        })
-        .await
-        .is_err()
+    if job_tx.send(L2JobRequest::CheckDuplicate { candidate: source_ip, vlan, timeout, respond_to: tx }).await.is_err()
     {
         return L2DuplicateOutcome::Error("L2 manager unavailable".to_owned());
     }
-    rx.await
-        .unwrap_or_else(|_| L2DuplicateOutcome::Error("L2 manager dropped the request".to_owned()))
+    rx.await.unwrap_or_else(|_| L2DuplicateOutcome::Error("L2 manager dropped the request".to_owned()))
 }
 
 async fn do_ping(job_tx: &mpsc::Sender<L2JobRequest>, ping: L2Ping) -> L2PingOutcome {
@@ -503,8 +480,7 @@ mod tests {
     }
 
     async fn answer_check(jobs: &mut mpsc::Receiver<L2JobRequest>, outcome: L2DuplicateOutcome) {
-        let Some(L2JobRequest::CheckDuplicate { candidate, vlan: Some(5), respond_to, .. }) = jobs.recv().await
-        else {
+        let Some(L2JobRequest::CheckDuplicate { candidate, vlan: Some(5), respond_to, .. }) = jobs.recv().await else {
             panic!("a round has to begin with the duplicate check")
         };
         assert_eq!(candidate, KEY.0);

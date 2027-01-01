@@ -347,7 +347,9 @@ impl Scan {
             None => format!("Step {} of {STEPS}: {}", self.step, self.doing),
             Some((End::Finished, after)) => format!("Finished in {:.1} s", after.as_secs_f64()),
             Some((End::Stopped, after)) => format!("Stopped after {:.1} s", after.as_secs_f64()),
-            Some((End::Failed, after)) => format!("Ended after {:.1} s: nothing could be measured", after.as_secs_f64()),
+            Some((End::Failed, after)) => {
+                format!("Ended after {:.1} s: nothing could be measured", after.as_secs_f64())
+            }
         }
     }
 
@@ -360,7 +362,15 @@ impl Scan {
         messages::explain(self)
     }
 
-    fn log(&mut self, probe: Probe, size: Option<u32>, tries: String, outcome: Outcome, rtt: Option<Duration>, detail: impl Into<String>) {
+    fn log(
+        &mut self,
+        probe: Probe,
+        size: Option<u32>,
+        tries: String,
+        outcome: Outcome,
+        rtt: Option<Duration>,
+        detail: impl Into<String>,
+    ) {
         let detail = detail.into();
         self.log.push(LogEntry { at: self.started.elapsed(), probe, size, tries, outcome, rtt, detail });
     }
@@ -442,7 +452,11 @@ async fn run(request: ScanRequest, state: MtuState, dns: mpsc::Sender<DnsCommand
     }
 }
 
-async fn find_address(request: &ScanRequest, state: &MtuState, dns: &mpsc::Sender<DnsCommand>) -> Result<(IpAddr, u32), (&'static str, String)> {
+async fn find_address(
+    request: &ScanRequest,
+    state: &MtuState,
+    dns: &mpsc::Sender<DnsCommand>,
+) -> Result<(IpAddr, u32), (&'static str, String)> {
     let fits = |ip: &IpAddr| match request.family {
         Family::Any => true,
         Family::V4 => ip.is_ipv4(),
@@ -452,11 +466,16 @@ async fn find_address(request: &ScanRequest, state: &MtuState, dns: &mpsc::Sende
     let wanted = if request.family == Family::V6 { "IPv6" } else { "IPv4" };
     if let Some(literal) = scope::parse_literal(&request.target) {
         let (ip, zone) = literal.map_err(|e| ("The target isn't usable", e))?;
-        return if fits(&ip) { Ok((ip, zone)) } else { Err((WRONG_FAMILY, format!("{ip} is not an {wanted} address."))) };
+        return if fits(&ip) {
+            Ok((ip, zone))
+        } else {
+            Err((WRONG_FAMILY, format!("{ip} is not an {wanted} address.")))
+        };
     }
     let asked = Instant::now();
     let (respond_to, answer) = oneshot::channel();
-    let command = DnsCommand::Resolve { name: request.target.clone(), servers: request.dns_servers.clone(), respond_to };
+    let command =
+        DnsCommand::Resolve { name: request.target.clone(), servers: request.dns_servers.clone(), respond_to };
     let found = match dns.send(command).await {
         Ok(()) => answer.await.unwrap_or_else(|_| Err("the lookup was given up".to_owned())),
         Err(_) => Err("the lookup could not be started".to_owned()),
@@ -484,7 +503,11 @@ async fn find_address(request: &ScanRequest, state: &MtuState, dns: &mpsc::Sende
         return Err((WRONG_FAMILY, format!("{} has no {wanted} address, only {list}.", request.target)));
     };
     state.update(|scan| {
-        let detail = if list == ip.to_string() { format!("{} is {ip}", request.target) } else { format!("{} is {list}; using {ip}", request.target) };
+        let detail = if list == ip.to_string() {
+            format!("{} is {ip}", request.target)
+        } else {
+            format!("{} is {list}; using {ip}", request.target)
+        };
         scan.log(Probe::Name, None, String::new(), Outcome::Ok, rtt, detail);
     });
     Ok((ip, 0))

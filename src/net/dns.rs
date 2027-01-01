@@ -38,16 +38,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hickory_resolver::Resolver;
 use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig};
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{Name, RecordType};
 use hickory_resolver::system_conf::read_system_conf;
-use hickory_resolver::Resolver;
 use tokio::sync::{mpsc, oneshot};
 
-use super::dns_server::{DnsServer, ScopedProvider};
 use super::dns_query::{self, QueryOptions, QueryOutcome, TraceOutcome};
+use super::dns_server::{DnsServer, ScopedProvider};
 
 /// How long the addresses of one family wait for those of the other. Some
 /// servers never answer queries for AAAA records.
@@ -63,11 +63,7 @@ pub enum DnsCommand {
     /// Resolve `name` against exactly `servers` (whichever the user
     /// checked in the DNS tab) - both A and AAAA, in parallel, merging
     /// whatever succeeds. Used by the Ping tab.
-    Resolve {
-        name: String,
-        servers: Vec<DnsServer>,
-        respond_to: oneshot::Sender<Result<Vec<IpAddr>, String>>,
-    },
+    Resolve { name: String, servers: Vec<DnsServer>, respond_to: oneshot::Sender<Result<Vec<IpAddr>, String>> },
 
     /// One dig-like query for `name`/`options.record_type`, sent to every
     /// one of `servers` in parallel. Used by the DNS tab's Query panel
@@ -219,15 +215,17 @@ pub async fn dns_worker(mut rx: mpsc::Receiver<DnsCommand>, shared: SharedDnsSer
 /// if both record types fail, or if the name resolves to no addresses at
 /// all.
 async fn resolve(name: &str, servers: &[DnsServer]) -> Result<Vec<IpAddr>, String> {
-    let mut system = read_system_conf().map_or_else(|_| SystemNames::default(), |(config, options)| SystemNames {
-        domain: config.domain().cloned(),
-        search: config.search().to_vec(),
-        ndots: Some(options.ndots),
-        hosts: String::new(),
-    });
-    system.hosts = std::fs::read(hosts_path())
-        .map(|contents| String::from_utf8_lossy(&contents).into_owned())
-        .unwrap_or_default();
+    let mut system = read_system_conf().map_or_else(
+        |_| SystemNames::default(),
+        |(config, options)| SystemNames {
+            domain: config.domain().cloned(),
+            search: config.search().to_vec(),
+            ndots: Some(options.ndots),
+            hosts: String::new(),
+        },
+    );
+    system.hosts =
+        std::fs::read(hosts_path()).map(|contents| String::from_utf8_lossy(&contents).into_owned()).unwrap_or_default();
     resolve_on(DNS_PORT, name, servers, system).await
 }
 
@@ -272,12 +270,7 @@ struct SystemNames {
     hosts: String,
 }
 
-async fn resolve_on(
-    port: u16,
-    name: &str,
-    servers: &[DnsServer],
-    system: SystemNames,
-) -> Result<Vec<IpAddr>, String> {
+async fn resolve_on(port: u16, name: &str, servers: &[DnsServer], system: SystemNames) -> Result<Vec<IpAddr>, String> {
     if let Ok(ip) = name.parse() {
         return Ok(vec![ip]);
     }
@@ -352,8 +345,7 @@ fn names_to_try(name: &str, system: &SystemNames) -> Result<Vec<Name>, String> {
     if as_it_is.is_fqdn() {
         return Ok(vec![as_it_is]);
     }
-    let first = as_it_is.is_localhost()
-        || usize::from(as_it_is.num_labels()) > system.ndots.unwrap_or(1);
+    let first = as_it_is.is_localhost() || usize::from(as_it_is.num_labels()) > system.ndots.unwrap_or(1);
     let mut names = Vec::new();
     for domain in system.domain.iter().chain(&system.search) {
         // Without those that get too long.
@@ -387,9 +379,7 @@ async fn both_families(
     match (first, second) {
         // Many names have no IPv6 address, which says nothing about why there
         // is no IPv4 address either, and the other way round.
-        (Err(e), Some(Err(other))) => {
-            Err(if no_records(&e) == Some(ResponseCode::NoError) { other } else { e })
-        }
+        (Err(e), Some(Err(other))) => Err(if no_records(&e) == Some(ResponseCode::NoError) { other } else { e }),
         (Err(e), None) => Err(e),
         (first, second) => {
             let mut seen = HashSet::new();
@@ -435,11 +425,7 @@ fn weight(error: &NetError) -> u8 {
 /// The result of the second lookup; `None` if it takes too long although the
 /// first one has settled the matter.
 async fn other_family<T>(settled: bool, lookup: impl Future<Output = T>) -> Option<T> {
-    if settled {
-        tokio::time::timeout(OTHER_FAMILY_WAIT, lookup).await.ok()
-    } else {
-        Some(lookup.await)
-    }
+    if settled { tokio::time::timeout(OTHER_FAMILY_WAIT, lookup).await.ok() } else { Some(lookup.await) }
 }
 
 fn describe_failure(name: &str, error: &NetError) -> String {
@@ -536,8 +522,7 @@ pub(super) mod tests {
         // Nobody answers there (TEST-NET-1), so it is still waiting.
         let silent = DnsServer::parse("192.0.2.1").unwrap();
         let (respond_to, mut query) = oneshot::channel();
-        let command =
-            DnsCommand::Query { name: "example.com".to_owned(), servers: vec![silent], options, respond_to };
+        let command = DnsCommand::Query { name: "example.com".to_owned(), servers: vec![silent], options, respond_to };
         assert!(tx.send(command).await.is_ok());
         let (respond_to, resolved) = oneshot::channel();
         let command = DnsCommand::Resolve { name: "example.com".to_owned(), servers: Vec::new(), respond_to };
@@ -635,7 +620,12 @@ pub(super) mod tests {
     }
 
     fn corp_search() -> SystemNames {
-        SystemNames { domain: None, search: vec![Name::from_ascii("corp.example.").unwrap()], ndots: Some(1), hosts: String::new() }
+        SystemNames {
+            domain: None,
+            search: vec![Name::from_ascii("corp.example.").unwrap()],
+            ndots: Some(1),
+            hosts: String::new(),
+        }
     }
 
     /// The name exists with an IPv4 address only; the wildcard of the

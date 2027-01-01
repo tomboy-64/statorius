@@ -8,13 +8,14 @@ Desktop network-probing tool (Rust, egui/eframe with the wgpu renderer, tokio). 
 cargo build --release
 cargo test                      # unit tests; tests needing raw sockets skip themselves without privileges
 cargo clippy --all-targets      # must not warn, on Linux and for Windows; the release workflow checks it
+cargo fmt                       # settings in rustfmt.toml; the release workflow checks it
 cargo deb --no-build            # .deb from [package.metadata.deb] in Cargo.toml (needs cargo-deb + a release build)
 cargo build --target x86_64-pc-windows-gnu --release   # see cross_compile_for_windows.md
 ```
 
 - Needs a recent stable Rust: edition 2024, and `Cargo.toml` uses multi-line inline tables (cargo 1.91 rejects it, 1.97 works).
 - `ico/*.png` are Git LFS files and `build.rs` reads `ico/statorius-master.png`. Without `git lfs pull` (LFS pointer files) the build script panics; in a scratch environment replace the master PNG with any 750x750 PNG.
-- CI: `.github/workflows/release.yml` runs only for `v*` tags: it checks version consistency, runs `cargo test` on Linux and Windows, each on x86-64 and ARM64 (tests that may skip themselves elsewhere fail there if `net::on_windows_runner()`) and builds the binaries. Once all of them are done, the `package` stage makes the packages from them without compiling again: the `.deb`, the MSI (WiX, `wix/main.wxs`), the `.exe` installer around the MSI (Inno Setup, `wix/setup.iss`) and the `PKGBUILD` pinned to the tagged commit. Only a version without a pre-release suffix (`-pre1`, `-rc1`) gets a GitHub release. The `lint` job (Clippy on Linux and Windows, `cargo audit`) is a hint only: no other job waits for it, so new lints or advisories can't stop a release. The workflow's actions are pinned to commits, with the version in a comment; Dependabot updates both, and once a month the compatible versions in `Cargo.lock`. `arch/PKGBUILD` is for Arch.
+- CI: `.github/workflows/release.yml` runs only for `v*` tags: it checks version consistency, runs `cargo test` on Linux and Windows, each on x86-64 and ARM64 (tests that may skip themselves elsewhere fail there if `net::on_windows_runner()`) and builds the binaries. Once all of them are done, the `package` stage makes the packages from them without compiling again: the `.deb`, the MSI (WiX, `wix/main.wxs`), the `.exe` installer around the MSI (Inno Setup, `wix/setup.iss`) and the `PKGBUILD` pinned to the tagged commit. Only a version without a pre-release suffix (`-pre1`, `-rc1`) gets a GitHub release. The `lint` job (formatting, Clippy on Linux and Windows, `cargo audit`) is a hint only: no other job waits for it, so new lints or advisories can't stop a release. The workflow's actions are pinned to commits, with the version in a comment; Dependabot updates both, and once a month the compatible versions in `Cargo.lock`. `arch/PKGBUILD` is for Arch.
 
 ## Process model
 

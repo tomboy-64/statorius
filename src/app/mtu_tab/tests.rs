@@ -34,7 +34,10 @@ fn scales_have_round_labels() {
     assert_eq!(ticks(1280, 1500), [1280, 1320, 1360, 1400, 1440, 1480, 1500]);
     for (low, high) in [(576, 1500), (1280, 1281), (1280, 9000), (1280, 65_535), (576, 577)] {
         let ticks = ticks(low, high);
-        assert!(ticks.len() <= 10 && ticks.is_sorted() && ticks.first() == Some(&low) && ticks.last() == Some(&high), "{ticks:?}");
+        assert!(
+            ticks.len() <= 10 && ticks.is_sorted() && ticks.first() == Some(&low) && ticks.last() == Some(&high),
+            "{ticks:?}"
+        );
     }
 }
 
@@ -61,7 +64,9 @@ fn a_scan_is_started_shown_and_stopped() {
     (scan.ping.passed, scan.ping.too_big) = (Some(1420), Some(1440));
     screen.app.mtu.state.set(scan.clone());
     screen.draw();
-    assert!(screen.shows("1420 \u{2013} 1439") && screen.shows("so far") && screen.shows("Step 1 of 5: ping, 1432 bytes"));
+    assert!(
+        screen.shows("1420 \u{2013} 1439") && screen.shows("so far") && screen.shows("Step 1 of 5: ping, 1432 bytes")
+    );
     // One at a time.
     screen.press_enter();
     assert!(screen.mtu_scans.try_recv().is_err());
@@ -88,7 +93,12 @@ fn a_scan_is_started_shown_and_stopped() {
     }
     assert!(screen.texts().contains(&("too big".to_owned(), AMBER)));
     let report = report(&scan);
-    for text in ["MTU scan of 192.0.2.99, TCP port 8443", "Path MTU            1420 (MSS 1380)", "* Black hole", "1.500 s  Ping      1421  3/3  too big"] {
+    for text in [
+        "MTU scan of 192.0.2.99, TCP port 8443",
+        "Path MTU            1420 (MSS 1380)",
+        "* Black hole",
+        "1.500 s  Ping      1421  3/3  too big",
+    ] {
         assert!(report.contains(text), "{text}: {report}");
     }
 

@@ -187,15 +187,10 @@ async fn run_gui() -> eframe::Result<()> {
             );
             // What wgpu actually picked - shown (and checked against the
             // request) in the About tab.
-            let graphics_panel = graphics::GraphicsPanel::new(
-                backend_choice,
-                graphics::GraphicsInfo::from_creation_context(cc),
-            );
-            let app_icon_texture = cc.egui_ctx.load_texture(
-                "app-icon",
-                color_image,
-                eframe::egui::TextureOptions::default(),
-            );
+            let graphics_panel =
+                graphics::GraphicsPanel::new(backend_choice, graphics::GraphicsInfo::from_creation_context(cc));
+            let app_icon_texture =
+                cc.egui_ctx.load_texture("app-icon", color_image, eframe::egui::TextureOptions::default());
 
             Ok(Box::new(StatoriusApp::new(workers, app_icon_texture, graphics_panel)))
         }),

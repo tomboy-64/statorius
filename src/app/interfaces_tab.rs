@@ -1,6 +1,6 @@
+use eframe::egui;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
-use eframe::egui;
 use tokio::sync::oneshot;
 
 use crate::net::{gateway, interfaces};
@@ -126,11 +126,8 @@ impl InterfacesTab {
                 let iface = &adapter.interface;
 
                 // Convert the MacAddr struct into a String, or provide a fallback
-                let mac_str = iface
-                    .mac_addr
-                    .as_ref()
-                    .map(|mac| mac.to_string())
-                    .unwrap_or_else(|| "No MAC".to_string());
+                let mac_str =
+                    iface.mac_addr.as_ref().map(|mac| mac.to_string()).unwrap_or_else(|| "No MAC".to_string());
 
                 let has_valid_ip = !iface.ipv4.is_empty() || !iface.ipv6.is_empty();
 
@@ -146,7 +143,6 @@ impl InterfacesTab {
                 let outer_header_resp = egui::CollapsingHeader::new(format!("{} ({})", iface.name, mac_str))
                     .open(Some(outer_open))
                     .show(ui, |ui| {
-
                         // Friendly Name (Very useful on Windows)
                         if let Some(fname) = &iface.friendly_name {
                             ui.horizontal(|ui| {
@@ -167,9 +163,8 @@ impl InterfacesTab {
                             if iface.ipv4.is_empty() {
                                 ui.label("None");
                             } else {
-                                let v4_list: Vec<String> = iface.ipv4.iter()
-                                    .map(|ip| format!("{}/{}", ip.addr(), ip.prefix_len()))
-                                    .collect();
+                                let v4_list: Vec<String> =
+                                    iface.ipv4.iter().map(|ip| format!("{}/{}", ip.addr(), ip.prefix_len())).collect();
                                 ui.label(v4_list.join(", "));
                             }
                         });
@@ -180,9 +175,8 @@ impl InterfacesTab {
                             if iface.ipv6.is_empty() {
                                 ui.label("None");
                             } else {
-                                let v6_list: Vec<String> = iface.ipv6.iter()
-                                    .map(|ip| format!("{}/{}", ip.addr(), ip.prefix_len()))
-                                    .collect();
+                                let v6_list: Vec<String> =
+                                    iface.ipv6.iter().map(|ip| format!("{}/{}", ip.addr(), ip.prefix_len())).collect();
                                 ui.label(v6_list.join(", "));
                             }
                         });
@@ -201,10 +195,8 @@ impl InterfacesTab {
                         // --- Advanced Details Toggle ---
                         // Egui automatically scopes this ID to the parent header
                         let inner_open = interface_open_state(&mut self.open, index).1;
-                        let inner_header_resp = egui::CollapsingHeader::new("Advanced")
-                            .open(Some(inner_open))
-                            .show(ui, |ui| {
-
+                        let inner_header_resp =
+                            egui::CollapsingHeader::new("Advanced").open(Some(inner_open)).show(ui, |ui| {
                                 // Description (Often populated on Linux/macOS)
                                 if let Some(desc) = &iface.description {
                                     ui.horizontal(|ui| {
@@ -251,8 +243,7 @@ impl InterfacesTab {
                         }
                     });
                 if outer_header_resp.header_response.clicked() {
-                    interface_open_state(&mut self.open, index).0 =
-                        !interface_open_state(&mut self.open, index).0;
+                    interface_open_state(&mut self.open, index).0 = !interface_open_state(&mut self.open, index).0;
                 }
             }
         });

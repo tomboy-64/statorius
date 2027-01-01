@@ -53,12 +53,7 @@ impl BackendChoice {
     pub fn selectable() -> &'static [BackendChoice] {
         #[cfg(target_os = "windows")]
         {
-            &[
-                BackendChoice::Auto,
-                BackendChoice::Vulkan,
-                BackendChoice::OpenGl,
-                BackendChoice::Dx12,
-            ]
+            &[BackendChoice::Auto, BackendChoice::Vulkan, BackendChoice::OpenGl, BackendChoice::Dx12]
         }
         #[cfg(target_os = "linux")]
         {
@@ -128,11 +123,7 @@ impl BackendChoice {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| Self::from_key(&s))
             .unwrap_or(Self::Auto);
-        if Self::selectable().contains(&choice) {
-            choice
-        } else {
-            Self::Auto
-        }
+        if Self::selectable().contains(&choice) { choice } else { Self::Auto }
     }
 
     fn save(self) -> Result<(), String> {
@@ -157,9 +148,7 @@ pub fn config_dir() -> Option<PathBuf> {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
-            })?;
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
         Some(base.join("statorius"))
     }
 }
@@ -185,11 +174,9 @@ pub fn apply(options: &mut eframe::NativeOptions, choice: BackendChoice) {
 }
 
 fn selector(choice: BackendChoice) -> NativeAdapterSelectorMethod {
-    Arc::new(
-        move |adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
-            select_adapter(choice, adapters, surface)
-        },
-    )
+    Arc::new(move |adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
+        select_adapter(choice, adapters, surface)
+    })
 }
 
 /// Only adapters that can present to the window are considered, see
@@ -486,9 +473,7 @@ fn missing_library_hint(choice: BackendChoice) -> &'static str {
     #[cfg(not(target_os = "windows"))]
     {
         match choice {
-            BackendChoice::Vulkan => {
-                "Install the Vulkan loader (Debian/Ubuntu: libvulkan1, Arch: vulkan-icd-loader)."
-            }
+            BackendChoice::Vulkan => "Install the Vulkan loader (Debian/Ubuntu: libvulkan1, Arch: vulkan-icd-loader).",
             BackendChoice::OpenGl => "Install EGL (Debian/Ubuntu: libegl1, Arch: libglvnd).",
             _ => "",
         }
@@ -647,20 +632,8 @@ impl GraphicsPanel {
         } else {
             None
         };
-        let probes = BackendChoice::selectable()
-            .iter()
-            .map(|&c| (c, probe_backend(c)))
-            .collect();
-        Self {
-            info,
-            choice,
-            choice_at_start: choice,
-            env_override,
-            restricted,
-            fallback_failed,
-            probes,
-            error: None,
-        }
+        let probes = BackendChoice::selectable().iter().map(|&c| (c, probe_backend(c))).collect();
+        Self { info, choice, choice_at_start: choice, env_override, restricted, fallback_failed, probes, error: None }
     }
 
     /// Whether `candidate` can run here: wgpu enumerated an adapter for it.
@@ -680,11 +653,9 @@ impl GraphicsPanel {
         }
         let probe = self.probes.iter().find(|(c, _)| *c == candidate).map(|(_, p)| p);
         Availability::Unavailable(match probe {
-            Some(LibraryProbe::Missing(names)) => format!(
-                "{} not found. {}",
-                names.join(" / "),
-                missing_library_hint(candidate)
-            ),
+            Some(LibraryProbe::Missing(names)) => {
+                format!("{} not found. {}", names.join(" / "), missing_library_hint(candidate))
+            }
             _ => no_adapter_hint(candidate).to_owned(),
         })
     }
@@ -695,25 +666,22 @@ impl GraphicsPanel {
 
         match &self.info {
             Some(info) => {
-                egui::Grid::new("graphics_info_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.label("Backend");
-                        ui.strong(backend_label(info.active.backend));
+                egui::Grid::new("graphics_info_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                    ui.label("Backend");
+                    ui.strong(backend_label(info.active.backend));
+                    ui.end_row();
+                    ui.label("Adapter");
+                    ui.label(&info.active.name);
+                    ui.end_row();
+                    ui.label("Type");
+                    ui.label(device_type_label(info.active.device_type));
+                    ui.end_row();
+                    if !info.active.driver.is_empty() {
+                        ui.label("Driver");
+                        ui.label(&info.active.driver);
                         ui.end_row();
-                        ui.label("Adapter");
-                        ui.label(&info.active.name);
-                        ui.end_row();
-                        ui.label("Type");
-                        ui.label(device_type_label(info.active.device_type));
-                        ui.end_row();
-                        if !info.active.driver.is_empty() {
-                            ui.label("Driver");
-                            ui.label(&info.active.driver);
-                            ui.end_row();
-                        }
-                    });
+                    }
+                });
 
                 // Verification: compare what was requested for this run with
                 // what wgpu really picked.
@@ -759,10 +727,8 @@ impl GraphicsPanel {
             ui.add_space(8.0);
             ui.label("Preferred backend:");
             let mut picked = None;
-            let availability: Vec<(BackendChoice, Availability)> = BackendChoice::selectable()
-                .iter()
-                .map(|&c| (c, self.availability(c)))
-                .collect();
+            let availability: Vec<(BackendChoice, Availability)> =
+                BackendChoice::selectable().iter().map(|&c| (c, self.availability(c))).collect();
             ui.add_enabled_ui(self.env_override.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (candidate, available) in &availability {
@@ -771,10 +737,8 @@ impl GraphicsPanel {
                         // chosen; one that is already saved stays visible.
                         let unavailable = matches!(available, Availability::Unavailable(_));
                         let enabled = !unavailable || self.choice == candidate;
-                        let mut response = ui.add_enabled(
-                            enabled,
-                            egui::RadioButton::new(self.choice == candidate, candidate.label()),
-                        );
+                        let mut response = ui
+                            .add_enabled(enabled, egui::RadioButton::new(self.choice == candidate, candidate.label()));
                         if let Availability::Unavailable(reason) = available {
                             response = response.on_hover_text(reason).on_disabled_hover_text(reason);
                         }
@@ -827,8 +791,7 @@ impl GraphicsPanel {
             ui.add_space(4.0);
             ui.collapsing("Detected adapters", |ui| {
                 for adapter in &info.all {
-                    let in_use = adapter.backend == info.active.backend
-                        && adapter.name == info.active.name;
+                    let in_use = adapter.backend == info.active.backend && adapter.name == info.active.name;
                     ui.label(format!(
                         "{} - {} ({}){}",
                         backend_label(adapter.backend),
@@ -860,12 +823,8 @@ mod tests {
     use super::*;
     use crate::app::test_support::Screen;
 
-    const ALL: [BackendChoice; 4] = [
-        BackendChoice::Auto,
-        BackendChoice::Vulkan,
-        BackendChoice::OpenGl,
-        BackendChoice::Dx12,
-    ];
+    const ALL: [BackendChoice; 4] =
+        [BackendChoice::Auto, BackendChoice::Vulkan, BackendChoice::OpenGl, BackendChoice::Dx12];
 
     #[test]
     fn keys_round_trip_and_aliases_parse() {
@@ -1045,11 +1004,8 @@ mod tests {
         use std::io::Write;
         if let Some(dir) = std::env::var_os(FAILING_START) {
             let backend = std::env::var("WGPU_BACKEND").unwrap_or_else(|_| "first".to_owned());
-            let mut tried = std::fs::File::options()
-                .create(true)
-                .append(true)
-                .open(PathBuf::from(dir).join("tried"))
-                .unwrap();
+            let mut tried =
+                std::fs::File::options().create(true).append(true).open(PathBuf::from(dir).join("tried")).unwrap();
             writeln!(tried, "{backend}").unwrap();
             record_selected(if backend == "gl" { Backend::Gl } else { Backend::Vulkan });
             let error = eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::NoSurfaceFormatsAvailable);
@@ -1090,10 +1046,7 @@ mod tests {
     fn next_fallback_skips_what_failed() {
         assert_eq!(next_fallback(&ORDER, &[]), Some(GpuApi::Vulkan));
         assert_eq!(next_fallback(&ORDER, &[GpuApi::Vulkan]), Some(GpuApi::OpenGl));
-        assert_eq!(
-            next_fallback(&ORDER, &[GpuApi::Vulkan, GpuApi::Dx12]),
-            Some(GpuApi::OpenGl)
-        );
+        assert_eq!(next_fallback(&ORDER, &[GpuApi::Vulkan, GpuApi::Dx12]), Some(GpuApi::OpenGl));
         assert_eq!(next_fallback(&ORDER, &ORDER), None);
     }
 

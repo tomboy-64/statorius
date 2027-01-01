@@ -155,70 +155,31 @@ pub struct TraceOutcome {
 /// user has (or hasn't) checked above.
 const ROOT_HINTS: &[(&str, IpAddr)] = &[
     ("a.root-servers.net", IpAddr::V4(Ipv4Addr::new(198, 41, 0, 4))),
-    (
-        "a.root-servers.net",
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0x503, 0xba3e, 0, 0, 0, 2, 0x30)),
-    ),
+    ("a.root-servers.net", IpAddr::V6(Ipv6Addr::new(0x2001, 0x503, 0xba3e, 0, 0, 0, 2, 0x30))),
     ("b.root-servers.net", IpAddr::V4(Ipv4Addr::new(170, 247, 170, 2))),
-    (
-        "b.root-servers.net",
-        IpAddr::V6(Ipv6Addr::new(0x2801, 0x1b8, 0x10, 0, 0, 0, 0, 0xb)),
-    ),
+    ("b.root-servers.net", IpAddr::V6(Ipv6Addr::new(0x2801, 0x1b8, 0x10, 0, 0, 0, 0, 0xb))),
     ("c.root-servers.net", IpAddr::V4(Ipv4Addr::new(192, 33, 4, 12))),
-    (
-        "c.root-servers.net",
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 2, 0, 0, 0, 0, 0xc)),
-    ),
+    ("c.root-servers.net", IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 2, 0, 0, 0, 0, 0xc))),
     ("d.root-servers.net", IpAddr::V4(Ipv4Addr::new(199, 7, 91, 13))),
-    (
-        "d.root-servers.net",
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 0x2d, 0, 0, 0, 0, 0xd)),
-    ),
+    ("d.root-servers.net", IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 0x2d, 0, 0, 0, 0, 0xd))),
     ("e.root-servers.net", IpAddr::V4(Ipv4Addr::new(192, 203, 230, 10))),
-    (
-        "e.root-servers.net",
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 0xa8, 0, 0, 0, 0, 0xe)),
-    ),
+    ("e.root-servers.net", IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 0xa8, 0, 0, 0, 0, 0xe))),
     ("f.root-servers.net", IpAddr::V4(Ipv4Addr::new(192, 5, 5, 241))),
-    (
-        "f.root-servers.net",
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 0x2f, 0, 0, 0, 0, 0xf)),
-    ),
+    ("f.root-servers.net", IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 0x2f, 0, 0, 0, 0, 0xf))),
     ("g.root-servers.net", IpAddr::V4(Ipv4Addr::new(192, 112, 36, 4))),
-    (
-        "g.root-servers.net",
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 0x12, 0, 0, 0, 0, 0xd0d)),
-    ),
+    ("g.root-servers.net", IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 0x12, 0, 0, 0, 0, 0xd0d))),
     ("h.root-servers.net", IpAddr::V4(Ipv4Addr::new(198, 97, 190, 53))),
-    (
-        "h.root-servers.net",
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 1, 0, 0, 0, 0, 0x53)),
-    ),
+    ("h.root-servers.net", IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 1, 0, 0, 0, 0, 0x53))),
     ("i.root-servers.net", IpAddr::V4(Ipv4Addr::new(192, 36, 148, 17))),
-    (
-        "i.root-servers.net",
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0x7fe, 0, 0, 0, 0, 0, 0x53)),
-    ),
+    ("i.root-servers.net", IpAddr::V6(Ipv6Addr::new(0x2001, 0x7fe, 0, 0, 0, 0, 0, 0x53))),
     ("j.root-servers.net", IpAddr::V4(Ipv4Addr::new(192, 58, 128, 30))),
-    (
-        "j.root-servers.net",
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0x503, 0xc27, 0, 0, 0, 2, 0x30)),
-    ),
+    ("j.root-servers.net", IpAddr::V6(Ipv6Addr::new(0x2001, 0x503, 0xc27, 0, 0, 0, 2, 0x30))),
     ("k.root-servers.net", IpAddr::V4(Ipv4Addr::new(193, 0, 14, 129))),
-    (
-        "k.root-servers.net",
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0x7fd, 0, 0, 0, 0, 0, 1)),
-    ),
+    ("k.root-servers.net", IpAddr::V6(Ipv6Addr::new(0x2001, 0x7fd, 0, 0, 0, 0, 0, 1))),
     ("l.root-servers.net", IpAddr::V4(Ipv4Addr::new(199, 7, 83, 42))),
-    (
-        "l.root-servers.net",
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 0x9f, 0, 0, 0, 0, 0x42)),
-    ),
+    ("l.root-servers.net", IpAddr::V6(Ipv6Addr::new(0x2001, 0x500, 0x9f, 0, 0, 0, 0, 0x42))),
     ("m.root-servers.net", IpAddr::V4(Ipv4Addr::new(202, 12, 27, 33))),
-    (
-        "m.root-servers.net",
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdc3, 0, 0, 0, 0, 0, 0x35)),
-    ),
+    ("m.root-servers.net", IpAddr::V6(Ipv6Addr::new(0x2001, 0xdc3, 0, 0, 0, 0, 0, 0x35))),
 ];
 
 /// Sends `name`/`options.record_type` to every one of `servers`, in
@@ -241,11 +202,7 @@ pub(super) async fn query_all_on(
         Err(e) => {
             return servers
                 .iter()
-                .map(|&server| QueryOutcome {
-                    server,
-                    elapsed: Duration::ZERO,
-                    result: Err(e.clone()),
-                })
+                .map(|&server| QueryOutcome { server, elapsed: Duration::ZERO, result: Err(e.clone()) })
                 .collect();
         }
     };
@@ -320,10 +277,7 @@ async fn trace_from(
     };
 
     let mut hops: Vec<TraceHop> = Vec::new();
-    let mut candidates: Vec<Candidate> = roots
-        .iter()
-        .map(|&(label, ip)| (ip, Some(label.to_owned())))
-        .collect();
+    let mut candidates: Vec<Candidate> = roots.iter().map(|&(label, ip)| (ip, Some(label.to_owned()))).collect();
     // Servers of the delegation that came without an address.
     let mut unresolved: Vec<Name> = Vec::new();
 
@@ -357,12 +311,7 @@ async fn trace_from(
         // No answer, NOERROR: a referral. The next hop's servers are named
         // in the authority section's NS records; their addresses, if
         // included as glue, are in the additional section right alongside.
-        let ns_names: Vec<Name> = raw
-            .message
-            .authorities
-            .iter()
-            .filter_map(ns_target)
-            .collect();
+        let ns_names: Vec<Name> = raw.message.authorities.iter().filter_map(ns_target).collect();
 
         if ns_names.is_empty() {
             // The zone's own server knows the name, but no such record.
@@ -420,7 +369,9 @@ impl Hop<'_> {
             };
             for (server, label) in group {
                 let start = Instant::now();
-                match send_query_to_server((*server).into(), self.port, self.name, self.options, TRACE_HOP_TIMEOUT).await {
+                match send_query_to_server((*server).into(), self.port, self.name, self.options, TRACE_HOP_TIMEOUT)
+                    .await
+                {
                     Ok(raw) => {
                         let helps = matches!(
                             raw.message.metadata.response_code,
@@ -569,9 +520,7 @@ async fn send_query_to_server(
     };
 
     if response.metadata.id != query_msg.metadata.id {
-        return Err(format!(
-            "Response from {server} had a mismatched transaction ID (possible stray/spoofed packet)"
-        ));
+        return Err(format!("Response from {server} had a mismatched transaction ID (possible stray/spoofed packet)"));
     }
 
     Ok(RawResponse { message: response, message_size, retried_over_tcp })
@@ -619,17 +568,12 @@ async fn send_udp(server: DnsServer, port: u16, wire: &[u8], timeout: Duration) 
         IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         IpAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
     };
-    let socket = UdpSocket::bind(bind_addr)
-        .await
-        .map_err(|e| format!("Failed to open a UDP socket: {e}"))?;
+    let socket = UdpSocket::bind(bind_addr).await.map_err(|e| format!("Failed to open a UDP socket: {e}"))?;
     socket
         .connect(socket_addr(server.ip, port, server.scope))
         .await
         .map_err(|e| format!("Failed to reach {server}:{port}/udp: {e}"))?;
-    socket
-        .send(wire)
-        .await
-        .map_err(|e| format!("Failed to send query to {server}: {e}"))?;
+    socket.send(wire).await.map_err(|e| format!("Failed to send query to {server}: {e}"))?;
 
     // Bigger than what we advertise via EDNS (see EDNS_MAX_PAYLOAD) - a
     // safety margin in case a server ignores that and answers larger
@@ -664,8 +608,7 @@ async fn send_tcp(server: DnsServer, port: u16, wire: &[u8], timeout: Duration) 
         .map_err(|_| format!("Timed out connecting to {server}:{port}/tcp"))?
         .map_err(|e| format!("Failed to connect to {server}:{port}/tcp: {e}"))?;
 
-    let len = u16::try_from(wire.len())
-        .map_err(|_| "Query too large to send over DNS-over-TCP".to_owned())?;
+    let len = u16::try_from(wire.len()).map_err(|_| "Query too large to send over DNS-over-TCP".to_owned())?;
     let mut framed = Vec::with_capacity(2 + wire.len());
     framed.extend_from_slice(&len.to_be_bytes());
     framed.extend_from_slice(wire);
@@ -939,10 +882,8 @@ pub(super) mod tests {
         serve([127, 0, 0, 4], port, |q, _| reply(q, vec![a("example.com.", [192, 0, 2, 1])])).await;
 
         let resolver = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
-        let trace =
-            trace_from(&[("root", LO)], port, "example.com.", RecordType::A, false, &[resolver.into()]).await;
-        let hops: Vec<_> =
-            trace.hops.iter().map(|h| (h.server.to_string(), h.server_label.as_deref())).collect();
+        let trace = trace_from(&[("root", LO)], port, "example.com.", RecordType::A, false, &[resolver.into()]).await;
+        let hops: Vec<_> = trace.hops.iter().map(|h| (h.server.to_string(), h.server_label.as_deref())).collect();
         assert_eq!(
             hops,
             [
@@ -1011,9 +952,7 @@ pub(super) mod tests {
             _ => referral(q, ns("loop.", "ns.loop."), vec![a("ns.loop.", [127, 0, 0, 1])]),
         })
         .await;
-        let run = |target: &'static str| {
-            trace_from(&[("root", LO)], port, target, RecordType::A, false, &[])
-        };
+        let run = |target: &'static str| trace_from(&[("root", LO)], port, target, RecordType::A, false, &[]);
         let missing = run("missing.").await;
         assert_eq!((missing.hops.len(), missing.note), (1, None));
         assert!(run("empty.").await.note.unwrap().contains("no NS records"));
@@ -1029,8 +968,7 @@ pub(super) mod tests {
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = silent.local_addr().unwrap().port();
         let v6 = "2001:db8::53".parse().unwrap(); // unreachable, in whatever way
-        let outcome =
-            trace_from(&[("v4", LO), ("v6", v6)], port, "example.com", RecordType::A, false, &[]).await;
+        let outcome = trace_from(&[("v4", LO), ("v6", v6)], port, "example.com", RecordType::A, false, &[]).await;
         let note = outcome.note.unwrap();
         assert!(note.contains("IPv4: Timed out waiting for 127.0.0.1") && note.contains("IPv6: "), "{note}");
     }

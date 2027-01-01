@@ -107,11 +107,7 @@ fn render_controls(
 ) {
     ui.horizontal(|ui| {
         let toggle_symbol = if entry.running { "\u{23f9}" } else { "\u{25b6}" };
-        let toggle_hover = if entry.running {
-            "Stop pinging this target"
-        } else {
-            "Resume pinging this target"
-        };
+        let toggle_hover = if entry.running { "Stop pinging this target" } else { "Resume pinging this target" };
         if ui.small_button(toggle_symbol).on_hover_text(toggle_hover).clicked() {
             if entry.running {
                 let _ = tx.send(WorkerCommand::Stop(entry.key.clone()));
@@ -127,11 +123,7 @@ fn render_controls(
             }
         }
 
-        if ui
-            .small_button("X")
-            .on_hover_text("Delete this pinger")
-            .clicked()
-        {
+        if ui.small_button("X").on_hover_text("Delete this pinger").clicked() {
             let _ = tx.send(WorkerCommand::Delete(entry.key.clone()));
         }
 

@@ -1,13 +1,13 @@
-use std::time::Duration;
 use eframe::egui;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::net::dhcp_state::DhcpState;
 use crate::net::dns::{DnsCommand, SharedDnsServers};
 use crate::net::l2::L2Readiness;
 use crate::net::l2_manager::{L2Command, L2JobRequest, SharedL2Status};
-use crate::net::mtu::{MtuCommand, MtuState};
 use crate::net::l2_pinger::{L2PingerCommand, L2PingerState};
+use crate::net::mtu::{MtuCommand, MtuState};
 use crate::state::{SharedState, WorkerCommand};
 
 mod about_tab;
@@ -76,7 +76,11 @@ pub struct Workers {
 }
 
 impl StatoriusApp {
-    pub fn new(workers: Workers, app_icon_texture: egui::TextureHandle, graphics: crate::graphics::GraphicsPanel) -> Self {
+    pub fn new(
+        workers: Workers,
+        app_icon_texture: egui::TextureHandle,
+        graphics: crate::graphics::GraphicsPanel,
+    ) -> Self {
         Self {
             active_tab: ActiveTab::Ping,
             ping: PingTab::new(workers.ping_tx, workers.ping_state, workers.dns_tx.clone()),
@@ -157,9 +161,9 @@ fn render_tab_bar(ui: &mut egui::Ui, active_tab: &mut ActiveTab, l2: &L2Mode, pi
 pub mod test_support {
     use super::*;
     use crate::graphics::{BackendChoice, GraphicsPanel};
+    use egui::accesskit::Role;
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable, by};
-    use egui::accesskit::Role;
 
     /// The app without a window, and the other ends of the channels the tests
     /// look at.
@@ -400,9 +404,9 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use crate::net::l2_manager::L2Status;
     use super::test_support::{Screen, test_app};
     use super::*;
+    use crate::net::l2_manager::L2Status;
 
     #[test]
     fn every_tab_opens() {

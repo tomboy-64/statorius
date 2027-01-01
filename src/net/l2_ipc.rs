@@ -5,9 +5,9 @@
 
 use std::io;
 use std::net::IpAddr;
-use std::time::Duration;
 #[cfg(unix)]
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -41,17 +41,9 @@ pub enum L2Message {
     /// GUI -> Helper: check whether another device answers for
     /// `candidate` - a source address the user is considering using, not a
     /// ping target.
-    DuplicateCheckRequest {
-        id: u64,
-        candidate: IpAddr,
-        vlan: Option<u16>,
-        timeout: Duration,
-    },
+    DuplicateCheckRequest { id: u64, candidate: IpAddr, vlan: Option<u16>, timeout: Duration },
     /// Helper -> GUI: result of a `DuplicateCheckRequest` with the same `id`.
-    DuplicateCheckResponse {
-        id: u64,
-        outcome: L2DuplicateOutcome,
-    },
+    DuplicateCheckResponse { id: u64, outcome: L2DuplicateOutcome },
 
     /// Helper -> GUI: the passive DHCP sniffer (separate from the main L2
     /// Ready/Failed status above, which only covers the job engine's own
@@ -104,10 +96,15 @@ pub enum L2PingMethod {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum L2PingOutcome {
-    Success { rtt: Duration, neighbor: L2Neighbor },
+    Success {
+        rtt: Duration,
+        neighbor: L2Neighbor,
+    },
     /// `neighbor` is there if the MAC address was found just before, so the
     /// target (or gateway) is present although the ping got no answer.
-    Timeout { neighbor: Option<L2Neighbor> },
+    Timeout {
+        neighbor: Option<L2Neighbor>,
+    },
     Error(String),
 }
 
@@ -116,7 +113,9 @@ pub enum L2DuplicateOutcome {
     /// Nobody else answered for the address.
     Clear,
     /// These other devices answered for it; one is enough.
-    Duplicate { macs: Vec<String> },
+    Duplicate {
+        macs: Vec<String>,
+    },
     Error(String),
 }
 
@@ -263,10 +262,7 @@ pub async fn connect(name: &str) -> io::Result<ClientStream> {
             Err(e) => return Err(e),
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "named pipe busy after retries",
-    ))
+    Err(io::Error::new(io::ErrorKind::TimedOut, "named pipe busy after retries"))
 }
 
 /// The ID of the process that created the pipe.
@@ -286,8 +282,7 @@ pub async fn send_message<S>(stream: &mut S, msg: &L2Message) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
-    let mut line =
-        serde_json::to_string(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut line = serde_json::to_string(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     line.push('\n');
     stream.write_all(line.as_bytes()).await
 }
@@ -340,9 +335,7 @@ where
         receiver.stream.consume(used);
         if complete {
             let line = std::mem::take(&mut receiver.line);
-            return serde_json::from_slice(&line)
-                .map(Some)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+            return serde_json::from_slice(&line).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
         }
     }
 }
@@ -402,8 +395,16 @@ mod tests {
                     method: L2PingMethod::Timestamp,
                 },
             },
-            L2Message::DuplicateCheckRequest { id: 2, candidate: ip("2001:db8::1"), vlan: None, timeout: Duration::from_millis(1) },
-            L2Message::PingResponse { id: 1, outcome: L2PingOutcome::Success { rtt: Duration::from_nanos(322_263), neighbor: neighbor.clone() } },
+            L2Message::DuplicateCheckRequest {
+                id: 2,
+                candidate: ip("2001:db8::1"),
+                vlan: None,
+                timeout: Duration::from_millis(1),
+            },
+            L2Message::PingResponse {
+                id: 1,
+                outcome: L2PingOutcome::Success { rtt: Duration::from_nanos(322_263), neighbor: neighbor.clone() },
+            },
             L2Message::PingResponse { id: 2, outcome: L2PingOutcome::Timeout { neighbor: Some(neighbor) } },
             L2Message::DuplicateCheckResponse {
                 id: 2,

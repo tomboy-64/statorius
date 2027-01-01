@@ -61,7 +61,10 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
         add(Message::new(
             if small.loss() >= 0.05 { Bad } else { Warn },
             format!("{} % packet loss, also for small packets", (small.loss() * 100.0).round().max(1.0)),
-            format!("{} of {} pings of {size} bytes got no reply. That isn't an MTU problem. Each size is tried more often because of it.", small.lost, small.sent),
+            format!(
+                "{} of {} pings of {size} bytes got no reply. That isn't an MTU problem. Each size is tried more often because of it.",
+                small.lost, small.sent
+            ),
         ));
     }
     if small.unsteady() {
@@ -82,15 +85,22 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
         (Some(_), None) if scan.icmp.silent && !finished => add(Message::new(
             Warn,
             "Large packets disappear without a message",
-            format!("Nobody reported them as too big, while {} bytes pass. That is taken as \"too big\" once it has happened several times.", scan.base),
+            format!(
+                "Nobody reported them as too big, while {} bytes pass. That is taken as \"too big\" once it has happened several times.",
+                scan.base
+            ),
         )),
         (Some(mtu), None) if scan.icmp.silent => {
             let fits = mtu.saturating_sub(headers);
             let avoided = scan.mss.is_some_and(|(mss, or_more)| mss <= fits && !or_more);
             let effect = if avoided {
-                format!("TCP connections to this target aren't affected, as its MSS is small enough, but others may be. Let {kind} through on the way.")
+                format!(
+                    "TCP connections to this target aren't affected, as its MSS is small enough, but others may be. Let {kind} through on the way."
+                )
             } else {
-                format!("Connections can open and then hang. Let {kind} through on the way, or limit the MSS to {fits} on the router.")
+                format!(
+                    "Connections can open and then hang. Let {kind} through on the way, or limit the MSS to {fits} on the router."
+                )
             };
             let text = format!("Larger packets disappear, and no message about it arrives. {effect}");
             add(Message::new(Warn, format!("Black hole above {mtu} bytes"), text).about_mtu());
@@ -106,7 +116,11 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
                 )
                 .about_mtu());
             } else if too_big.is_some() && measured > *stated {
-                add(Message::new(Info, "A router states a smaller MTU than there is", format!("{who} said {stated}, but {measured} bytes pass.")));
+                add(Message::new(
+                    Info,
+                    "A router states a smaller MTU than there is",
+                    format!("{who} said {stated}, but {measured} bytes pass."),
+                ));
             }
         }
         _ => {}
@@ -129,7 +143,9 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
                 add(Message::new(
                     Info,
                     "Larger packets pass with TCP than with ping",
-                    format!("{tcp} instead of {ping} bytes. A firewall probably limits the size of pings, so the TCP result counts."),
+                    format!(
+                        "{tcp} instead of {ping} bytes. A firewall probably limits the size of pings, so the TCP result counts."
+                    ),
                 ));
             }
         }
@@ -149,13 +165,26 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
                 add(Message::new(
                     Warn,
                     "The MSS doesn't fit the path",
-                    format!("The target announces {mss}{}, but the path carries {fits}. No router on the way corrects it.", if or_more { " or more" } else { "" }),
+                    format!(
+                        "The target announces {mss}{}, but the path carries {fits}. No router on the way corrects it.",
+                        if or_more { " or more" } else { "" }
+                    ),
                 )
                 .about_mtu());
             } else if mss == fits && !or_more && below_interface(mtu) {
-                add(Message::new(Info, "The MSS fits the path", format!("The target announces {mss}, or a router on the way corrects it. TCP connections avoid the problem that way.")));
+                add(Message::new(
+                    Info,
+                    "The MSS fits the path",
+                    format!(
+                        "The target announces {mss}, or a router on the way corrects it. TCP connections avoid the problem that way."
+                    ),
+                ));
             } else if mss < fits && !or_more {
-                add(Message::new(Info, "The target wants smaller segments than the path allows", format!("It announces an MSS of {mss}, or a router on the way lowers it, while {fits} would fit.")));
+                add(Message::new(
+                    Info,
+                    "The target wants smaller segments than the path allows",
+                    format!("It announces an MSS of {mss}, or a router on the way lowers it, while {fits} would fit."),
+                ));
             }
         }
     }
@@ -176,7 +205,11 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
                 add(Message::new(Info, format!("{mtu} is a common MTU"), format!("It is {reason}.")));
             }
         } else if Some(mtu) == interface {
-            add(Message::new(Info, "Nothing on the path is narrower than this computer", format!("Packets as large as the interface allows reach the target ({mtu} bytes).")));
+            add(Message::new(
+                Info,
+                "Nothing on the path is narrower than this computer",
+                format!("Packets as large as the interface allows reach the target ({mtu} bytes)."),
+            ));
         }
     }
     if let Some(remembered) = scan.remembered {
@@ -191,22 +224,46 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
         ));
     }
     if scan.changed {
-        add(Message::new(Warn, "The path changed during the scan", "A size that had passed failed later, or the other way round. Scan again to be sure.").about_mtu());
+        add(Message::new(
+            Warn,
+            "The path changed during the scan",
+            "A size that had passed failed later, or the other way round. Scan again to be sure.",
+        )
+        .about_mtu());
     }
     if finished && scan.mtu().is_some() && !scan.exact() {
         let mtu = scan.mtu().unwrap_or_default();
         let message = match scan.too_big().filter(|size| *size > mtu) {
-            Some(too_big) => Message::new(Warn, "The result isn't exact", format!("The limit is between {mtu} and {} bytes. Scan again when the network is less busy.", too_big - 1)).about_mtu(),
+            Some(too_big) => Message::new(
+                Warn,
+                "The result isn't exact",
+                format!(
+                    "The limit is between {mtu} and {} bytes. Scan again when the network is less busy.",
+                    too_big - 1
+                ),
+            )
+            .about_mtu(),
             None => {
-                let why = scan.tcp_out.note.clone().or_else(|| scan.request.largest.map(|size| format!("no more than {size} bytes were to be tried")));
+                let why =
+                    scan.tcp_out.note.clone().or_else(|| {
+                        scan.request.largest.map(|size| format!("no more than {size} bytes were to be tried"))
+                    });
                 let why = why.map_or_else(String::new, |why| format!(" ({why})"));
-                Message::new(Info, "The path may carry more", format!("{mtu} bytes pass; larger packets weren't tried{why}."))
+                Message::new(
+                    Info,
+                    "The path may carry more",
+                    format!("{mtu} bytes pass; larger packets weren't tried{why}."),
+                )
             }
         };
         add(message);
     }
     if scan.base < BASE_SIZE && scan.baseline.answered() > 0 && !scan.ipv6() {
-        add(Message::new(Info, format!("Pings of {BASE_SIZE} bytes don't pass"), format!("{} bytes do, so the search starts there.", scan.base)));
+        add(Message::new(
+            Info,
+            format!("Pings of {BASE_SIZE} bytes don't pass"),
+            format!("{} bytes do, so the search starts there.", scan.base),
+        ));
     }
     messages.sort_by_key(|message| std::cmp::Reverse(message.severity as u8));
     messages

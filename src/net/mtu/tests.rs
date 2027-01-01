@@ -82,7 +82,14 @@ impl Path {
         scanner::Scanner::new(Box::new(self), state.clone(), largest).run().await;
         let scan = state.snapshot().unwrap();
         for entry in &scan.log {
-            println!("{} {:?} {} {} {}", entry.probe.label(), entry.size, entry.tries, entry.outcome.label(), entry.detail);
+            println!(
+                "{} {:?} {} {} {}",
+                entry.probe.label(),
+                entry.size,
+                entry.tries,
+                entry.outcome.label(),
+                entry.detail
+            );
         }
         scan
     }
@@ -168,7 +175,8 @@ async fn any_limit_is_found() {
         let scan = Path { outward: limit, inward: limit, ..Path::default() }.scan(|_| {}).await;
         assert_eq!((scan.mtu(), scan.exact()), (Some(limit), true));
     }
-    let jumbo = Path { interface: 9000, outward: 1500, inward: 1500, tcp: Ok(8960), ..Path::default() }.scan(|_| {}).await;
+    let jumbo =
+        Path { interface: 9000, outward: 1500, inward: 1500, tcp: Ok(8960), ..Path::default() }.scan(|_| {}).await;
     assert_eq!((jumbo.mtu(), jumbo.exact()), (Some(1500), true));
 }
 

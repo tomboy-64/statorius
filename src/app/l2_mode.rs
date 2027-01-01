@@ -52,9 +52,7 @@ impl L2Mode {
             L2Status::Standby => {
                 self.tx.try_send(L2Command::Start).map_err(|e| format!("Failed to start the L2 helper: {e}"))
             }
-            L2Status::Off | L2Status::Failed { .. } => {
-                Err(L2_IS_OFF.to_owned())
-            }
+            L2Status::Off | L2Status::Failed { .. } => Err(L2_IS_OFF.to_owned()),
         }
     }
 
@@ -74,7 +72,9 @@ impl L2Mode {
             }
             (_, L2Status::Failed { reason }) => {
                 ui.colored_label(red, format!("L2 mode stopped: {reason}"));
-                ui.weak("Statorius doesn't try again by itself. Tick \"L2 mode\" at the top right to allow another try.");
+                ui.weak(
+                    "Statorius doesn't try again by itself. Tick \"L2 mode\" at the top right to allow another try.",
+                );
             }
             (_, L2Status::Standby | L2Status::Active { .. }) => return false,
         }
@@ -125,10 +125,7 @@ impl L2Mode {
             ui.painter().circle_filled(dot_rect.center(), 5.0, dot_color);
 
             let checkbox = egui::Checkbox::new(&mut checked, label);
-            let resp = ui
-                .add_enabled(clickable, checkbox)
-                .on_hover_text(hover.clone())
-                .on_disabled_hover_text(hover);
+            let resp = ui.add_enabled(clickable, checkbox).on_hover_text(hover.clone()).on_disabled_hover_text(hover);
 
             if resp.clicked() {
                 let command = if on { L2Command::SwitchOff } else { L2Command::SwitchOn { start: pingers_waiting } };

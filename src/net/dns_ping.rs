@@ -25,9 +25,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 
-use super::backend::{connect_failure, socket_addr, udp_failure, PingBackend};
+use super::backend::{PingBackend, connect_failure, socket_addr, udp_failure};
 use super::dns_query::{
-    build_query_message, parse_query_name, response_code_label, to_dns_answer, DnsAnswer, QueryOptions, is_truncated,
+    DnsAnswer, QueryOptions, build_query_message, is_truncated, parse_query_name, response_code_label, to_dns_answer,
 };
 use crate::state::PingResult;
 
@@ -277,14 +277,12 @@ impl DnsBackend {
         undecodable_part: bool,
         replies: &mut [DnsReply],
     ) {
-        let truncated =
-            |r: &&mut DnsReply| r.details.as_ref().map_or(undecodable_part, |d| d.flags.truncated);
+        let truncated = |r: &&mut DnsReply| r.details.as_ref().map_or(undecodable_part, |d| d.flags.truncated);
         let Some(reply) = replies.iter_mut().find(truncated) else {
             return;
         };
         let fetch = async {
-            let mut stream =
-                TcpStream::connect(socket_addr(target, self.port, self.scope)).await.ok()?;
+            let mut stream = TcpStream::connect(socket_addr(target, self.port, self.scope)).await.ok()?;
             exchange_tcp(&mut stream, wire).await.ok()
         };
         let Ok(Some(data)) = timeout(TCP_RETRY_TIMEOUT, fetch).await else {
@@ -315,10 +313,7 @@ impl DnsBackend {
             },
             Ok(Err(e)) => PingResult::Rejected {
                 short: "closed".to_owned(),
-                detail: format!(
-                    "Port {} is open, but the connection ended without a DNS response ({e})",
-                    self.port
-                ),
+                detail: format!("Port {} is open, but the connection ended without a DNS response ({e})", self.port),
             },
             Err(_) => PingResult::Rejected {
                 short: "no answer".to_owned(),
@@ -360,11 +355,7 @@ impl PingBackend for DnsBackend {
             Ok(wire) => wire,
             Err(e) => return PingResult::Error(format!("failed to encode the query: {e}")),
         };
-        if self.query.use_tcp {
-            self.ping_tcp(target, id, &wire).await
-        } else {
-            self.ping_udp(target, id, &wire).await
-        }
+        if self.query.use_tcp { self.ping_tcp(target, id, &wire).await } else { self.ping_udp(target, id, &wire).await }
     }
 }
 
@@ -373,8 +364,8 @@ mod tests {
     use super::super::dns_query::tests::bind_both;
     use super::*;
     use hickory_resolver::proto::op::ResponseCode;
-    use hickory_resolver::proto::rr::rdata::{A, CNAME};
     use hickory_resolver::proto::rr::RData;
+    use hickory_resolver::proto::rr::rdata::{A, CNAME};
     use std::net::Ipv4Addr;
     use tokio::net::TcpListener;
 

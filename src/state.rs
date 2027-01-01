@@ -23,19 +23,31 @@ pub enum PingMethod {
     /// `payload_size` is exposed (rather than fixed) so a target can be
     /// pinged with an oversized payload to probe for fragmentation/MTU
     /// issues along the path - see `backend::IcmpSocketBackend`.
-    Icmp { payload_size: usize },
-    Tcp { port: u16 },
+    Icmp {
+        payload_size: usize,
+    },
+    Tcp {
+        port: u16,
+    },
     /// A "null" UDP probe: an empty datagram, success/failure read from
     /// whatever comes back (a reply, an ICMP Port Unreachable surfaced as a
     /// socket error, or silence) - see `backend::UdpProbeBackend` for why
     /// silence is reported as `Silent` rather than a positive result.
-    Udp { port: u16 },
+    Udp {
+        port: u16,
+    },
     /// An HTTP `GET`, in plain text or over TLS (`HttpRequest::tls`); any
     /// status code is a success, whatever is wrong with the certificate - see
     /// `net::http_ping`.
-    Http { port: u16, request: Arc<HttpRequest> },
+    Http {
+        port: u16,
+        request: Arc<HttpRequest>,
+    },
     /// A DNS query; any DNS response is a success - see `net::dns_ping`.
-    Dns { port: u16, query: Arc<DnsPingQuery> },
+    Dns {
+        port: u16,
+        query: Arc<DnsPingQuery>,
+    },
 }
 
 /// Which protocol a plain ping uses - the part of `PingMethod` that decides
@@ -173,7 +185,11 @@ pub enum PingResult {
     Success(Duration),
     /// HTTP only: a status code came back. Always a success, whatever the
     /// code is. `line` is the status line as received.
-    HttpStatus { rtt: Duration, code: u16, line: String },
+    HttpStatus {
+        rtt: Duration,
+        code: u16,
+        line: String,
+    },
     /// DNS only: the different answers to one query in order of arrival, at least
     /// one. Always a success, whatever they say.
     Dns(Arc<Vec<DnsReply>>),
@@ -187,7 +203,10 @@ pub enum PingResult {
     /// The target or something on the path explicitly said no: TCP RST,
     /// ICMP port/host/network unreachable, admin-prohibited, TTL exceeded...
     /// `short` fits in the list cell, `detail` goes in the tooltip.
-    Rejected { short: String, detail: String },
+    Rejected {
+        short: String,
+        detail: String,
+    },
     /// Local problem (socket creation, send failure, ...).
     Error(String),
 }
@@ -258,13 +277,7 @@ pub struct PingEntry {
 }
 
 impl PingEntry {
-    fn new(
-        target: IpAddr,
-        scope: u32,
-        method: PingMethod,
-        count: Option<u32>,
-        label: Option<String>,
-    ) -> Self {
+    fn new(target: IpAddr, scope: u32, method: PingMethod, count: Option<u32>, label: Option<String>) -> Self {
         let dns_history = matches!(method, PingMethod::Dns { .. }).then(Arc::default);
         let http_history = matches!(method, PingMethod::Http { .. }).then(Arc::default);
         Self {

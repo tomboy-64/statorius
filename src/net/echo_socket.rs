@@ -202,9 +202,7 @@ impl Shared {
 pub fn set_group_loop(socket: libc::c_int, group: IpAddr) -> io::Result<()> {
     let (level, option, on) = match group {
         IpAddr::V4(_) => (libc::SOL_IP, libc::IP_MULTICAST_LOOP, 0),
-        IpAddr::V6(ip) => {
-            (libc::SOL_IPV6, libc::IPV6_MULTICAST_LOOP, i32::from(ip.segments()[0] & 0xf == 1))
-        }
+        IpAddr::V6(ip) => (libc::SOL_IPV6, libc::IPV6_MULTICAST_LOOP, i32::from(ip.segments()[0] & 0xf == 1)),
     };
     set_raw_option(socket, level, option, on)
 }
@@ -213,7 +211,12 @@ fn set_option(socket: &OwnedFd, level: libc::c_int, option: libc::c_int, value: 
     set_raw_option(socket.as_raw_fd(), level, option, value)
 }
 
-pub fn set_raw_option(socket: libc::c_int, level: libc::c_int, option: libc::c_int, value: libc::c_int) -> io::Result<()> {
+pub fn set_raw_option(
+    socket: libc::c_int,
+    level: libc::c_int,
+    option: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
     let size = size_of_val(&value) as _;
     // SAFETY: the pointer and the size are those of `value`.
     match unsafe { libc::setsockopt(socket, level, option, (&raw const value).cast(), size) } {

@@ -84,7 +84,9 @@ impl SystemProber {
                 Ok((stream, rtt))
             }
             Ok(Err(e)) => Err(match e.kind() {
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset => NoConnection::Refused(start.elapsed()),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset => {
+                    NoConnection::Refused(start.elapsed())
+                }
                 io::ErrorKind::TimedOut => NoConnection::Silence,
                 _ => NoConnection::Failed(e.to_string()),
             }),
@@ -133,7 +135,8 @@ impl Prober for SystemProber {
 
     async fn handshake(&mut self, wait: Duration) -> Result<Handshake, NoConnection> {
         let (stream, rtt) = self.connect(None, wait).await?;
-        let info = tcp_info(&stream).map_err(|e| NoConnection::Failed(format!("this Windows doesn't describe its connections ({e})")))?;
+        let info = tcp_info(&stream)
+            .map_err(|e| NoConnection::Failed(format!("this Windows doesn't describe its connections ({e})")))?;
         let (mss, options) = segment_size(&info);
         Ok(Handshake { mss: mss + options, rtt })
     }
@@ -171,7 +174,11 @@ impl Prober for SystemProber {
                 };
             }
             if now.BytesInFlight == 0 && now.BytesOut >= u64::from(mss) {
-                return if possible < size { Segment::Limited(possible) } else { Segment::Acknowledged { rtt: elapsed, retransmitted } };
+                return if possible < size {
+                    Segment::Limited(possible)
+                } else {
+                    Segment::Acknowledged { rtt: elapsed, retransmitted }
+                };
             }
             if elapsed >= wait {
                 return Segment::Silence { retransmitted };
@@ -211,7 +218,13 @@ fn reply_buffer(payload: usize) -> Vec<u64> {
 }
 
 fn options(ttl: Option<u8>) -> IP_OPTION_INFORMATION {
-    IP_OPTION_INFORMATION { Ttl: ttl.unwrap_or(128), Tos: 0, Flags: IP_FLAG_DF as u8, OptionsSize: 0, OptionsData: std::ptr::null_mut() }
+    IP_OPTION_INFORMATION {
+        Ttl: ttl.unwrap_or(128),
+        Tos: 0,
+        Flags: IP_FLAG_DF as u8,
+        OptionsSize: 0,
+        OptionsData: std::ptr::null_mut(),
+    }
 }
 
 fn ping_v4(target: Ipv4Addr, size: u32, ttl: Option<u8>, wait: Duration) -> Echo {
@@ -301,9 +314,15 @@ fn explain(status: u32, from: Option<IpAddr>, target: IpAddr, zone: u32, size: u
         IP_REQ_TIMED_OUT => Echo::Silence,
         // The function doesn't tell the MTU of the router, but the system
         // remembers it.
-        IP_PACKET_TOO_BIG => Echo::TooBig { mtu: super::prober::learned_mtu(target, zone).filter(|mtu| *mtu < size), from, rtt },
+        IP_PACKET_TOO_BIG => {
+            Echo::TooBig { mtu: super::prober::learned_mtu(target, zone).filter(|mtu| *mtu < size), from, rtt }
+        }
         IP_TTL_EXPIRED_TRANSIT => Echo::Expired { from: from.unwrap_or(target), rtt },
-        IP_DEST_NET_UNREACHABLE | IP_DEST_HOST_UNREACHABLE | IP_DEST_PROT_UNREACHABLE | IP_DEST_PORT_UNREACHABLE | IP_DEST_UNREACHABLE => {
+        IP_DEST_NET_UNREACHABLE
+        | IP_DEST_HOST_UNREACHABLE
+        | IP_DEST_PROT_UNREACHABLE
+        | IP_DEST_PORT_UNREACHABLE
+        | IP_DEST_UNREACHABLE => {
             let who = from.map_or_else(|| "this computer".to_owned(), |ip| ip.to_string());
             Echo::Unreachable(format!("{who} reports that it can't be delivered (status {status})"))
         }

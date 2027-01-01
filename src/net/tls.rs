@@ -8,17 +8,17 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rustls_platform_verifier::Verifier;
-use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream;
-use tokio_rustls::rustls;
-use tokio_rustls::TlsConnector;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{verify_server_name, Resumption};
-use rustls::crypto::{ring as provider, CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::client::{Resumption, verify_server_name};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, ring as provider};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme};
+use rustls_platform_verifier::Verifier;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate, X509Name};
 use x509_parser::public_key::PublicKey;
 
@@ -88,9 +88,7 @@ impl Problem {
                  authority is unknown here, or the server doesn't send the intermediate certificates"
                     .to_owned()
             }
-            Problem::IssuerExpired => {
-                "An intermediate or root certificate is outside its validity period".to_owned()
-            }
+            Problem::IssuerExpired => "An intermediate or root certificate is outside its validity period".to_owned(),
             Problem::WeakSignature(algorithm) => {
                 format!("The certificate's {algorithm} signature is no longer considered secure")
             }
@@ -256,11 +254,12 @@ struct Trust {
 
 /// The settings of every connection, and where the certificate of the last one
 /// is recorded.
-fn client_config(versions: &[&'static rustls::SupportedProtocolVersion]) -> (ClientConfig, Arc<Mutex<Option<Presented>>>) {
+fn client_config(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> (ClientConfig, Arc<Mutex<Option<Presented>>>) {
     let provider = crypto_provider();
     let presented = Arc::new(Mutex::new(None));
-    let recorder =
-        Recorder { algorithms: provider.signature_verification_algorithms, presented: presented.clone() };
+    let recorder = Recorder { algorithms: provider.signature_verification_algorithms, presented: presented.clone() };
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .expect("ring supports TLS 1.2 and 1.3")
@@ -311,10 +310,7 @@ impl TlsClient {
     /// wrong with it. Also there if the handshake failed later on.
     pub async fn take_report(&mut self) -> Option<Arc<CertReport>> {
         let presented = self.presented.lock().unwrap().take()?;
-        let known = self
-            .trust
-            .take()
-            .filter(|t| t.chain == presented.chain && t.checked.elapsed() < TRUST_RECHECK);
+        let known = self.trust.take().filter(|t| t.chain == presented.chain && t.checked.elapsed() < TRUST_RECHECK);
         let trust = match known {
             Some(trust) => trust,
             None => {
@@ -544,10 +540,9 @@ fn tls_error(e: &std::io::Error) -> Option<&rustls::Error> {
 /// `None` if TLS isn't to blame.
 pub fn tls_failure(e: &std::io::Error, port: u16) -> Option<PingResult> {
     let (short, detail) = match tls_error(e)? {
-        rustls::Error::InvalidMessage(_) => (
-            "not SSL",
-            format!("Port {port} is open, but what answered isn't TLS - it may be plain HTTP ({e})"),
-        ),
+        rustls::Error::InvalidMessage(_) => {
+            ("not SSL", format!("Port {port} is open, but what answered isn't TLS - it may be plain HTTP ({e})"))
+        }
         rustls::Error::AlertReceived(alert) => {
             use rustls::AlertDescription as A;
             let hint = match alert {
@@ -563,7 +558,9 @@ pub fn tls_failure(e: &std::io::Error, port: u16) -> Option<PingResult> {
         }
         rustls::Error::PeerIncompatible(_) => (
             "SSL failed",
-            format!("The server on port {port} offers no TLS version or encryption in common; TLS 1.2 and 1.3 are supported ({e})"),
+            format!(
+                "The server on port {port} offers no TLS version or encryption in common; TLS 1.2 and 1.3 are supported ({e})"
+            ),
         ),
         _ => ("SSL failed", format!("The TLS connection to port {port} failed ({e})")),
     };
@@ -574,8 +571,8 @@ pub fn tls_failure(e: &std::io::Error, port: u16) -> Option<PingResult> {
 pub(super) mod tests {
     use super::*;
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
-    use rustls::client::WebPkiServerVerifier;
     use rustls::RootCertStore;
+    use rustls::client::WebPkiServerVerifier;
 
     type Ca = CertifiedIssuer<'static, KeyPair>;
 

@@ -56,11 +56,9 @@ pub(super) fn expand_target_part(part: &str) -> Option<Result<Vec<(IpAddr, u32)>
 fn expand_cidr(base: IpAddr, prefix_len: u8) -> Result<Vec<IpAddr>, String> {
     match base {
         IpAddr::V4(v4) => expand_cidr_v4(v4, prefix_len),
-        IpAddr::V6(_) => {
-            Err("IPv6 CIDR sweeps aren't supported - the ranges are far too large to \
+        IpAddr::V6(_) => Err("IPv6 CIDR sweeps aren't supported - the ranges are far too large to \
                  enumerate. Ping the addresses individually instead."
-                .to_owned())
-        }
+            .to_owned()),
     }
 }
 

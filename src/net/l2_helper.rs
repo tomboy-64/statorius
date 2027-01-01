@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::dhcp_sniffer;
 use super::l2_engine::{self, Change, L2Job};
@@ -68,13 +68,7 @@ async fn work_for_gui(endpoint: String) {
     let ctx = match l2_frame::resolve_default_interface() {
         Ok(ctx) => ctx,
         Err(e) => {
-            let _ = send(
-                &writer,
-                &L2Message::Failed {
-                    reason: super::l2_manager::no_interface(e),
-                },
-            )
-                .await;
+            let _ = send(&writer, &L2Message::Failed { reason: super::l2_manager::no_interface(e) }).await;
             return;
         }
     };
@@ -109,12 +103,8 @@ async fn work_for_gui(endpoint: String) {
         return;
     }
     let (changes_tx, changes) = mpsc::unbounded_channel();
-    let following = l2_engine::follow_network_changes(
-        ctx,
-        job_tx.clone(),
-        changes_tx,
-        l2_engine::NETWORK_CHECK_INTERVAL,
-    );
+    let following =
+        l2_engine::follow_network_changes(ctx, job_tx.clone(), changes_tx, l2_engine::NETWORK_CHECK_INTERVAL);
     tokio::spawn(following);
     let (news_tx, news) = mpsc::unbounded_channel();
     tokio::spawn(sniff(dhcp_rx, changes, news_tx));
@@ -268,12 +258,8 @@ pub(super) mod tests {
         let (read_half, write_half) = tokio::io::split(helper);
         let (job_tx, _jobs) = mpsc::unbounded_channel();
         let (_, dhcp_rx) = mpsc::unbounded_channel(); // closed, as if it never started
-        let serving = tokio::spawn(serve(
-            l2_ipc::request_receiver(read_half),
-            Arc::new(Mutex::new(write_half)),
-            job_tx,
-            dhcp_rx,
-        ));
+        let serving =
+            tokio::spawn(serve(l2_ipc::request_receiver(read_half), Arc::new(Mutex::new(write_half)), job_tx, dhcp_rx));
         let before = cpu_time();
         tokio::time::sleep(Duration::from_millis(600)).await;
         let used = cpu_time() - before;
@@ -286,7 +272,10 @@ pub(super) mod tests {
     #[tokio::test]
     async fn the_dhcp_capture_starts_again_with_the_engine() {
         use crate::net::dhcp_sniffer::tests::v6_frame;
-        use crate::net::l2_engine::{open_capture, veth_tests::{Cable, network}};
+        use crate::net::l2_engine::{
+            open_capture,
+            veth_tests::{Cable, network},
+        };
 
         let net = network(23);
         let Some(cable) = Cable::new("g", &format!("{net}.1/24"), None) else { return };

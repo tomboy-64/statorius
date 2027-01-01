@@ -23,8 +23,8 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::rustls::pki_types::ServerName;
 
-use super::backend::{connect_failure, socket_addr, PingBackend};
-use super::tls::{tls_failure, CertReport, TlsClient};
+use super::backend::{PingBackend, connect_failure, socket_addr};
+use super::tls::{CertReport, TlsClient, tls_failure};
 use crate::state::PingResult;
 
 /// Port an HTTP ping uses when none is given.
@@ -109,11 +109,7 @@ impl HttpRequest {
             // An interface zone is local to this machine and never sent.
             (None, IpAddr::V6(v6)) => format!("[{v6}]"),
         };
-        if port == default_port(self.tls) || has_port(&host) {
-            host
-        } else {
-            format!("{host}:{port}")
-        }
+        if port == default_port(self.tls) || has_port(&host) { host } else { format!("{host}:{port}") }
     }
 
     pub fn url(&self, target: IpAddr, port: u16) -> String {
@@ -257,7 +253,10 @@ enum Head {
     /// Could still become a status line.
     Incomplete,
     NotHttp,
-    Status { code: u16, line: String },
+    Status {
+        code: u16,
+        line: String,
+    },
 }
 
 fn parse_head(mut data: &[u8]) -> Head {
@@ -316,7 +315,10 @@ impl HttpBackend {
     fn lost(&self, e: std::io::Error) -> PingResult {
         tls_failure(&e, self.port).unwrap_or_else(|| PingResult::Rejected {
             short: "connection lost".to_owned(),
-            detail: format!("Port {} is open, but the connection broke before an HTTP response arrived ({e})", self.port),
+            detail: format!(
+                "Port {} is open, but the connection broke before an HTTP response arrived ({e})",
+                self.port
+            ),
         })
     }
 
@@ -335,7 +337,10 @@ impl HttpBackend {
             Ok(mut stream) => self.exchange(&mut stream, target, start).await,
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => PingResult::Rejected {
                 short: "SSL closed".to_owned(),
-                detail: format!("Port {} is open, but the server closed the connection during the TLS handshake", self.port),
+                detail: format!(
+                    "Port {} is open, but the server closed the connection during the TLS handshake",
+                    self.port
+                ),
             },
             Err(e) => self.lost(e),
         }
@@ -370,7 +375,10 @@ impl HttpBackend {
                 if data.is_empty() {
                     return PingResult::Rejected {
                         short: "closed".to_owned(),
-                        detail: format!("Port {} is open, but the server closed the connection without an HTTP response", self.port),
+                        detail: format!(
+                            "Port {} is open, but the server closed the connection without an HTTP response",
+                            self.port
+                        ),
                     };
                 }
                 // A status line cut off right before its line break is complete.
@@ -576,8 +584,8 @@ mod tests {
     /// Serves one TLS connection with a self-signed certificate for
     /// `a.example`, answering the request with `reply`.
     async fn probe_tls(host: &str, reply: &'static str) -> (PingResult, Option<Arc<CertReport>>) {
-        use tokio_rustls::rustls::pki_types::PrivateKeyDer;
         use tokio_rustls::rustls::ServerConfig;
+        use tokio_rustls::rustls::pki_types::PrivateKeyDer;
         let (cert, key) = super::super::tls::tests::server_identity("a.example");
         let config = ServerConfig::builder_with_provider(super::super::tls::crypto_provider())
             .with_safe_default_protocol_versions()

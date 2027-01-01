@@ -1,12 +1,12 @@
+use eframe::egui;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-use eframe::egui;
 
 use crate::net::dns_history::{DnsHistory, Outcome};
 use crate::net::dns_ping::{AnswerContent, DnsReply};
 use crate::net::history::{Entry, History, HttpHistory, HttpOutcome, MAX_ENTRIES, MAX_OUTCOMES};
 use crate::net::l2_ipc::L2Neighbor;
-use crate::net::tls::{format_time, CertReport};
+use crate::net::tls::{CertReport, format_time};
 use crate::state::PingResult;
 
 use super::dns_tab::render_dns_answer;
@@ -53,12 +53,11 @@ pub(super) fn render_last_indicator(ui: &mut egui::Ui, last_result: &Option<Ping
                 .on_hover_text("No reply within the timeout (probe or answer lost, or filtered)");
         }
         Some(PingResult::Silent) => {
-            ui.colored_label(AMBER, "no reply")
-                .on_hover_text(
-                    "No reply within the timeout. For UDP that means the port is open or \
+            ui.colored_label(AMBER, "no reply").on_hover_text(
+                "No reply within the timeout. For UDP that means the port is open or \
                      filtered - an empty datagram gets no answer from most services - not \
                      necessarily a failure.",
-                );
+            );
         }
         Some(PingResult::Rejected { short, detail }) => {
             ui.colored_label(RED, short.as_str()).on_hover_text(detail.as_str());
@@ -88,8 +87,7 @@ pub(super) fn render_last_code_indicator(
         ui.spacing_mut().item_spacing.x = 0.0;
         render_last_indicator(ui, last_result);
         if last_result.as_ref().is_some_and(|r| r.rtt().is_none()) {
-            ui.colored_label(RED, " \u{b7} none")
-                .on_hover_text(none_hover);
+            ui.colored_label(RED, " \u{b7} none").on_hover_text(none_hover);
         }
     });
 }
@@ -101,11 +99,7 @@ pub(super) fn render_last_code_indicator(
 /// pinging began) and appends a `*` to flag that nothing has answered yet.
 /// The `*` disappears by itself the moment `last_updated` becomes `Some`.
 /// Shared by the plain ping list and the L2 pinger list.
-pub(super) fn render_since_indicator(
-    ui: &mut egui::Ui,
-    last_updated: &Option<Instant>,
-    started_at: Instant,
-) {
+pub(super) fn render_since_indicator(ui: &mut egui::Ui, last_updated: &Option<Instant>, started_at: Instant) {
     match last_updated {
         Some(instant) => {
             ui.label(format_elapsed(instant.elapsed()));
@@ -146,13 +140,9 @@ pub(super) fn render_average_indicator(ui: &mut egui::Ui, history: &VecDeque<Opt
         (egui::Color32::from_rgb(140, 30, 30), "no response".to_owned())
     };
 
-    let badge = egui::Frame::NONE
-        .fill(bg)
-        .corner_radius(4.0)
-        .inner_margin(6.0)
-        .show(ui, |ui| {
-            ui.colored_label(egui::Color32::WHITE, text);
-        });
+    let badge = egui::Frame::NONE.fill(bg).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
+        ui.colored_label(egui::Color32::WHITE, text);
+    });
 
     badge.response.on_hover_ui(|ui| {
         ui.strong(format!("Last {} ping(s), newest first:", history.len()));
@@ -173,15 +163,8 @@ pub(super) fn render_average_indicator(ui: &mut egui::Ui, history: &VecDeque<Opt
 }
 
 fn rolling_average(history: &VecDeque<Option<Duration>>) -> Option<Duration> {
-    let (sum, count) = history
-        .iter()
-        .flatten()
-        .fold((Duration::ZERO, 0u32), |(sum, count), d| (sum + *d, count + 1));
-    if count == 0 {
-        None
-    } else {
-        Some(sum / count)
-    }
+    let (sum, count) = history.iter().flatten().fold((Duration::ZERO, 0u32), |(sum, count), d| (sum + *d, count + 1));
+    if count == 0 { None } else { Some(sum / count) }
 }
 
 /// Ping-tab variant of the rolling-average badge, working on the full
@@ -192,13 +175,9 @@ fn rolling_average(history: &VecDeque<Option<Duration>>) -> Option<Duration> {
 /// `warning` turns the green into amber, as in the "Last" column. Hovering
 /// lists the window newest first, each with its own reason.
 pub(super) fn render_ping_average_indicator(ui: &mut egui::Ui, samples: &VecDeque<PingResult>, warning: bool) {
-    let durations: VecDeque<Option<Duration>> = samples
-        .iter()
-        .map(PingResult::rtt)
-        .collect();
+    let durations: VecDeque<Option<Duration>> = samples.iter().map(PingResult::rtt).collect();
     let average = rolling_average(&durations);
-    let all_silent =
-        !samples.is_empty() && samples.iter().all(|s| matches!(s, PingResult::Silent));
+    let all_silent = !samples.is_empty() && samples.iter().all(|s| matches!(s, PingResult::Silent));
     let any_rejected = samples.iter().any(|s| matches!(s, PingResult::Rejected { .. }));
 
     let (bg, text) = if samples.is_empty() {
@@ -214,13 +193,9 @@ pub(super) fn render_ping_average_indicator(ui: &mut egui::Ui, samples: &VecDequ
         (egui::Color32::from_rgb(140, 30, 30), "no response".to_owned())
     };
 
-    let badge = egui::Frame::NONE
-        .fill(bg)
-        .corner_radius(4.0)
-        .inner_margin(6.0)
-        .show(ui, |ui| {
-            ui.colored_label(egui::Color32::WHITE, text);
-        });
+    let badge = egui::Frame::NONE.fill(bg).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
+        ui.colored_label(egui::Color32::WHITE, text);
+    });
 
     badge.response.on_hover_ui(|ui| {
         ui.strong(format!("Last {} ping(s), newest first:", samples.len()));
@@ -309,8 +284,7 @@ pub(super) fn render_dns_result(ui: &mut egui::Ui, last_result: &Option<PingResu
             results.push(text);
         }
     }
-    ui.label(shorten(&results.join(" | ")))
-        .on_hover_ui(|ui| render_dns_replies(ui, replies));
+    ui.label(shorten(&results.join(" | "))).on_hover_ui(|ui| render_dns_replies(ui, replies));
     if replies.len() > 1 {
         ui.colored_label(AMBER, format!("{} different answers", replies.len())).on_hover_text(
             "This one query got several answers that contradict each other. That can mean \
@@ -409,13 +383,7 @@ pub(super) fn render_mac_history(ui: &mut egui::Ui, neighbors: &History<L2Neighb
 
 /// Contents of an HTTP pinger's history window: the status codes and, with
 /// SSL, the certificates as a second page.
-pub(super) fn render_http_history(
-    ui: &mut egui::Ui,
-    history: &HttpHistory,
-    tls: bool,
-    attempts: u32,
-    successes: u32,
-) {
+pub(super) fn render_http_history(ui: &mut egui::Ui, history: &HttpHistory, tls: bool, attempts: u32, successes: u32) {
     ui.label(format!(
         "{attempts} requests, {successes} answered, {} without a status code",
         attempts.saturating_sub(successes)
@@ -456,7 +424,8 @@ pub(super) fn render_http_history(
     let titles = ["Status", "Issued to", "Issued by", "Valid until", "SHA-256"];
     render_history(ui, &history.certs, "Different certificates", hover, &titles, |ui, entry| {
         let cert = &*entry.outcome;
-        let (color, status) = if cert.problems.is_empty() { (GREEN, "valid".to_owned()) } else { (AMBER, cert.verdict()) };
+        let (color, status) =
+            if cert.problems.is_empty() { (GREEN, "valid".to_owned()) } else { (AMBER, cert.verdict()) };
         let start = &cert.fingerprint[..cert.fingerprint.len().min(11)];
         let cells = [
             egui::RichText::new(status).color(color),
@@ -557,9 +526,8 @@ fn render_history<O>(
             format_elapsed(e.last.elapsed())
         });
         ui.add_space(8.0);
-        ui.strong("Timeline, newest first").on_hover_text(format!(
-            "Consecutive equal results are one line. Keeps the last {MAX_ENTRIES} lines."
-        ));
+        ui.strong("Timeline, newest first")
+            .on_hover_text(format!("Consecutive equal results are one line. Keeps the last {MAX_ENTRIES} lines."));
         history_grid(ui, "timeline", "From \u{2013} to", titles, history.timeline.iter().rev(), &cells, |e| {
             if e.attempts == 1 {
                 format_elapsed(e.first.elapsed())

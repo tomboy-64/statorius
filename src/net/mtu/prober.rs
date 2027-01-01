@@ -15,9 +15,16 @@ use crate::net::interfaces;
 pub enum Echo {
     Reply(Duration),
     /// A router (or this computer, if `from` is `None`) can't pass it on.
-    TooBig { mtu: Option<u32>, from: Option<IpAddr>, rtt: Duration },
+    TooBig {
+        mtu: Option<u32>,
+        from: Option<IpAddr>,
+        rtt: Duration,
+    },
     /// Its TTL ended at this router.
-    Expired { from: IpAddr, rtt: Duration },
+    Expired {
+        from: IpAddr,
+        rtt: Duration,
+    },
     Unreachable(String),
     Silence,
     Failed(String),
@@ -42,12 +49,19 @@ pub enum NoConnection {
 /// What happened to one segment.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Segment {
-    Acknowledged { rtt: Duration, retransmitted: u32 },
+    Acknowledged {
+        rtt: Duration,
+        retransmitted: u32,
+    },
     /// The system learned that the path is narrower.
-    TooBig { mtu: u32 },
+    TooBig {
+        mtu: u32,
+    },
     /// The system can't send one of this size, only up to this one.
     Limited(u32),
-    Silence { retransmitted: u32 },
+    Silence {
+        retransmitted: u32,
+    },
     NoConnection(NoConnection),
 }
 

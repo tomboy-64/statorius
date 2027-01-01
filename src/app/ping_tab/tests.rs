@@ -1,16 +1,16 @@
-use super::*;
 use super::form::PingMethodChoice;
 use super::target::{expand_target_part, hostname_in};
+use super::*;
+use crate::app::test_support::{ListFile, Screen, TestApp, test_app};
+use crate::net::dns_ping::DnsPingQuery;
 use crate::net::dns_ping::{AnswerContent, DnsReply};
 use crate::net::dns_query::{DnsAnswer, ResponseFlags};
-use crate::net::dns_ping::DnsPingQuery;
 use crate::net::http_ping::HttpRequest;
 use crate::net::tls::{CertReport, Problem};
 use crate::state::{DEFAULT_ICMP_PAYLOAD_SIZE, PingResult};
+use hickory_resolver::proto::rr::RecordType;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use hickory_resolver::proto::rr::RecordType;
-use crate::app::test_support::{ListFile, Screen, TestApp, test_app};
 
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
@@ -19,10 +19,7 @@ fn ip(s: &str) -> IpAddr {
 #[test]
 fn literals_cidr_and_hostnames_are_told_apart() {
     assert_eq!(expand_target_part("10.0.0.1"), Some(Ok(vec![(ip("10.0.0.1"), 0)])));
-    assert_eq!(
-        expand_target_part("10.0.0.0/30"),
-        Some(Ok(vec![(ip("10.0.0.1"), 0), (ip("10.0.0.2"), 0)]))
-    );
+    assert_eq!(expand_target_part("10.0.0.0/30"), Some(Ok(vec![(ip("10.0.0.1"), 0), (ip("10.0.0.2"), 0)])));
     assert_eq!(expand_target_part("example.com"), None);
 }
 
@@ -128,10 +125,7 @@ fn the_fields_decide_the_method() {
     t.app.ping.form.icmp_size = "65507".to_owned();
     assert_eq!(t.app.ping.form.ping_method(None), Ok(PingMethod::Icmp { payload_size: 65_507 }));
     t.app.ping.form.icmp_size = String::new();
-    assert_eq!(
-        t.app.ping.form.ping_method(None),
-        Ok(PingMethod::Icmp { payload_size: DEFAULT_ICMP_PAYLOAD_SIZE })
-    );
+    assert_eq!(t.app.ping.form.ping_method(None), Ok(PingMethod::Icmp { payload_size: DEFAULT_ICMP_PAYLOAD_SIZE }));
 }
 
 #[test]
@@ -172,9 +166,7 @@ fn the_count_is_empty_or_positive() {
 fn resolve(t: &mut TestApp, answer: Result<Vec<IpAddr>, String>) {
     t.app.ping.form.target = "example.com".to_owned();
     t.app.ping.submit(&[]);
-    let Ok(DnsCommand::Resolve { name, respond_to, .. }) = t.lookups.try_recv() else {
-        panic!("no lookup")
-    };
+    let Ok(DnsCommand::Resolve { name, respond_to, .. }) = t.lookups.try_recv() else { panic!("no lookup") };
     assert_eq!(name, "example.com");
     respond_to.send(answer).unwrap();
     t.app.ping.poll_lookups();
@@ -227,13 +219,10 @@ fn a_loaded_list_resolves_names_and_reports_bad_lines() {
     let mut t = test_app();
     t.app.ping.lists.load(&file.name);
     t.app.ping.poll(&[]);
-    for (expected, answer) in
-        [("good.example", Ok(vec![ip("192.0.2.9")])), ("bad.example", Err("NXDOMAIN".to_owned()))]
+    for (expected, answer) in [("good.example", Ok(vec![ip("192.0.2.9")])), ("bad.example", Err("NXDOMAIN".to_owned()))]
     {
         t.app.ping.poll(&[]);
-        let Ok(DnsCommand::Resolve { name, respond_to, .. }) = t.lookups.try_recv() else {
-            panic!("no lookup")
-        };
+        let Ok(DnsCommand::Resolve { name, respond_to, .. }) = t.lookups.try_recv() else { panic!("no lookup") };
         assert_eq!(name, expected);
         assert!(started(&mut t).is_empty(), "started before the list was complete");
         respond_to.send(answer).unwrap();
@@ -285,10 +274,9 @@ fn lookups_start_their_pings_on_any_tab() {
 #[test]
 fn several_targets_that_are_not_all_addresses_say_what_is_wrong() {
     let mut t = test_app();
-    for (text, expected) in [
-        ("192.0.2.1, web.example", "Enter 'web.example' on its own"),
-        ("192.0.2.1 192.0.2.2", "commas"),
-    ] {
+    for (text, expected) in
+        [("192.0.2.1, web.example", "Enter 'web.example' on its own"), ("192.0.2.1 192.0.2.2", "commas")]
+    {
         t.app.ping.form.target = text.to_owned();
         t.app.ping.submit(&[]);
         assert!(t.app.ping.error.as_ref().unwrap().contains(expected), "{:?}", t.app.ping.error);
@@ -662,7 +650,10 @@ fn every_result_has_its_color_and_explanation() {
 fn the_average_sums_up_the_window_and_lists_it_on_hover() {
     let tcp = || PingMethod::Tcp { port: 9 };
     for (results, badge) in [
-        (vec![PingResult::Success(Duration::from_millis(10)), PingResult::Success(Duration::from_millis(30))], "20.0ms"),
+        (
+            vec![PingResult::Success(Duration::from_millis(10)), PingResult::Success(Duration::from_millis(30))],
+            "20.0ms",
+        ),
         (vec![PingResult::Silent, PingResult::Silent], "no reply"),
         (vec![PingResult::Timeout, rejected()], "rejected"),
         (vec![PingResult::Timeout, PingResult::Error("x".to_owned())], "no response"),
@@ -711,7 +702,14 @@ fn ssl_results_have_the_agreed_colors() {
         (status(200), cert("aa", 60, &[]), "200", GREEN, "SSL: valid, 60 days left", GREEN),
         (status(503), cert("aa", 60, &[]), "503", GREEN, "SSL: valid", GREEN),
         (status(200), cert("aa", 5, &[]), "200", AMBER, "SSL: valid, 5 days left", AMBER),
-        (status(200), cert("aa", 60, &[Problem::SelfSigned, Problem::WrongName]), "200", AMBER, "SSL: self-signed, wrong name", AMBER),
+        (
+            status(200),
+            cert("aa", 60, &[Problem::SelfSigned, Problem::WrongName]),
+            "200",
+            AMBER,
+            "SSL: self-signed, wrong name",
+            AMBER,
+        ),
         (PingResult::Timeout, cert("aa", 60, &[Problem::Expired]), "none", RED, "SSL: expired", AMBER),
     ] {
         let (mut screen, _) = list_with(https(), &[result], Some(cert));

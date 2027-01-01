@@ -59,26 +59,17 @@ pub fn probe_l2_readiness() -> L2Readiness {
 #[cfg(not(windows))]
 pub fn probe_l2_readiness() -> L2Readiness {
     match find_probe_target_and_test() {
-        FindResult::NoDevices(e) => L2Readiness::Unavailable {
-            detail: format!("Could not enumerate network devices: {e}"),
-        },
-        FindResult::NoUsableDevice => L2Readiness::Unavailable {
-            detail: "pcap reported zero network devices on this system.".to_owned(),
-        },
-        FindResult::Probed {
-            name,
-            result: Ok(()),
-        } => L2Readiness::Ready {
-            detail: format!("Verified: opened '{name}' in promiscuous mode."),
-        },
-        FindResult::Probed {
-            name,
-            result: Err(e),
-        } => L2Readiness::NeedsElevation {
-            detail: format!(
-                "Opening '{name}' in promiscuous mode failed: {e}. {}",
-                platform_requirements()
-            ),
+        FindResult::NoDevices(e) => {
+            L2Readiness::Unavailable { detail: format!("Could not enumerate network devices: {e}") }
+        }
+        FindResult::NoUsableDevice => {
+            L2Readiness::Unavailable { detail: "pcap reported zero network devices on this system.".to_owned() }
+        }
+        FindResult::Probed { name, result: Ok(()) } => {
+            L2Readiness::Ready { detail: format!("Verified: opened '{name}' in promiscuous mode.") }
+        }
+        FindResult::Probed { name, result: Err(e) } => L2Readiness::NeedsElevation {
+            detail: format!("Opening '{name}' in promiscuous mode failed: {e}. {}", platform_requirements()),
         },
     }
 }
@@ -87,10 +78,7 @@ pub fn probe_l2_readiness() -> L2Readiness {
 enum FindResult {
     NoDevices(crate::pcap::Error),
     NoUsableDevice,
-    Probed {
-        name: String,
-        result: Result<(), crate::pcap::Error>,
-    },
+    Probed { name: String, result: Result<(), crate::pcap::Error> },
 }
 
 /// Find a device we can genuinely open in promiscuous mode, and test it.
@@ -116,8 +104,7 @@ enum FindResult {
 /// outright. Excluded by name below rather than by flags, since there's no
 /// structured "this is a real Ethernet-style interface" flag to check.
 #[cfg(not(windows))]
-const NON_ETHERNET_PSEUDO_DEVICE_PREFIXES: &[&str] =
-    &["bluetooth", "nflog", "nfqueue", "usbmon", "dbus-", "any"];
+const NON_ETHERNET_PSEUDO_DEVICE_PREFIXES: &[&str] = &["bluetooth", "nflog", "nfqueue", "usbmon", "dbus-", "any"];
 
 #[cfg(not(windows))]
 fn find_probe_target_and_test() -> FindResult {
@@ -125,11 +112,7 @@ fn find_probe_target_and_test() -> FindResult {
         Ok(d) => d,
         Err(e) => return FindResult::NoDevices(e),
     };
-    devices.retain(|d| {
-        !NON_ETHERNET_PSEUDO_DEVICE_PREFIXES
-            .iter()
-            .any(|prefix| d.name.starts_with(prefix))
-    });
+    devices.retain(|d| !NON_ETHERNET_PSEUDO_DEVICE_PREFIXES.iter().any(|prefix| d.name.starts_with(prefix)));
     if devices.is_empty() {
         return FindResult::NoUsableDevice;
     }
@@ -150,10 +133,7 @@ fn find_probe_target_and_test() -> FindResult {
     // Every candidate failed. `last_failure` is guaranteed Some here since
     // we already returned early above for an empty device list.
     let (name, e) = last_failure.expect("devices was non-empty, so a failure was recorded");
-    FindResult::Probed {
-        name,
-        result: Err(e),
-    }
+    FindResult::Probed { name, result: Err(e) }
 }
 
 /// Briefly open (and immediately close, on scope exit) a promiscuous-mode
@@ -165,11 +145,7 @@ fn find_probe_target_and_test() -> FindResult {
 /// live interface.
 #[cfg(not(windows))]
 fn try_open_promiscuous(device: Device) -> Result<(), crate::pcap::Error> {
-    let _capture = Capture::from_device(device)?
-        .promisc(true)
-        .snaplen(65535)
-        .timeout(50)
-        .open()?;
+    let _capture = Capture::from_device(device)?.promisc(true).snaplen(65535).timeout(50).open()?;
     Ok(())
 }
 

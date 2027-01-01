@@ -4,7 +4,10 @@ use eframe::egui;
 use egui::{Align2, Color32, FontId, RichText, Stroke, pos2, vec2};
 use tokio::sync::mpsc;
 
-use crate::net::mtu::{BASE_SIZE, End, Family, LARGEST, Lane, LogEntry, MtuCommand, MtuState, Outcome, SMALLEST_IPV4, Scan, ScanRequest, Severity, tcp_headers};
+use crate::net::mtu::{
+    BASE_SIZE, End, Family, LARGEST, Lane, LogEntry, MtuCommand, MtuState, Outcome, SMALLEST_IPV4, Scan, ScanRequest,
+    Severity, tcp_headers,
+};
 use crate::net::scope::format_target;
 
 use super::dns_tab::DnsTab;
@@ -58,7 +61,9 @@ impl MtuForm {
             },
         };
         if port.is_none() && !self.ping {
-            return Err(if self.tcp { "Enter a TCP port, or tick \"Ping\"" } else { "Tick \"Ping\" or \"TCP\"" }.to_owned());
+            return Err(
+                if self.tcp { "Enter a TCP port, or tick \"Ping\"" } else { "Tick \"Ping\" or \"TCP\"" }.to_owned()
+            );
         }
         let ipv6 = self.family == Family::V6 || target.contains(':');
         let least = if ipv6 { BASE_SIZE } else { SMALLEST_IPV4 };
@@ -111,7 +116,9 @@ impl MtuTab {
                      MSS. This also works if routers don't report packets that are too big: a size counts as too \
                      big if it gets no answer several times while small packets pass.",
                 );
-                ui.label("Pings show the way to the target. An open TCP port adds the way back, and what TCP makes of it.");
+                ui.label(
+                    "Pings show the way to the target. An open TCP port adds the way back, and what TCP makes of it.",
+                );
                 return;
             };
             render_result(ui, scan);
@@ -135,7 +142,9 @@ impl MtuTab {
             ui.horizontal(|ui| {
                 ui.strong("Log");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let copy = ui.small_button("Copy report").on_hover_text("Copies the result, the messages and the log as text");
+                    let copy = ui
+                        .small_button("Copy report")
+                        .on_hover_text("Copies the result, the messages and the log as text");
                     if copy.clicked() {
                         ui.ctx().copy_text(report(scan));
                     }
@@ -215,7 +224,9 @@ fn headline(scan: &Scan) -> (String, String, Color32) {
     let gray = Color32::from_gray(70);
     let Some(mtu) = scan.mtu() else {
         return match scan.end {
-            Some((End::Failed, _)) => ("unknown".to_owned(), "nothing measured".to_owned(), Color32::from_rgb(140, 30, 30)),
+            Some((End::Failed, _)) => {
+                ("unknown".to_owned(), "nothing measured".to_owned(), Color32::from_rgb(140, 30, 30))
+            }
             Some(_) => ("unknown".to_owned(), "stopped".to_owned(), gray),
             None => ("...".to_owned(), "measuring".to_owned(), gray),
         };
@@ -229,7 +240,9 @@ fn headline(scan: &Scan) -> (String, String, Color32) {
     match scan.end {
         None => (number, "so far".to_owned(), gray),
         Some((End::Stopped, _)) => (number, "when stopped".to_owned(), gray),
-        Some(_) if scan.messages().iter().any(|message| message.about_mtu) => (number, mss, Color32::from_rgb(135, 100, 15)),
+        Some(_) if scan.messages().iter().any(|message| message.about_mtu) => {
+            (number, mss, Color32::from_rgb(135, 100, 15))
+        }
         Some(_) => (number, mss, Color32::from_rgb(35, 110, 35)),
     }
 }
@@ -241,7 +254,11 @@ fn facts(scan: &Scan) -> [Fact; 8] {
     let none = || "-".to_owned();
     let small = &scan.baseline;
     let answered = small.answered() > 0;
-    let round_trip = if answered { format!("{:.1} ms \u{b1} {:.1} ms", small.mean * 1000.0, small.deviation * 1000.0) } else { none() };
+    let round_trip = if answered {
+        format!("{:.1} ms \u{b1} {:.1} ms", small.mean * 1000.0, small.deviation * 1000.0)
+    } else {
+        none()
+    };
     let loss = match small.sent {
         0 => none(),
         sent if answered && small.lost > 0 => format!("{} of {sent} ({:.0} %)", small.lost, small.loss() * 100.0),
@@ -261,7 +278,9 @@ fn facts(scan: &Scan) -> [Fact; 8] {
     let icmp = match &scan.icmp.received {
         Some((Some(mtu), _)) => (format!("received, says {mtu}"), Some(GREEN)),
         Some((None, _)) => ("received".to_owned(), Some(GREEN)),
-        None if scan.icmp.silent => (if scan.end.is_some() { "missing" } else { "none received yet" }.to_owned(), Some(AMBER)),
+        None if scan.icmp.silent => {
+            (if scan.end.is_some() { "missing" } else { "none received yet" }.to_owned(), Some(AMBER))
+        }
         None => ("none received".to_owned(), None),
     };
     let mss = scan.mss.map_or_else(none, |(mss, or_more)| format!("{mss}{}", if or_more { " or more" } else { "" }));
@@ -297,11 +316,13 @@ fn render_result(ui: &mut egui::Ui, scan: &Scan) {
                 for (name, value, color) in [left, right] {
                     ui.weak(*name);
                     let text = RichText::new(value);
-                    ui.add(egui::Label::new(match color {
-                        Some(color) => text.color(*color),
-                        None => text,
-                    })
-                    .extend());
+                    ui.add(
+                        egui::Label::new(match color {
+                            Some(color) => text.color(*color),
+                            None => text,
+                        })
+                        .extend(),
+                    );
                 }
                 ui.end_row();
             }
@@ -316,10 +337,15 @@ fn render_status(ui: &mut egui::Ui, scan: &Scan) {
 
 /// Sizes to label on a scale: the ends, and round numbers between them.
 fn ticks(low: u32, high: u32) -> Vec<u32> {
-    let step = [10, 20, 40, 50, 100, 200, 500, 1000, 2000, 5000].into_iter().find(|step| (high - low) / step <= 8).unwrap_or(10_000);
+    let step = [10, 20, 40, 50, 100, 200, 500, 1000, 2000, 5000]
+        .into_iter()
+        .find(|step| (high - low) / step <= 8)
+        .unwrap_or(10_000);
     let near = (high - low) / 16;
     let mut ticks = vec![low];
-    ticks.extend((low / step + 1..=high / step).map(|i| i * step).filter(|size| *size > low + near && size + near < high));
+    ticks.extend(
+        (low / step + 1..=high / step).map(|i| i * step).filter(|size| *size > low + near && size + near < high),
+    );
     ticks.push(high);
     ticks.dedup();
     ticks
@@ -331,7 +357,11 @@ fn render_scale(ui: &mut egui::Ui, scan: &Scan) {
     const NAME: f32 = 50.0;
     const LANE: f32 = 22.0;
     let lanes: [(&str, &str, &Lane); 3] = [
-        ("Ping", "Echo requests that must not be fragmented, to the target. The replies may be fragmented on their way back.", &scan.ping),
+        (
+            "Ping",
+            "Echo requests that must not be fragmented, to the target. The replies may be fragmented on their way back.",
+            &scan.ping,
+        ),
         ("TCP out", "One TCP segment to the port, which the target has to acknowledge", &scan.tcp_out),
         ("TCP in", "What the target sends if the announced MSS allows packets of this size", &scan.tcp_in),
     ];
@@ -469,7 +499,8 @@ fn report(scan: &Scan) -> String {
         let passed = lane.passed.map(|size| format!("{size} passed"));
         let too_big = lane.too_big.map(|size| format!("{size} is too big"));
         let parts: Vec<String> = [passed, too_big, lane.note.clone()].into_iter().flatten().collect();
-        let _ = writeln!(text, "{name:20}{}", if parts.is_empty() { "not measured".to_owned() } else { parts.join(", ") });
+        let _ =
+            writeln!(text, "{name:20}{}", if parts.is_empty() { "not measured".to_owned() } else { parts.join(", ") });
     }
     text.push('\n');
     for message in scan.messages() {

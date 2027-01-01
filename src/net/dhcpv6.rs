@@ -88,8 +88,8 @@ struct Lookup {
 fn lookup() -> &'static Lookup {
     static LOOKUP: OnceLock<Lookup> = OnceLock::new();
     LOOKUP.get_or_init(|| {
-        let table: LookupTable = serde_json::from_str(LOOKUP_JSON)
-            .expect("dhcpv6_options.json is bundled at compile time and must parse");
+        let table: LookupTable =
+            serde_json::from_str(LOOKUP_JSON).expect("dhcpv6_options.json is bundled at compile time and must parse");
         Lookup {
             options: table.options.into_iter().map(|o| (o.code, o.def)).collect(),
             message_types: table.message_types.into_iter().map(|m| (m.code, m.name)).collect(),
@@ -99,19 +99,11 @@ fn lookup() -> &'static Lookup {
 }
 
 fn message_type_name(code: u8) -> String {
-    lookup()
-        .message_types
-        .get(&u16::from(code))
-        .cloned()
-        .unwrap_or_else(|| format!("Unknown ({code})"))
+    lookup().message_types.get(&u16::from(code)).cloned().unwrap_or_else(|| format!("Unknown ({code})"))
 }
 
 fn option_name(code: u16) -> String {
-    lookup()
-        .options
-        .get(&code)
-        .map(|d| d.name.clone())
-        .unwrap_or_else(|| format!("Unknown option {code}"))
+    lookup().options.get(&code).map(|d| d.name.clone()).unwrap_or_else(|| format!("Unknown option {code}"))
 }
 
 /// A short explainer plus the defining standard of an option, for the hover
@@ -307,9 +299,7 @@ fn collect_addresses(options: &[(u16, Vec<u8>)]) -> Vec<String> {
 fn type_label(format: Option<&str>) -> String {
     match format {
         Some("duid") => "DUID (variable length)".to_owned(),
-        Some("ia-na") | Some("ia-pd") => {
-            "identity association: IAID, T1, T2 (32 bits each) and sub-options".to_owned()
-        }
+        Some("ia-na") | Some("ia-pd") => "identity association: IAID, T1, T2 (32 bits each) and sub-options".to_owned(),
         Some("ia-ta") => "identity association: IAID (32 bits) and sub-options".to_owned(),
         Some("ia-addr") => "IPv6 address, preferred/valid lifetimes and sub-options".to_owned(),
         Some("ia-prefix") => "lifetimes, prefix length and IPv6 prefix".to_owned(),
@@ -362,22 +352,17 @@ fn format_value(format: &str, raw: &[u8]) -> String {
         "ia-prefix" => describe_sub(OPT_IAPREFIX, raw),
         "ipv6" => ipv6_at(raw, 0).map_or_else(|| dhcp::format_hex(raw), |a| a.to_string()),
         "ipv6-list" => {
-            let addrs: Vec<String> = raw
-                .as_chunks::<16>().0.iter()
-                .filter_map(|c| ipv6_at(c, 0))
-                .map(|a| a.to_string())
-                .collect();
-            if addrs.is_empty() || !raw.len().is_multiple_of(16) {
-                dhcp::format_hex(raw)
-            } else {
-                addrs.join("\n")
-            }
+            let addrs: Vec<String> =
+                raw.as_chunks::<16>().0.iter().filter_map(|c| ipv6_at(c, 0)).map(|a| a.to_string()).collect();
+            if addrs.is_empty() || !raw.len().is_multiple_of(16) { dhcp::format_hex(raw) } else { addrs.join("\n") }
         }
         "option-code-list" => {
             if raw.is_empty() || !raw.len().is_multiple_of(2) {
                 return dhcp::format_hex(raw);
             }
-            raw.as_chunks::<2>().0.iter()
+            raw.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| {
                     let code = u16::from_be_bytes([c[0], c[1]]);
                     format!("{} ({code})", option_name(code))
@@ -389,7 +374,9 @@ fn format_value(format: &str, raw: &[u8]) -> String {
             if raw.is_empty() || !raw.len().is_multiple_of(2) {
                 return dhcp::format_hex(raw);
             }
-            raw.as_chunks::<2>().0.iter()
+            raw.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_be_bytes([c[0], c[1]]).to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -418,10 +405,7 @@ fn format_value(format: &str, raw: &[u8]) -> String {
             },
             None => dhcp::format_hex(raw),
         },
-        "message-type" => raw
-            .first()
-            .map(|c| message_type_name(*c))
-            .unwrap_or_else(|| dhcp::format_hex(raw)),
+        "message-type" => raw.first().map(|c| message_type_name(*c)).unwrap_or_else(|| dhcp::format_hex(raw)),
         // "empty", "string", "u8", "u16", "u32", "duration-secs", "hex" and
         // anything unrecognized: the same rendering as DHCPv4.
         other => dhcp::format_value(other, raw),
@@ -447,10 +431,7 @@ fn format_duid(raw: &[u8]) -> String {
             _ => dhcp::format_hex(raw),
         },
         2 => match u32_at(raw, 2) {
-            Some(enterprise) => format!(
-                "DUID-EN, enterprise {enterprise}, id {}",
-                dhcp::format_hex(&raw[6..])
-            ),
+            Some(enterprise) => format!("DUID-EN, enterprise {enterprise}, id {}", dhcp::format_hex(&raw[6..])),
             None => dhcp::format_hex(raw),
         },
         3 => match hardware(2) {
@@ -461,8 +442,7 @@ fn format_duid(raw: &[u8]) -> String {
             let u = &raw[2..];
             format!(
                 "DUID-UUID, {:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12],
-                u[13], u[14], u[15]
+                u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]
             )
         }
         _ => format!("DUID type {kind}, {}", dhcp::format_hex(&raw[2..])),
@@ -498,8 +478,7 @@ fn describe_sub(code: u16, data: &[u8]) -> String {
     match code {
         OPT_IAADDR => match (ipv6_at(data, 0), u32_at(data, 16), u32_at(data, 20)) {
             (Some(addr), Some(preferred), Some(valid)) => {
-                let mut text =
-                    format!("address {addr} (preferred {}, valid {})", life(preferred), life(valid));
+                let mut text = format!("address {addr} (preferred {}, valid {})", life(preferred), life(valid));
                 for (c, d) in scan_options(&data[24..]) {
                     text.push_str("\n  ");
                     text.push_str(&describe_sub(c, &d));
@@ -510,11 +489,7 @@ fn describe_sub(code: u16, data: &[u8]) -> String {
         },
         OPT_IAPREFIX => match (u32_at(data, 0), u32_at(data, 4), data.get(8), ipv6_at(data, 9)) {
             (Some(preferred), Some(valid), Some(len), Some(prefix)) => {
-                let mut text = format!(
-                    "prefix {prefix}/{len} (preferred {}, valid {})",
-                    life(preferred),
-                    life(valid)
-                );
+                let mut text = format!("prefix {prefix}/{len} (preferred {}, valid {})", life(preferred), life(valid));
                 for (c, d) in scan_options(&data[25..]) {
                     text.push_str("\n  ");
                     text.push_str(&describe_sub(c, &d));
@@ -533,17 +508,9 @@ fn format_status(raw: &[u8]) -> String {
     let Some(code) = raw.get(..2).map(|b| u16::from_be_bytes([b[0], b[1]])) else {
         return dhcp::format_hex(raw);
     };
-    let name = lookup()
-        .status_codes
-        .get(&code)
-        .cloned()
-        .unwrap_or_else(|| format!("code {code}"));
+    let name = lookup().status_codes.get(&code).cloned().unwrap_or_else(|| format!("code {code}"));
     let message = String::from_utf8_lossy(&raw[2..]);
-    if message.is_empty() {
-        name
-    } else {
-        format!("{name}: {message}")
-    }
+    if message.is_empty() { name } else { format!("{name}: {message}") }
 }
 
 /// Domain names in DNS label encoding (RFC 1035 §3.1, no compression), one
@@ -601,11 +568,9 @@ pub(super) fn length_prefixed_list(raw: &[u8]) -> Option<Vec<&[u8]>> {
 
 fn format_user_class(raw: &[u8]) -> String {
     match length_prefixed_list(raw) {
-        Some(entries) if !entries.is_empty() => entries
-            .iter()
-            .map(|e| format!("\"{}\"", String::from_utf8_lossy(e)))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Some(entries) if !entries.is_empty() => {
+            entries.iter().map(|e| format!("\"{}\"", String::from_utf8_lossy(e))).collect::<Vec<_>>().join("\n")
+        }
         _ => dhcp::format_hex(raw),
     }
 }
@@ -754,10 +719,7 @@ mod tests {
         relay.extend(opt(OPT_RELAY_MSG, &inner));
         let msg = parse_dhcpv6_message(&relay, None, SRC, DST).unwrap();
         assert_eq!(msg.xid, 0x123456, "transaction id comes from the carried message");
-        assert_eq!(
-            msg.message_type,
-            "RELAY-FORW (hop 0, link 2001:db8:5::1, peer fe80::1) carrying SOLICIT"
-        );
+        assert_eq!(msg.message_type, "RELAY-FORW (hop 0, link 2001:db8:5::1, peer fe80::1) carrying SOLICIT");
         assert!(msg.client_duid.as_deref().unwrap().starts_with("DUID-LL, Ethernet 11:22:33:44:55:66"));
         // Relay options first (Interface-Id, Relay Message), then the client's.
         let names: Vec<&str> = msg.options.iter().map(|o| o.name.as_str()).collect();
@@ -791,20 +753,14 @@ mod tests {
 
     #[test]
     fn duids_are_described() {
-        assert_eq!(
-            format_duid(&DUID_LL),
-            "DUID-LL, Ethernet 11:22:33:44:55:66"
-        );
+        assert_eq!(format_duid(&DUID_LL), "DUID-LL, Ethernet 11:22:33:44:55:66");
         let mut en = vec![0, 2];
         en.extend(311u32.to_be_bytes());
         en.extend([1, 2, 3]);
         assert_eq!(format_duid(&en), "DUID-EN, enterprise 311, id 01:02:03");
         let mut uuid = vec![0, 4];
         uuid.extend(0u8..16);
-        assert_eq!(
-            format_duid(&uuid),
-            "DUID-UUID, 00010203-0405-0607-0809-0a0b0c0d0e0f"
-        );
+        assert_eq!(format_duid(&uuid), "DUID-UUID, 00010203-0405-0607-0809-0a0b0c0d0e0f");
         assert_eq!(format_duid(&[0, 9, 1]), "DUID type 9, 01");
         assert_eq!(format_duid(&[7]), "07");
     }
@@ -846,10 +802,32 @@ mod tests {
     #[test]
     fn every_table_entry_has_a_name_and_known_format() {
         const FORMATS: &[&str] = &[
-            "duid", "ia-na", "ia-ta", "ia-addr", "ia-prefix", "ipv6", "ipv6-list", "option-code-list",
-            "u16-list", "elapsed", "relay-message", "status-code", "user-class", "vendor-class",
-            "vendor-opts", "domain-list", "fqdn", "message-type", "ia-pd", "empty", "string", "u8",
-            "u16", "u32", "duration-secs", "hex",
+            "duid",
+            "ia-na",
+            "ia-ta",
+            "ia-addr",
+            "ia-prefix",
+            "ipv6",
+            "ipv6-list",
+            "option-code-list",
+            "u16-list",
+            "elapsed",
+            "relay-message",
+            "status-code",
+            "user-class",
+            "vendor-class",
+            "vendor-opts",
+            "domain-list",
+            "fqdn",
+            "message-type",
+            "ia-pd",
+            "empty",
+            "string",
+            "u8",
+            "u16",
+            "u32",
+            "duration-secs",
+            "hex",
         ];
         for (code, def) in &lookup().options {
             assert!(!def.name.is_empty(), "option {code}");

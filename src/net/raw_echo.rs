@@ -24,7 +24,11 @@ const ICMP_HEADER_LEN: usize = 8;
 pub enum Answer {
     Reply,
     /// An ICMP error message instead, and who sent it.
-    Error { kind: u8, code: u8, from: Option<IpAddr> },
+    Error {
+        kind: u8,
+        code: u8,
+        from: Option<IpAddr>,
+    },
 }
 
 /// Whether the ICMP error means that the ping got lost. After a redirect the
@@ -134,10 +138,8 @@ pub fn echo_request(ipv6: bool, ident: u16, seq: u16, payload: &[u8]) -> Vec<u8>
     request[ICMP_HEADER_LEN..].copy_from_slice(payload);
     // With IPv6 the system fills in the checksum (RFC 3542, 3.1).
     if !ipv6 {
-        let sum: u32 = request
-            .chunks(2)
-            .map(|c| u32::from(u16::from_be_bytes([c[0], c.get(1).copied().unwrap_or(0)])))
-            .sum();
+        let sum: u32 =
+            request.chunks(2).map(|c| u32::from(u16::from_be_bytes([c[0], c.get(1).copied().unwrap_or(0)]))).sum();
         let folded = (sum & 0xffff) + (sum >> 16);
         let checksum = !((folded & 0xffff) + (folded >> 16)) as u16;
         request[2..4].copy_from_slice(&checksum.to_be_bytes());
@@ -187,9 +189,8 @@ async fn read_answers(socket: AsyncSocket, waiting: Waiting, sent: Arc<Notify>) 
 /// The ping to a multicast group that a reply with this key belongs to. Its
 /// members answer from their own addresses.
 fn group_ping(waiting: &HashMap<Key, oneshot::Sender<(Answer, Instant)>>, (from, ident, seq): Key) -> Option<Key> {
-    let is_it = |key: &&Key| {
-        key.0.is_multicast() && key.0.is_ipv6() == from.is_ipv6() && (key.1, key.2) == (ident, seq)
-    };
+    let is_it =
+        |key: &&Key| key.0.is_multicast() && key.0.is_ipv6() == from.is_ipv6() && (key.1, key.2) == (ident, seq);
     waiting.keys().find(is_it).copied()
 }
 
@@ -275,7 +276,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_redirect_is_not_the_answer_but_an_error_is() {
-        use crate::net::l2_engine::{open_capture, veth_tests::{Cable, ip, network}};
+        use crate::net::l2_engine::{
+            open_capture,
+            veth_tests::{Cable, ip, network},
+        };
         use crate::net::l2_frame::{build_ethernet_frame, build_ipv4_packet, icmp_protocol};
 
         let net = network(15);

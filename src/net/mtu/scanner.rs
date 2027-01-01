@@ -15,8 +15,8 @@ use crate::net::tls;
 /// The MTUs that networks usually have. A search tries these before anything in
 /// between, as the limit is almost always one of them.
 const USUAL: &[u32] = &[
-    576, 1006, 1280, 1300, 1320, 1340, 1350, 1360, 1370, 1380, 1392, 1400, 1412, 1420, 1428, 1432, 1436, 1440, 1450, 1452,
-    1454, 1460, 1472, 1476, 1480, 1492, 1500, 2304, 4352, 4470, 8900, 8950, 9000, 9001, 9216, 16_000, 32_000,
+    576, 1006, 1280, 1300, 1320, 1340, 1350, 1360, 1370, 1380, 1392, 1400, 1412, 1420, 1428, 1432, 1436, 1440, 1450,
+    1452, 1454, 1460, 1472, 1476, 1480, 1492, 1500, 2304, 4352, 4470, 8900, 8950, 9000, 9001, 9216, 16_000, 32_000,
 ];
 
 const BASELINE_PINGS: u32 = 10;
@@ -69,7 +69,18 @@ impl Scanner {
     pub fn new(prober: Box<dyn Prober>, state: MtuState, largest: u32) -> Self {
         let ipv6 = state.update(|scan| scan.ipv6());
         let base = BASE_SIZE.min(largest);
-        Self { prober, state, ipv6, largest, base, round_trip: None, ping_failure: String::new(), patience: 1, request: Vec::new(), response: 0 }
+        Self {
+            prober,
+            state,
+            ipv6,
+            largest,
+            base,
+            round_trip: None,
+            ping_failure: String::new(),
+            patience: 1,
+            request: Vec::new(),
+            response: 0,
+        }
     }
 
     pub async fn run(mut self) {
@@ -100,7 +111,15 @@ impl Scanner {
         self.state.update(|scan| scan.doing = what);
     }
 
-    fn log(&self, probe: Probe, size: Option<u32>, tries: String, outcome: Outcome, rtt: Option<Duration>, detail: impl Into<String>) {
+    fn log(
+        &self,
+        probe: Probe,
+        size: Option<u32>,
+        tries: String,
+        outcome: Outcome,
+        rtt: Option<Duration>,
+        detail: impl Into<String>,
+    ) {
         self.state.update(|scan| scan.log(probe, size, tries, outcome, rtt, detail));
     }
 
@@ -130,7 +149,9 @@ impl Scanner {
 
     /// How long to wait for an answer: well above what is usual here.
     fn wait(&self) -> Duration {
-        let usual = self.round_trip.map_or(FIRST_WAIT, |(smooth, variation)| Duration::from_secs_f64(2.0 * (smooth + 4.0 * variation)));
+        let usual = self
+            .round_trip
+            .map_or(FIRST_WAIT, |(smooth, variation)| Duration::from_secs_f64(2.0 * (smooth + 4.0 * variation)));
         (usual * self.patience).clamp(SHORTEST_WAIT, LONGEST_WAIT)
     }
 
@@ -218,7 +239,11 @@ impl Scanner {
         let baseline = self.state.update(|scan| scan.baseline.clone());
         let tries = format!("{}x", baseline.sent);
         if baseline.answered() == 0 {
-            let (outcome, detail) = if other.is_empty() { (Outcome::NoReply, format!("waited up to {}", ms(self.wait()))) } else { (Outcome::Failed, other.clone()) };
+            let (outcome, detail) = if other.is_empty() {
+                (Outcome::NoReply, format!("waited up to {}", ms(self.wait())))
+            } else {
+                (Outcome::Failed, other.clone())
+            };
             self.log(Probe::Ping, Some(size), tries, outcome, None, detail);
             self.ping_failure = other;
             return false;
@@ -257,7 +282,14 @@ impl Scanner {
             }
             self.patience = (self.patience * 2).min(8);
             let pause = Duration::from_millis(250) * attempt;
-            self.log(probe_of_control(probe), Some(self.base), tries, Outcome::Lost, None, format!("loss, not size: pausing {}", ms(pause)));
+            self.log(
+                probe_of_control(probe),
+                Some(self.base),
+                tries,
+                Outcome::Lost,
+                None,
+                format!("loss, not size: pausing {}", ms(pause)),
+            );
             self.prober.pause(pause).await;
         }
         None
@@ -298,7 +330,12 @@ impl Scanner {
             let wanted = if probe == Probe::Ping { self.tries() } else { self.tries().div_ceil(2) };
             let tries = format!("{}/{wanted}", silent + 1);
             let wait = if probe == Probe::Ping { self.wait() } else { self.segment_wait() };
-            self.doing(format!("{}, {size} bytes, try {} of {wanted}, waiting up to {}", probe.label(), silent + 1, ms(wait)));
+            self.doing(format!(
+                "{}, {size} bytes, try {} of {wanted}, waiting up to {}",
+                probe.label(),
+                silent + 1,
+                ms(wait)
+            ));
             let silence = match self.attempt(probe, size, &tries).await {
                 Ok(verdict) => return verdict,
                 Err(detail) => detail,
@@ -339,7 +376,14 @@ impl Scanner {
             Ok(Verdict::Impossible(reason))
         };
         let limited = |scanner: &Self, limit: u32, reason: &str| {
-            scanner.log(probe, Some(limit), tries.clone(), Outcome::Passed, None, format!("{size} bytes can't be tried: {reason}"));
+            scanner.log(
+                probe,
+                Some(limit),
+                tries.clone(),
+                Outcome::Passed,
+                None,
+                format!("{size} bytes can't be tried: {reason}"),
+            );
             Ok(Verdict::Limited(limit))
         };
         match probe {
@@ -349,12 +393,21 @@ impl Scanner {
                     passed(self, rtt, format!("acknowledged after {}", times(retransmitted, "retransmission")))
                 }
                 Segment::TooBig { mtu } => {
-                    self.log(probe, Some(size), tries, Outcome::TooBig, None, format!("this computer learned a path MTU of {mtu}"));
+                    self.log(
+                        probe,
+                        Some(size),
+                        tries,
+                        Outcome::TooBig,
+                        None,
+                        format!("this computer learned a path MTU of {mtu}"),
+                    );
                     self.state.update(|scan| scan.icmp.received = scan.icmp.received.or(Some((Some(mtu), None))));
                     Ok(Verdict::TooBig(Some(mtu)))
                 }
                 Segment::Limited(limit) => limited(self, limit, "larger segments aren't possible on this connection"),
-                Segment::Silence { retransmitted } => Err(format!("not acknowledged, {}", times(retransmitted, "retransmission"))),
+                Segment::Silence { retransmitted } => {
+                    Err(format!("not acknowledged, {}", times(retransmitted, "retransmission")))
+                }
                 Segment::NoConnection(NoConnection::Silence) => Err("no connection".to_owned()),
                 Segment::NoConnection(reason) => impossible(self, no_connection(&reason)),
             },
@@ -451,7 +504,14 @@ impl Scanner {
         if !matches!(self.check(probe, passed).await, Verdict::TooBig(_)) {
             return true;
         }
-        self.log(probe, Some(passed), String::new(), Outcome::Unclear, None, "it passed before: the path has changed, searching again");
+        self.log(
+            probe,
+            Some(passed),
+            String::new(),
+            Outcome::Unclear,
+            None,
+            "it passed before: the path has changed, searching again",
+        );
         let base = self.base;
         self.state.update(|scan| {
             scan.changed = true;
@@ -510,7 +570,8 @@ impl Scanner {
             let (title, text) = match failure {
                 NoConnection::Refused(_) => (
                     format!("Port {port} is closed"),
-                    "Something at the target's address refused the connection. Enter a TCP port that is open.".to_owned(),
+                    "Something at the target's address refused the connection. Enter a TCP port that is open."
+                        .to_owned(),
                 ),
                 NoConnection::Silence => (
                     format!("Port {port} doesn't answer"),
@@ -533,7 +594,14 @@ impl Scanner {
         let or_more = handshake.mss + headers >= own;
         self.state.update(|scan| scan.mss = Some((handshake.mss, or_more)));
         let more = if or_more { " or more" } else { "" };
-        self.log(Probe::TcpOut, None, "1".to_owned(), Outcome::Ok, Some(handshake.rtt), format!("connected; the target accepts segments of {}{more} bytes", handshake.mss));
+        self.log(
+            Probe::TcpOut,
+            None,
+            "1".to_owned(),
+            Outcome::Ok,
+            Some(handshake.rtt),
+            format!("connected; the target accepts segments of {}{more} bytes", handshake.mss),
+        );
 
         let expected = self.state.update(|scan| scan.ping.passed);
         self.lane(Probe::TcpOut, |lane| lane.trying = Some(self.base));
@@ -573,7 +641,8 @@ impl Scanner {
     /// an HTTP request.
     async fn find_request(&mut self, port: u16) -> bool {
         let host = self.state.update(|scan| scan.request.target.clone());
-        let get = format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: statorius\r\nConnection: close\r\n\r\n").into_bytes();
+        let get = format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: statorius\r\nConnection: close\r\n\r\n")
+            .into_bytes();
         let mut requests = vec![
             ("a TLS handshake", tls::client_hello(&host, false)),
             ("a TLS 1.2 handshake", tls::client_hello(&host, true)),
@@ -588,21 +657,36 @@ impl Scanner {
             self.count(request.len() as u64 + u64::from(tcp_headers(self.ipv6)));
             let note = match self.prober.receive_segments(self.base, &request, self.segment_wait()).await {
                 Response::Data { bytes, largest, rtt, .. } => {
-                    self.log(Probe::TcpIn, Some(self.base), "1".to_owned(), if bytes > 0 { Outcome::Passed } else { Outcome::NoReply }, (bytes > 0).then_some(rtt), format!("{bytes} bytes in reply to {name}"));
-                    if largest >= self.base && bytes as u32 > self.state.update(|scan| scan.outward()).unwrap_or(self.base) {
+                    self.log(
+                        Probe::TcpIn,
+                        Some(self.base),
+                        "1".to_owned(),
+                        if bytes > 0 { Outcome::Passed } else { Outcome::NoReply },
+                        (bytes > 0).then_some(rtt),
+                        format!("{bytes} bytes in reply to {name}"),
+                    );
+                    if largest >= self.base
+                        && bytes as u32 > self.state.update(|scan| scan.outward()).unwrap_or(self.base)
+                    {
                         (self.request, self.response) = (request, bytes);
                         return true;
                     }
                     most = most.max(bytes);
                     continue;
                 }
-                Response::Unsupported => "not available: this system doesn't tell the size of received segments".to_owned(),
+                Response::Unsupported => {
+                    "not available: this system doesn't tell the size of received segments".to_owned()
+                }
                 Response::NoConnection(reason) => no_connection(&reason),
             };
             self.lane(Probe::TcpIn, |lane| lane.note = Some(note));
             return false;
         }
-        let note = if most == 0 { "not measured: the target sent nothing".to_owned() } else { format!("not measured: the target sent only {most} bytes, too few for a full segment") };
+        let note = if most == 0 {
+            "not measured: the target sent nothing".to_owned()
+        } else {
+            format!("not measured: the target sent only {most} bytes, too few for a full segment")
+        };
         self.lane(Probe::TcpIn, |lane| lane.note = Some(note));
         false
     }
@@ -618,7 +702,14 @@ impl Scanner {
         for ttl in 1..=LAST_HOP {
             self.doing(format!("looking for the limit at hop {ttl}, {size} bytes"));
             let Ok(expired) = self.expired(size, ttl).await else {
-                self.log(Probe::Hop(ttl), Some(size), String::new(), Outcome::Unclear, None, "the target answered this size now");
+                self.log(
+                    Probe::Hop(ttl),
+                    Some(size),
+                    String::new(),
+                    Outcome::Unclear,
+                    None,
+                    "the target answered this size now",
+                );
                 return self.state.update(|scan| scan.changed = true);
             };
             if let Some((from, rtt)) = expired {
@@ -639,16 +730,37 @@ impl Scanner {
                 break;
             }
             if let (None, false) = (router, at_target) {
-                self.log(Probe::Hop(ttl), Some(self.base), String::new(), Outcome::NoReply, None, "this router doesn't answer");
+                self.log(
+                    Probe::Hop(ttl),
+                    Some(self.base),
+                    String::new(),
+                    Outcome::NoReply,
+                    None,
+                    "this router doesn't answer",
+                );
                 silent_hops += 1;
                 if silent_hops == SILENT_HOPS {
-                    self.log(Probe::Hop(ttl), None, String::new(), Outcome::Unclear, None, "giving up, too many routers don't answer");
+                    self.log(
+                        Probe::Hop(ttl),
+                        None,
+                        String::new(),
+                        Outcome::Unclear,
+                        None,
+                        "giving up, too many routers don't answer",
+                    );
                     return;
                 }
                 continue;
             }
             let who = router.map_or_else(|| "the target".to_owned(), |ip| ip.to_string());
-            self.log(Probe::Hop(ttl), Some(size), String::new(), Outcome::TooBig, None, format!("{} bytes get a reply from {who}", self.base));
+            self.log(
+                Probe::Hop(ttl),
+                Some(size),
+                String::new(),
+                Outcome::TooBig,
+                None,
+                format!("{} bytes get a reply from {who}", self.base),
+            );
             self.state.update(|scan| {
                 scan.limit = Some(Limit { after, before: ttl, before_is_target: at_target });
             });
@@ -673,7 +785,10 @@ impl Scanner {
     fn conclude(&mut self) {
         self.state.update(|scan| {
             let (end, detail) = match scan.mtu() {
-                Some(mtu) => (End::Finished, format!("the path carries {mtu} bytes, an MSS of {}", mtu.saturating_sub(tcp_headers(scan.ipv6())))),
+                Some(mtu) => (
+                    End::Finished,
+                    format!("the path carries {mtu} bytes, an MSS of {}", mtu.saturating_sub(tcp_headers(scan.ipv6()))),
+                ),
                 None => (End::Failed, "no size could be measured".to_owned()),
             };
             let outcome = if end == End::Finished { Outcome::Ok } else { Outcome::Failed };

@@ -242,13 +242,8 @@ pub(super) mod tests {
 
         let Ok(devices) = Device::list() else { return };
         let Some(lo) = devices.into_iter().find(|d| d.flags.is_loopback()) else { return };
-        let Ok(mut cap) = Capture::from_device(lo)
-            .unwrap()
-            .promisc(true)
-            .snaplen(65535)
-            .immediate_mode(true)
-            .timeout(100)
-            .open()
+        let Ok(mut cap) =
+            Capture::from_device(lo).unwrap().promisc(true).snaplen(65535).immediate_mode(true).timeout(100).open()
         else {
             eprintln!("skipped: cannot open loopback (no privileges)");
             return;

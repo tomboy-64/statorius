@@ -2,7 +2,7 @@
 //! as a `History` of `Outcome`s.
 
 use super::dns_ping::AnswerContent;
-use super::history::{failure_reason, History};
+use super::history::{History, failure_reason};
 use crate::state::PingResult;
 
 /// The outcome of one attempt, reduced to what makes it different from
@@ -54,8 +54,8 @@ impl DnsHistory {
 #[cfg(test)]
 mod tests {
     use super::super::dns_ping::DnsReply;
-    use super::*;
     use super::super::history::{MAX_ENTRIES, MAX_OUTCOMES};
+    use super::*;
     use std::sync::Arc;
     use std::time::Duration;
 

@@ -43,7 +43,13 @@ mod tests {
             // describe it.
             let own = unsafe {
                 libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) == 0
-                    && libc::mount(c"none".as_ptr(), c"/".as_ptr(), std::ptr::null(), libc::MS_REC | libc::MS_PRIVATE, std::ptr::null()) == 0
+                    && libc::mount(
+                        c"none".as_ptr(),
+                        c"/".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_REC | libc::MS_PRIVATE,
+                        std::ptr::null(),
+                    ) == 0
                     && libc::mount(c"sysfs".as_ptr(), c"/sys".as_ptr(), c"sysfs".as_ptr(), 0, std::ptr::null()) == 0
             };
             if !own || !ip("link add lan0 address 02:00:00:00:00:07 type veth peer name lan0p") {
@@ -65,7 +71,9 @@ mod tests {
             // Tunnels have no MAC address.
             let tunnel = ip("tuntap add mode tun name vpn0") && ip("addr add 203.0.113.1/32 dev vpn0");
             (list(), tunnel)
-        }) else { return };
+        }) else {
+            return;
+        };
         let (interfaces, tunnel) = interfaces;
         let named = |name| interfaces.iter().find(|interface| interface.name == name);
         let addresses = |interface: &Interface| -> Vec<String> {
@@ -89,7 +97,9 @@ mod tests {
             assert!(ip("route add default via 192.0.2.9 dev lan0"));
             let name = default().unwrap().name;
             (name, std::fs::read_to_string("/proc/thread-self/net/snmp").unwrap())
-        }) else { return };
+        }) else {
+            return;
+        };
         assert_eq!(name, "lan0");
         let mut udp = sent.lines().filter(|line| line.starts_with("Udp:")).map(|line| line.split_whitespace());
         let (names, values) = (udp.next().unwrap(), udp.next().unwrap());

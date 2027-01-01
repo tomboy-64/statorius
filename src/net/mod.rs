@@ -1,8 +1,8 @@
 mod backend;
 pub(crate) mod dhcp;
 mod dhcp_sniffer;
-pub(crate) mod dhcpv6;
 pub(crate) mod dhcp_state;
+pub(crate) mod dhcpv6;
 pub(crate) mod dns;
 pub(crate) mod dns_history;
 pub(crate) mod dns_ping;
@@ -14,35 +14,35 @@ pub(crate) mod gateway;
 pub(crate) mod history;
 pub(crate) mod http_ping;
 pub(crate) mod interfaces;
+pub(crate) mod l2;
 mod l2_engine;
 mod l2_frame;
 pub(crate) mod l2_helper;
 pub(crate) mod l2_ipc;
 pub(crate) mod l2_manager;
 pub(crate) mod l2_pinger;
-pub(crate) mod l2;
 pub(crate) mod mtu;
+#[cfg(target_os = "linux")]
+mod privileges;
 mod raw_echo;
 pub(crate) mod scope;
 pub(crate) mod tls;
 mod windows_elevate;
-#[cfg(target_os = "linux")]
-mod privileges;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::state::{PingKey, PingMethod, PingResult, SharedState, WorkerCommand};
+use backend::{IcmpClient, IcmpSocketBackend, PingBackend, TcpConnectBackend, UdpProbeBackend};
 use dns_ping::DnsBackend;
 use http_ping::HttpBackend;
 use raw_echo::RawEchoSocket;
-use backend::{IcmpClient, IcmpSocketBackend, PingBackend, TcpConnectBackend, UdpProbeBackend};
-use crate::state::{PingKey, PingMethod, PingResult, SharedState, WorkerCommand};
 
 /// Delay between successive pings to the same target once its continuous loop
 /// is running - mirrors the classic `ping` utility's 1-second cadence.
@@ -95,11 +95,7 @@ impl IcmpClients {
     }
 }
 
-async fn run_worker(
-    mut rx: mpsc::UnboundedReceiver<WorkerCommand>,
-    state: SharedState,
-    icmp: IcmpClients,
-) {
+async fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCommand>, state: SharedState, icmp: IcmpClients) {
     let mut handles: HashMap<PingKey, TargetHandle> = HashMap::new();
 
     // Each continuous-ping loop needs a locally-unique ICMP identifier for its
@@ -143,18 +139,14 @@ async fn run_worker(
                 // a new method adds one match arm here and nothing else in
                 // this file changes).
                 let backend: Box<dyn PingBackend> = match &request.method {
-                    PingMethod::Icmp { payload_size } => {
-                        match icmp.for_target(target) {
-                            Ok(client) => {
-                                Box::new(IcmpSocketBackend::new(request.scope, ident, *payload_size, client))
-                            }
-                            Err(msg) => {
-                                state.record_result(&key, PingResult::Error(msg));
-                                state.set_running(&key, false);
-                                continue;
-                            }
+                    PingMethod::Icmp { payload_size } => match icmp.for_target(target) {
+                        Ok(client) => Box::new(IcmpSocketBackend::new(request.scope, ident, *payload_size, client)),
+                        Err(msg) => {
+                            state.record_result(&key, PingResult::Error(msg));
+                            state.set_running(&key, false);
+                            continue;
                         }
-                    }
+                    },
                     PingMethod::Tcp { port } => Box::new(TcpConnectBackend::new(*port, request.scope)),
                     PingMethod::Udp { port } => Box::new(UdpProbeBackend::new(*port, request.scope)),
                     PingMethod::Http { port, request: http } => {
@@ -375,7 +367,8 @@ mod tests {
     }
 
     /// A worker with a TCP listener to ping, and the key of that pinger.
-    async fn tcp_setup() -> (tokio::net::TcpListener, PingMethod, PingKey, SharedState, mpsc::UnboundedSender<WorkerCommand>) {
+    async fn tcp_setup()
+    -> (tokio::net::TcpListener, PingMethod, PingKey, SharedState, mpsc::UnboundedSender<WorkerCommand>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let method = PingMethod::Tcp { port: listener.local_addr().unwrap().port() };
         let key = method.key("127.0.0.1".parse().unwrap(), 0);

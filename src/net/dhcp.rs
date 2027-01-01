@@ -182,9 +182,7 @@ fn parse_core(payload: &[u8]) -> Option<DhcpCore> {
     // read as a MAC, so leave it unset rather than guessing.
     let chaddr = &payload[CHADDR_RANGE];
     let client_mac = if htype == 1 && hlen == 6 {
-        Some(MacAddr::new(
-            chaddr[0], chaddr[1], chaddr[2], chaddr[3], chaddr[4], chaddr[5],
-        ))
+        Some(MacAddr::new(chaddr[0], chaddr[1], chaddr[2], chaddr[3], chaddr[4], chaddr[5]))
     } else {
         None
     };
@@ -204,15 +202,7 @@ fn parse_core(payload: &[u8]) -> Option<DhcpCore> {
         }
     }
 
-    Some(DhcpCore {
-        xid,
-        ciaddr,
-        yiaddr,
-        siaddr,
-        giaddr,
-        client_mac,
-        options,
-    })
+    Some(DhcpCore { xid, ciaddr, yiaddr, siaddr, giaddr, client_mac, options })
 }
 
 /// Parse+decode a UDP payload into a ready-to-send `DhcpMessageWire`, if it
@@ -230,11 +220,7 @@ pub fn parse_dhcp_message(payload: &[u8], vlan: Option<u16>) -> Option<DhcpMessa
         .map(|code| message_type_name(*code))
         .unwrap_or_else(|| "BOOTP (no message type option)".to_owned());
 
-    let options = core
-        .options
-        .iter()
-        .map(|(code, raw)| decode_option(*code, raw))
-        .collect();
+    let options = core.options.iter().map(|(code, raw)| decode_option(*code, raw)).collect();
 
     Some(DhcpMessageWire {
         captured_at_unix_ms,
@@ -258,18 +244,11 @@ pub fn parse_dhcp_message(payload: &[u8], vlan: Option<u16>) -> Option<DhcpMessa
 
 /// Milliseconds since the Unix epoch, for `captured_at_unix_ms`.
 pub(super) fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 fn non_zero(addr: Ipv4Addr) -> Option<String> {
-    if addr.is_unspecified() {
-        None
-    } else {
-        Some(addr.to_string())
-    }
+    if addr.is_unspecified() { None } else { Some(addr.to_string()) }
 }
 
 // ---------------------------------------------------------------------
@@ -326,25 +305,17 @@ struct Lookup {
 fn lookup() -> &'static Lookup {
     static LOOKUP: OnceLock<Lookup> = OnceLock::new();
     LOOKUP.get_or_init(|| {
-        let table: LookupTable = serde_json::from_str(LOOKUP_JSON)
-            .expect("dhcp_options.json is bundled at compile time and must parse");
+        let table: LookupTable =
+            serde_json::from_str(LOOKUP_JSON).expect("dhcp_options.json is bundled at compile time and must parse");
         Lookup {
             options: table.options.into_iter().map(|o| (o.code, o.def)).collect(),
-            message_types: table
-                .message_types
-                .into_iter()
-                .map(|m| (m.code, m.name))
-                .collect(),
+            message_types: table.message_types.into_iter().map(|m| (m.code, m.name)).collect(),
         }
     })
 }
 
 fn message_type_name(code: u8) -> String {
-    lookup()
-        .message_types
-        .get(&code)
-        .cloned()
-        .unwrap_or_else(|| format!("Unknown ({code})"))
+    lookup().message_types.get(&code).cloned().unwrap_or_else(|| format!("Unknown ({code})"))
 }
 
 /// A short explainer plus the standard an option is defined in, for the
@@ -413,18 +384,9 @@ fn decode_option(code: u8, raw: &[u8]) -> DhcpOptionWire {
             };
             (def.name.clone(), type_label(format), value)
         }
-        None => (
-            format!("Unknown option {code}"),
-            type_label(None),
-            format_hex(raw),
-        ),
+        None => (format!("Unknown option {code}"), type_label(None), format_hex(raw)),
     };
-    DhcpOptionWire {
-        code: u16::from(code),
-        name,
-        data_type,
-        value,
-    }
+    DhcpOptionWire { code: u16::from(code), name, data_type, value }
 }
 
 /// Render one option's raw bytes according to its lookup-table `format`
@@ -433,22 +395,10 @@ fn decode_option(code: u8, raw: &[u8]) -> DhcpOptionWire {
 pub(super) fn format_value(format: &str, raw: &[u8]) -> String {
     match format {
         "empty" => String::new(),
-        "ipv4" => raw
-            .first_chunk::<4>()
-            .map(|c| Ipv4Addr::from(*c).to_string())
-            .unwrap_or_else(|| format_hex(raw)),
+        "ipv4" => raw.first_chunk::<4>().map(|c| Ipv4Addr::from(*c).to_string()).unwrap_or_else(|| format_hex(raw)),
         "ipv4-list" => {
-            let addrs: Vec<String> = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| Ipv4Addr::from(*c).to_string())
-                .collect();
-            if addrs.is_empty() {
-                format_hex(raw)
-            } else {
-                addrs.join("\n")
-            }
+            let addrs: Vec<String> = raw.as_chunks::<4>().0.iter().map(|c| Ipv4Addr::from(*c).to_string()).collect();
+            if addrs.is_empty() { format_hex(raw) } else { addrs.join("\n") }
         }
         "string" => String::from_utf8_lossy(raw).trim_end_matches('\0').to_string(),
         "domain-list" => match decode_domains(raw) {
@@ -500,10 +450,7 @@ pub(super) fn format_value(format: &str, raw: &[u8]) -> String {
                 format_hex(raw)
             }
         }
-        "message-type" => raw
-            .first()
-            .map(|c| message_type_name(*c))
-            .unwrap_or_else(|| format_hex(raw)),
+        "message-type" => raw.first().map(|c| message_type_name(*c)).unwrap_or_else(|| format_hex(raw)),
         "option-code-list" => {
             if raw.is_empty() {
                 format_hex(raw)
@@ -657,7 +604,9 @@ mod tests {
 
     #[test]
     fn durations_are_readable() {
-        for (secs, text) in [(0, "0s"), (59, "59s"), (60, "1m 0s"), (3599, "59m 59s"), (3660, "1h 1m"), (90000, "1d 1h")] {
+        for (secs, text) in
+            [(0, "0s"), (59, "59s"), (60, "1m 0s"), (3599, "59m 59s"), (3660, "1h 1m"), (90000, "1d 1h")]
+        {
             assert_eq!(format_duration(secs), text);
         }
     }

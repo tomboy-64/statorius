@@ -55,10 +55,7 @@ impl DhcpTab {
         self.open.retain(|key, _| transactions.iter().any(|t| (t.version, t.xid) == *key));
 
         if let Some(error) = self.state.sniffer_error().filter(|_| l2_active) {
-            ui.colored_label(
-                egui::Color32::from_rgb(220, 80, 80),
-                format!("DHCP capture isn't running: {error}"),
-            );
+            ui.colored_label(egui::Color32::from_rgb(220, 80, 80), format!("DHCP capture isn't running: {error}"));
             ui.weak(
                 "The capture starts again by itself when the network interface is back \
                  or another one takes over. If it doesn't, untick and tick L2 mode.",
@@ -96,14 +93,11 @@ impl DhcpTab {
                     format_timestamp(txn.first_seen_unix_ms),
                     txn.messages.len(),
                 );
-                let resp = egui::CollapsingHeader::new(header_title)
-                    .id_salt(key)
-                    .open(Some(is_open))
-                    .show(ui, |ui| {
-                        for (i, msg) in txn.messages.iter().enumerate() {
-                            render_dhcp_message(ui, key, i, msg);
-                        }
-                    });
+                let resp = egui::CollapsingHeader::new(header_title).id_salt(key).open(Some(is_open)).show(ui, |ui| {
+                    for (i, msg) in txn.messages.iter().enumerate() {
+                        render_dhcp_message(ui, key, i, msg);
+                    }
+                });
                 if resp.header_response.clicked() {
                     self.open.insert(key, !is_open);
                 }
@@ -128,12 +122,7 @@ fn format_xid(version: DhcpVersion, xid: u32) -> String {
 /// of option tables by default. Wrapped in `ui.scope` (not `ui.group`) so
 /// each message still gets its own isolated child `Ui`/ID scope without a
 /// visible frame around it.
-fn render_dhcp_message(
-    ui: &mut egui::Ui,
-    key: (DhcpVersion, u32),
-    index: usize,
-    msg: &DhcpMessageWire,
-) {
+fn render_dhcp_message(ui: &mut egui::Ui, key: (DhcpVersion, u32), index: usize, msg: &DhcpMessageWire) {
     // `ui.scope` rather than `ui.group`: it still gives this message its
     // own child `Ui` (and ID scope, keeping its widgets from colliding
     // with the next message's) but - unlike `group` - paints no visible
@@ -163,11 +152,9 @@ fn render_dhcp_message(
                     ui.weak("No options.");
                     return;
                 }
-                egui::Grid::new(("dhcp_opts_grid", key, index))
-                    .num_columns(3)
-                    .striped(true)
-                    .spacing([12.0, 4.0])
-                    .show(ui, |ui| {
+                egui::Grid::new(("dhcp_opts_grid", key, index)).num_columns(3).striped(true).spacing([12.0, 4.0]).show(
+                    ui,
+                    |ui| {
                         ui.strong("Code");
                         ui.strong("Option");
                         ui.strong("Value");
@@ -195,7 +182,8 @@ fn render_dhcp_message(
                             ui.label(wrap_text(&opt.value, 42));
                             ui.end_row();
                         }
-                    });
+                    },
+                );
             });
     });
 
@@ -230,8 +218,7 @@ fn render_v6_summary(ui: &mut egui::Ui, msg: &DhcpMessageWire) {
                 } else {
                     ("address", "An address carried in an IA_NA or IA_TA option.")
                 };
-                ui.label(egui::RichText::new(format!("{kind} {addr}")).color(highlight))
-                    .on_hover_text(help);
+                ui.label(egui::RichText::new(format!("{kind} {addr}")).color(highlight)).on_hover_text(help);
             }
         });
     }
@@ -279,8 +266,7 @@ fn render_address_highlights(ui: &mut egui::Ui, msg: &DhcpMessageWire) {
     ui.horizontal(|ui| {
         for ((label, help), addr) in FIELDS.iter().zip(addrs.iter()) {
             let Some(addr) = addr else { continue };
-            ui.label(egui::RichText::new(format!("{label} {addr}")).color(highlight))
-                .on_hover_text(*help);
+            ui.label(egui::RichText::new(format!("{label} {addr}")).color(highlight)).on_hover_text(*help);
         }
     });
 }
@@ -293,10 +279,7 @@ fn render_address_highlights(ui: &mut egui::Ui, msg: &DhcpMessageWire) {
 /// list-formatted options, one entry per line already) are preserved and
 /// each wrapped independently.
 fn wrap_text(text: &str, width: usize) -> String {
-    text.lines()
-        .map(|line| wrap_line(line, width))
-        .collect::<Vec<_>>()
-        .join("\n")
+    text.lines().map(|line| wrap_line(line, width)).collect::<Vec<_>>().join("\n")
 }
 
 fn wrap_line(line: &str, width: usize) -> String {
