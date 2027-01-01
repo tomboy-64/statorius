@@ -37,6 +37,21 @@ A desktop tool (Rust, egui) for probing and inspecting networks. Windows and Lin
 - IP protocol ping
 - TCP idle/zombie ping
 
+## Packages and platforms
+
+Every release has these for x86-64 (`amd64`) and ARM64:
+
+| System | Package |
+|---|---|
+| Debian 13, Ubuntu 24.04 and newer | `.deb` |
+| Arch Linux | `PKGBUILD`, builds the release from source with `makepkg` |
+| Windows 10 and newer | `.exe` installer, or `.msi` |
+| Other Linux distributions with glibc 2.39 or newer | the plain program `statorius-linux-<amd64\|arm64>` |
+
+The plain program is there for Windows, too. Older systems need a [build from source](#building). L2 Ping and DHCP also need libpcap on Linux and [Npcap](https://npcap.com) on Windows.
+
+For every version, the release workflow checks the dependencies for known security advisories ([RustSec](https://rustsec.org)). A full release isn't published if this check finds a vulnerability.
+
 ## Building
 
 ```bash
