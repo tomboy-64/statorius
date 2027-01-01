@@ -210,14 +210,14 @@ fn a_saved_target_list_loads_the_same_addresses() {
         t.app.ping.state.ensure_target(ip(target), 0, method, None, Some("name".to_owned()));
     }
     // The extension is added.
-    t.app.ping.save_list(file.name.trim_end_matches(".ips"), false);
-    assert!(!t.app.ping.list_message.as_ref().unwrap().0, "{:?}", t.app.ping.list_message);
+    t.app.ping.lists.save(&t.app.ping.state.snapshot(), file.name.trim_end_matches(".ips"), false);
+    assert!(!t.app.ping.lists.dialog.message().unwrap().0, "{:?}", t.app.ping.lists.dialog.message());
 
     let mut t = test_app();
-    t.app.ping.load_list(&file.name);
-    t.app.ping.poll_list_load(&[]);
+    t.app.ping.lists.load(&file.name);
+    t.app.ping.poll(&[]);
     assert_eq!(started(&mut t), ["192.0.2.1 ICMP", "2001:db8::1 ICMP"]);
-    assert_eq!(t.app.ping.list_errors, None);
+    assert_eq!(t.app.ping.lists.errors, None);
 }
 
 #[test]
@@ -225,12 +225,12 @@ fn a_loaded_list_resolves_names_and_reports_bad_lines() {
     let file = ListFile::new("mixed.ips");
     std::fs::write(&file.path, "good.example\r\n\r\n  192.0.2.1  \nfe80::1\nbad.example\n").unwrap();
     let mut t = test_app();
-    t.app.ping.load_list(&file.name);
-    t.app.ping.poll_list_load(&[]);
+    t.app.ping.lists.load(&file.name);
+    t.app.ping.poll(&[]);
     for (expected, answer) in
         [("good.example", Ok(vec![ip("192.0.2.9")])), ("bad.example", Err("NXDOMAIN".to_owned()))]
     {
-        t.app.ping.poll_list_load(&[]);
+        t.app.ping.poll(&[]);
         let Ok(DnsCommand::Resolve { name, respond_to, .. }) = t.lookups.try_recv() else {
             panic!("no lookup")
         };
@@ -238,9 +238,9 @@ fn a_loaded_list_resolves_names_and_reports_bad_lines() {
         assert!(started(&mut t).is_empty(), "started before the list was complete");
         respond_to.send(answer).unwrap();
     }
-    t.app.ping.poll_list_load(&[]);
+    t.app.ping.poll(&[]);
     assert_eq!(started(&mut t), ["192.0.2.1 ICMP", "192.0.2.9 ICMP"]);
-    let errors = t.app.ping.list_errors.unwrap();
+    let errors = t.app.ping.lists.errors.unwrap();
     assert_eq!(errors.len(), 2);
     assert!(errors[0].starts_with("fe80::1: ") && errors[1] == "bad.example: NXDOMAIN", "{errors:?}");
 }
@@ -257,7 +257,7 @@ fn names_are_looked_up_on_every_checked_server() {
     screen.press_enter();
     let file = ListFile::new("lookup.ips");
     std::fs::write(&file.path, "example.org\n").unwrap();
-    screen.app.ping.load_list(&file.name);
+    screen.app.ping.lists.load(&file.name);
     screen.draw();
     for expected in ["example.com", "example.org"] {
         let Ok(DnsCommand::Resolve { name, servers, .. }) = screen.lookups.try_recv() else { panic!("no lookup") };
@@ -272,7 +272,7 @@ fn lookups_start_their_pings_on_any_tab() {
     screen.press_enter();
     let file = ListFile::new("tabs.ips");
     std::fs::write(&file.path, "example.org\n").unwrap();
-    screen.app.ping.load_list(&file.name);
+    screen.app.ping.lists.load(&file.name);
     screen.click("About");
     for address in ["192.0.2.1", "192.0.2.2"] {
         let Ok(DnsCommand::Resolve { respond_to, .. }) = screen.lookups.try_recv() else { panic!("no lookup") };
@@ -364,17 +364,17 @@ fn a_list_opened_while_another_one_loads_waits_for_it() {
     let files = ["first.ips", "second.ips"].map(ListFile::new);
     std::fs::write(&files[0].path, "good.example\n192.0.2.1\nfe80::1\n").unwrap();
     std::fs::write(&files[1].path, "192.0.2.2\nfe80::2\n").unwrap();
-    t.app.ping.load_list(&files[0].name);
-    t.app.ping.poll_list_load(&[]);
-    t.app.ping.load_list(&files[1].name);
-    t.app.ping.poll_list_load(&[]);
+    t.app.ping.lists.load(&files[0].name);
+    t.app.ping.poll(&[]);
+    t.app.ping.lists.load(&files[1].name);
+    t.app.ping.poll(&[]);
     let Ok(DnsCommand::Resolve { respond_to, .. }) = t.lookups.try_recv() else { panic!("no lookup") };
     respond_to.send(Ok(vec![ip("192.0.2.9")])).unwrap();
     for _ in 0..3 {
-        t.app.ping.poll_list_load(&[]);
+        t.app.ping.poll(&[]);
     }
     assert_eq!(started(&mut t), ["192.0.2.1 ICMP", "192.0.2.9 ICMP", "192.0.2.2 ICMP"]);
-    assert_eq!(t.app.ping.list_errors.unwrap().len(), 2);
+    assert_eq!(t.app.ping.lists.errors.unwrap().len(), 2);
 }
 
 /// The channel of the test takes 8 lookups, that of the program as many as
@@ -385,10 +385,10 @@ fn a_list_looks_up_several_names_at_once() {
     let names: Vec<String> = (0..20).map(|n| format!("{n}.example\n")).collect();
     std::fs::write(&file.path, names.concat()).unwrap();
     let mut t = test_app();
-    t.app.ping.load_list(&file.name);
+    t.app.ping.lists.load(&file.name);
     let mut lookups = Vec::new();
     for expected in [8, 16, 16] {
-        t.app.ping.poll_list_load(&[]);
+        t.app.ping.poll(&[]);
         while let Ok(DnsCommand::Resolve { respond_to, .. }) = t.lookups.try_recv() {
             lookups.push(respond_to);
         }
@@ -402,34 +402,35 @@ fn a_list_looks_up_several_names_at_once() {
     for (n, lookup) in lookups.drain(..).enumerate().rev() {
         answer(n + 1, lookup);
     }
-    t.app.ping.poll_list_load(&[]);
+    t.app.ping.poll(&[]);
     for n in 16..20 {
         let Ok(DnsCommand::Resolve { respond_to, .. }) = t.lookups.try_recv() else { panic!("no lookup") };
         answer(n, respond_to);
     }
-    t.app.ping.poll_list_load(&[]);
+    t.app.ping.poll(&[]);
     assert!(started(&mut t).is_empty(), "started before the list was complete");
     answer(0, first);
-    t.app.ping.poll_list_load(&[]);
+    t.app.ping.poll(&[]);
     assert_eq!(started(&mut t), (0..20).map(|n| format!("192.0.2.{n} ICMP")).collect::<Vec<_>>());
-    assert_eq!(t.app.ping.list_errors, None);
+    assert_eq!(t.app.ping.lists.errors, None);
 }
 
 #[test]
 fn an_empty_target_list_is_not_saved() {
     let file = ListFile::new("empty.ips");
     let mut t = test_app();
-    t.app.ping.save_list(&file.name, true);
-    assert!(t.app.ping.list_message.unwrap().1.contains("no targets"));
+    t.app.ping.lists.save(&t.app.ping.state.snapshot(), &file.name, true);
+    assert!(t.app.ping.lists.dialog.message().unwrap().1.contains("no targets"));
     assert!(!file.path.exists());
 }
 
 #[test]
 fn a_missing_list_is_an_error() {
     let mut t = test_app();
-    t.app.ping.load_list("test-there-is-no-such-list");
-    assert!(t.app.ping.list_message.unwrap().0);
-    assert!(t.app.ping.list_loads.is_empty());
+    t.app.ping.lists.load("test-there-is-no-such-list");
+    // Nothing is being loaded that would end with another message.
+    t.app.ping.poll(&[]);
+    assert!(t.app.ping.lists.dialog.message().unwrap().0);
 }
 
 #[test]
@@ -823,7 +824,7 @@ fn a_failed_lookup_does_not_interrupt_typing_a_file_name() {
     assert!(respond_to.send(Err("no answer".to_owned())).is_ok());
     screen.draw();
     screen.type_text("list");
-    assert_eq!(screen.app.ping.list_save_input.as_deref(), Some("mylist"));
+    assert_eq!(screen.app.ping.lists.dialog.save_name(), Some("mylist"));
 }
 
 /// The list is narrower than the window.

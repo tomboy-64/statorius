@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use eframe::egui;
@@ -9,7 +9,6 @@ use crate::net::dns_server::DnsServer;
 use crate::net::scope;
 use crate::state::{PingKey, PingMethod, PingRequest, SharedState, WorkerCommand};
 
-use super::list_files;
 use super::widgets::enter_pressed_in;
 
 mod form;
@@ -22,7 +21,7 @@ mod tests;
 use form::{PingForm, Submission};
 pub(super) use table::history_button;
 use table::{render_history_windows, render_table};
-use target_list::PingListLoadState;
+use target_list::TargetLists;
 
 /// A hostname from the target box that is being looked up, with the method and
 /// count selected when it was submitted.
@@ -52,27 +51,7 @@ pub(super) struct PingTab {
     /// HTTP and DNS pingers whose history window is open.
     history_open: BTreeSet<PingKey>,
 
-    /// `Some(filename-in-progress)` while the "save as" field is
-    /// open for the target list; `None` otherwise. Only one of this and
-    /// `list_load_input` is open at a time - same pattern as the DNS
-    /// tab's save/load pair.
-    list_save_input: Option<String>,
-    /// Same as `DnsTab::overwrite`, for the target list.
-    list_overwrite: Option<String>,
-    /// `Some(filename-in-progress)` while the "open" field is
-    /// open for the target list; `None` otherwise.
-    list_load_input: Option<String>,
-    /// Result of the last target-list save/load attempt, shown the same
-    /// way `DnsTab::io_message` is - `(is_error, message)`.
-    list_message: Option<(bool, String)>,
-    /// The `.ips` files being loaded: the first one's hostnames are
-    /// being looked up, the others wait for it - see `poll_list_load`.
-    list_loads: VecDeque<PingListLoadState>,
-    /// Set once a `.ips` load finishes with at least one entry that was
-    /// neither a valid IP nor a resolvable hostname - each already
-    /// formatted as `"<entry>: <reason>"`. Drives the error window; `None`
-    /// means nothing to show.
-    list_errors: Option<Vec<String>>,
+    lists: TargetLists,
 
     tx: mpsc::UnboundedSender<WorkerCommand>,
     state: SharedState,
@@ -92,12 +71,7 @@ impl PingTab {
             lookup_errors: Vec::new(),
             failed_lookup: None,
             history_open: BTreeSet::new(),
-            list_save_input: None,
-            list_overwrite: None,
-            list_load_input: None,
-            list_message: None,
-            list_loads: VecDeque::new(),
-            list_errors: None,
+            lists: TargetLists::new(),
             tx,
             state,
             dns_tx,
@@ -108,7 +82,7 @@ impl PingTab {
     /// frame, with any tab open. `servers` are the DNS servers to ask.
     pub(super) fn poll(&mut self, servers: &[DnsServer]) {
         self.poll_lookups();
-        self.poll_list_load(servers);
+        self.lists.poll(servers, &self.dns_tx, &self.tx);
     }
 
     /// Starts (or restarts) continuous pinging of whatever is currently
@@ -223,7 +197,7 @@ impl PingTab {
         }
 
         let form = self.form.clone();
-        let (mut submit, open_save, open_load) = self.ui_target(ui);
+        let mut submit = self.ui_target(ui);
         submit |= self.form.ui_method(ui);
         // An error is about what was entered when it occurred.
         if self.form != form {
@@ -243,37 +217,7 @@ impl PingTab {
             ui.colored_label(egui::Color32::RED, err);
         }
 
-        let save_now = list_files::ask_name(ui, "ping_list_save", "Save as:", "Save", &mut self.list_save_input, open_save, &mut self.list_message);
-        if let Some(name) = save_now {
-            self.save_list(&name, false);
-        }
-        // The question only applies to the name it was asked for.
-        let typed = self.list_save_input.as_ref().and_then(|name| list_files::filename(name, ".ips").ok());
-        self.list_overwrite.take_if(|existing| typed.as_ref() != Some(existing));
-        if let Some(existing) = self.list_overwrite.clone() {
-            if list_files::ask_to_overwrite(ui, &existing) {
-                self.save_list(&existing, true);
-            }
-        }
-
-        let load_now = list_files::ask_name(ui, "ping_list_open", "Open:", "Open", &mut self.list_load_input, open_load, &mut self.list_message);
-        if let Some(name) = load_now {
-            self.load_list(&name);
-        }
-
-        if !self.list_loads.is_empty() {
-            let remaining: usize = self.list_loads.iter().map(PingListLoadState::left).sum();
-            ui.weak(format!("loading target list\u{2026} ({remaining} left)"));
-        }
-
-        if let Some((is_error, message)) = &self.list_message {
-            let color = if *is_error {
-                egui::Color32::RED
-            } else {
-                egui::Color32::from_rgb(60, 170, 60)
-            };
-            ui.colored_label(color, message);
-        }
+        self.lists.ui(ui, &self.state);
 
         ui.separator();
         ui.label("Targets:");
@@ -284,14 +228,13 @@ impl PingTab {
         let entries = self.state.snapshot();
         render_table(ui, &entries, &self.tx, &mut self.history_open);
         render_history_windows(ui.ctx(), &entries, &mut self.history_open);
-        self.ui_list_errors(ui.ctx());
+        self.lists.ui_errors(ui.ctx());
     }
 
     /// The row with the target box. Returns whether to ping it (the button, or
-    /// Enter), and whether the icon for saving or opening a list was clicked.
-    fn ui_target(&mut self, ui: &mut egui::Ui) -> (bool, bool, bool) {
+    /// Enter).
+    fn ui_target(&mut self, ui: &mut egui::Ui) -> bool {
         let mut submit = false;
-        let (mut open_save, mut open_load) = (false, false);
         ui.horizontal(|ui| {
             ui.label("Target IP or hostname:");
 
@@ -309,68 +252,13 @@ impl PingTab {
                 ui.weak("resolving\u{2026}").on_hover_text(hover);
             }
 
-            // Save/load icons for the target list, right-aligned in the
-            // same row - same 💾/📁 pattern as the DNS Servers tab, just
-            // against `.ips` files (one literal IP per line) instead of
-            // `.dns` files.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                open_load = ui
-                    .button(egui::RichText::new("\u{1F4C1}").size(26.0)) // 📁
-                    .on_hover_text("Load a target list from a .ips file")
-                    .clicked();
-                open_save = ui
-                    .button(egui::RichText::new("\u{1F4BE}").size(26.0)) // 💾
-                    .on_hover_text("Save the current target list to a .ips file")
-                    .clicked();
-                if open_save {
-                    self.list_load_input = None;
-                    self.list_save_input = Some(String::new());
-                }
-                if open_load {
-                    self.list_save_input = None;
-                    self.list_load_input = Some(String::new());
-                }
-            });
+            self.lists.dialog.ui_icons(
+                ui,
+                "Save the current target list to a .ips file",
+                "Load a target list from a .ips file",
+            );
         });
-        (submit, open_save, open_load)
-    }
-
-    /// Error window: only ever shown after a file load finishes with at
-    /// least one entry that was neither a valid IP nor a resolvable
-    /// hostname. Non-modal (doesn't block the rest of the UI) - closing
-    /// it (either the titlebar X or the OK button) just dismisses it,
-    /// the successfully-resolved targets from the same load have
-    /// already been started regardless.
-    fn ui_list_errors(&mut self, ctx: &egui::Context) {
-        if let Some(errors) = self.list_errors.clone() {
-            let mut still_open = true;
-            let mut close_via_button = false;
-            egui::Window::new("Some entries could not be loaded")
-                .collapsible(false)
-                .resizable(true)
-                .default_width(420.0)
-                .open(&mut still_open)
-                .show(ctx, |ui| {
-                    let count = errors.len();
-                    ui.label(format!(
-                        "{count} entr{} could not be added:",
-                        if count == 1 { "y" } else { "ies" }
-                    ));
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                        for err in &errors {
-                            ui.colored_label(egui::Color32::RED, err);
-                        }
-                    });
-                    ui.add_space(8.0);
-                    if ui.button("OK").clicked() {
-                        close_via_button = true;
-                    }
-                });
-            if !still_open || close_via_button {
-                self.list_errors = None;
-            }
-        }
+        submit
     }
 }
 

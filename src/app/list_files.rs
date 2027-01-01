@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
-use super::widgets::enter_pressed_in;
+use super::widgets::{GREEN, enter_pressed_in};
 
 /// The directories to look in, the one to save to first.
 fn directories() -> Vec<PathBuf> {
@@ -84,6 +84,155 @@ pub fn ask_to_overwrite(ui: &mut egui::Ui, existing: &str) -> bool {
         ui.button("Overwrite").clicked()
     });
     row.inner
+}
+
+/// The icons and rows for saving and opening one kind of list, and what came
+/// of the last attempt. Only one of the two rows is open at a time.
+pub struct ListDialog {
+    /// Such as `.ips`; also tells the input fields of the tabs apart.
+    extension: &'static str,
+    /// What the lists consist of, for the messages, e.g. `target`.
+    entry: &'static str,
+    /// What is typed as the name to save to, while that row is open.
+    save_as: Option<String>,
+    /// The existing file that saving would replace, until the user has said
+    /// whether to do that.
+    overwrite: Option<String>,
+    /// What is typed as the name to open, while that row is open.
+    open: Option<String>,
+    /// Whether the row was opened in this frame.
+    just_opened: bool,
+    /// `(is_error, message)`, until the next attempt begins or is cancelled.
+    message: Option<(bool, String)>,
+}
+
+/// What the user wants done with a list, see `ListDialog::save` and `load`.
+pub enum ListRequest {
+    Save { name: String, overwrite: bool },
+    Open { name: String },
+}
+
+impl ListDialog {
+    pub fn new(extension: &'static str, entry: &'static str) -> Self {
+        Self { extension, entry, save_as: None, overwrite: None, open: None, just_opened: false, message: None }
+    }
+
+    /// The icons at the right end of the current row.
+    pub fn ui_icons(&mut self, ui: &mut egui::Ui, save_hover: &str, open_hover: &str) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Twice the size of the text, so that they look like buttons.
+            let icon = |icon: &str| egui::RichText::new(icon).size(26.0);
+            let open = ui.button(icon("\u{1F4C1}")).on_hover_text(open_hover).clicked(); // 📁
+            let save = ui.button(icon("\u{1F4BE}")).on_hover_text(save_hover).clicked(); // 💾
+            self.just_opened = open || save;
+            if self.just_opened {
+                self.save_as = save.then(String::new);
+                self.open = open.then(String::new);
+            }
+        });
+    }
+
+    /// The rows below, if one is open. To be called in the same frame as
+    /// `ui_icons`, which opens them.
+    pub fn ui_rows(&mut self, ui: &mut egui::Ui) -> Option<ListRequest> {
+        let mut request = None;
+        let id = |action: &str| format!("{action} {}", self.extension);
+        let (save_id, open_id) = (id("save"), id("open"));
+        let name = ask_name(ui, &save_id, "Save as:", "Save", &mut self.save_as, self.just_opened, &mut self.message);
+        if let Some(name) = name {
+            request = Some(ListRequest::Save { name, overwrite: false });
+        }
+        // The question only applies to the name it was asked for.
+        let typed = self.save_as.as_ref().and_then(|name| filename(name, self.extension).ok());
+        self.overwrite.take_if(|existing| typed.as_ref() != Some(existing));
+        if let Some(existing) = &self.overwrite
+            && ask_to_overwrite(ui, existing)
+        {
+            request = Some(ListRequest::Save { name: existing.clone(), overwrite: true });
+        }
+        let name = ask_name(ui, &open_id, "Open:", "Open", &mut self.open, self.just_opened, &mut self.message);
+        if let Some(name) = name {
+            request = Some(ListRequest::Open { name });
+        }
+        if request.is_some() {
+            // What comes of it may change the rows above.
+            ui.ctx().request_repaint();
+        }
+        request
+    }
+
+    pub fn ui_message(&self, ui: &mut egui::Ui) {
+        if let Some((is_error, message)) = &self.message {
+            ui.colored_label(if *is_error { egui::Color32::RED } else { GREEN }, message);
+        }
+    }
+
+    /// Saves `contents`, a list of `count` entries, as `typed` (with the
+    /// extension added if it is missing). Unless `overwrite` is set, a list of
+    /// that name is kept and the user asked first. If there is nothing to save,
+    /// `contents` says why.
+    pub fn save(&mut self, typed: &str, overwrite: bool, contents: Result<(usize, String), &str>) {
+        self.overwrite = None;
+        self.message = match self.try_save(typed, overwrite, contents) {
+            Ok(Some(saved)) => {
+                self.save_as = None;
+                Some((false, saved))
+            }
+            Ok(None) => None,
+            Err(e) => Some((true, e)),
+        };
+    }
+
+    /// Returns the message about the saved list, or `None` if the user has to
+    /// be asked first.
+    fn try_save(
+        &mut self,
+        typed: &str,
+        overwrite: bool,
+        contents: Result<(usize, String), &str>,
+    ) -> Result<Option<String>, String> {
+        let filename = filename(typed, self.extension)?;
+        let (count, contents) = contents?;
+        if !overwrite && exists(&filename) {
+            self.overwrite = Some(filename);
+            return Ok(None);
+        }
+        let path = save(&filename, &contents)?;
+        Ok(Some(format!("Saved {count} {}(s) to {}", self.entry, path.display())))
+    }
+
+    /// Reads the list `typed`. If that fails, it says so and returns `None`;
+    /// otherwise the row stays open until `close`.
+    pub fn load(&mut self, typed: &str) -> Option<(PathBuf, String)> {
+        match filename(typed, self.extension).and_then(|filename| load(&filename)) {
+            Ok(list) => Some(list),
+            Err(e) => {
+                self.report(true, e);
+                None
+            }
+        }
+    }
+
+    /// Closes the row for opening a list, along with the message.
+    pub fn close(&mut self) {
+        self.open = None;
+        self.message = None;
+    }
+
+    pub fn report(&mut self, is_error: bool, message: String) {
+        self.message = Some((is_error, message));
+    }
+
+    #[cfg(test)]
+    pub fn message(&self) -> Option<&(bool, String)> {
+        self.message.as_ref()
+    }
+
+    /// The name being typed for saving a list.
+    #[cfg(test)]
+    pub fn save_name(&self) -> Option<&str> {
+        self.save_as.as_deref()
+    }
 }
 
 const NO_DIRECTORY: &str = "Could not determine the config directory";

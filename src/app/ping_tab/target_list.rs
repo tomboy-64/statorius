@@ -1,17 +1,19 @@
 //! Saving and opening the targets as `.ips` files.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
+use eframe::egui;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::app::list_files;
+use crate::app::list_files::{ListDialog, ListRequest};
 use crate::net::dns::DnsCommand;
 use crate::net::dns_server::DnsServer;
 use crate::net::scope;
-use crate::state::{DEFAULT_ICMP_PAYLOAD_SIZE, PingMethod, PingRequest};
+use crate::state::{DEFAULT_ICMP_PAYLOAD_SIZE, PingEntry, PingMethod, PingRequest, SharedState, WorkerCommand};
 
-use super::{PingTab, send_starts};
+use super::send_starts;
 
 /// Line ending used when *writing* a `.ips` file - matches the platform's
 /// own convention (Notepad and friends still care on Windows). Reading
@@ -32,7 +34,7 @@ const MAX_LIST_LOOKUPS: usize = 16;
 /// literal IPs are resolved immediately - no DNS round trip needed at all -
 /// while anything else is resolved, `MAX_LIST_LOOKUPS` at a time, against the
 /// same DNS servers the Ping tab's own single-hostname lookups use.
-pub(super) struct PingListLoadState {
+struct ListLoad {
     /// For the final summary message and the error window's title.
     path: PathBuf,
     /// Every hostname of the file, in its order.
@@ -53,81 +55,72 @@ enum ListLookup {
     Done(Result<Vec<IpAddr>, String>),
 }
 
-impl PingListLoadState {
+impl ListLoad {
     /// How many hostnames have no result yet.
-    pub(super) fn left(&self) -> usize {
+    fn left(&self) -> usize {
         self.lookups.iter().filter(|(_, lookup)| !matches!(lookup, ListLookup::Done(_))).count()
     }
 }
 
-impl PingTab {
-    /// Writes every currently-known target (running or paused - everything
-    /// `snapshot()` returns), one literal IP per line, to `filename`
-    /// (appending `.ips` if it doesn't already end in that) in the
-    /// user's config directory (see `list_files`). Unless `overwrite` is set, a
-    /// list of that name is kept and the user asked first. Always literal IPs, never
-    /// hostnames - resolving is strictly a *load*-time concern, so a saved
-    /// file is exactly what a fresh load of it would reproduce with zero
-    /// DNS activity.
-    pub(super) fn save_list(&mut self, filename: &str, overwrite: bool) {
-        self.list_overwrite = None;
-        let filename = match list_files::filename(filename, ".ips") {
-            Ok(filename) => filename,
-            Err(e) => {
-                self.list_message = Some((true, e));
-                return;
-            }
-        };
+/// Saves and opens lists of targets.
+pub(super) struct TargetLists {
+    pub(super) dialog: ListDialog,
+    /// The lists being loaded: the first one's hostnames are being looked up,
+    /// the others wait for it - see `poll`.
+    loads: VecDeque<ListLoad>,
+    /// Set once a load finishes with at least one entry that was
+    /// neither a valid IP nor a resolvable hostname - each already
+    /// formatted as `"<entry>: <reason>"`. Drives the error window; `None`
+    /// means nothing to show.
+    pub(super) errors: Option<Vec<String>>,
+}
+
+impl TargetLists {
+    pub(super) fn new() -> Self {
+        Self { dialog: ListDialog::new(".ips", "target"), loads: VecDeque::new(), errors: None }
+    }
+
+    /// The rows for saving and opening a list, and how that goes.
+    pub(super) fn ui(&mut self, ui: &mut egui::Ui, state: &SharedState) {
+        match self.dialog.ui_rows(ui) {
+            Some(ListRequest::Save { name, overwrite }) => self.save(&state.snapshot(), &name, overwrite),
+            Some(ListRequest::Open { name }) => self.load(&name),
+            None => {}
+        }
+        if !self.loads.is_empty() {
+            let remaining: usize = self.loads.iter().map(ListLoad::left).sum();
+            ui.weak(format!("loading target list\u{2026} ({remaining} left)"));
+        }
+        self.dialog.ui_message(ui);
+    }
+
+    /// Saves every target (running or paused), one literal IP per line.
+    /// Always literal IPs, never hostnames - resolving is strictly a
+    /// *load*-time concern, so a saved file is exactly what a fresh load of it
+    /// would reproduce with zero DNS activity.
+    pub(super) fn save(&mut self, entries: &[PingEntry], filename: &str, overwrite: bool) {
         // One line per address (with its `%interface` if scoped), even if
         // it runs several pingers.
-        let targets: Vec<String> = self
-            .state
-            .snapshot()
-            .into_iter()
-            .map(|e| ((e.target, e.scope), e.target_text))
-            .collect::<std::collections::BTreeMap<_, _>>()
-            .into_values()
-            .collect();
-        if targets.is_empty() {
-            self.list_message = Some((true, "There are no targets to save".to_owned()));
-            return;
-        }
-        if !overwrite && list_files::exists(&filename) {
-            self.list_message = None;
-            self.list_overwrite = Some(filename);
-            return;
-        }
-        let contents = targets.join(NATIVE_NEWLINE);
-
-        match list_files::save(&filename, &contents) {
-            Ok(path) => {
-                self.list_message = Some((
-                    false,
-                    format!("Saved {} target(s) to {}", targets.len(), path.display()),
-                ));
-                self.list_save_input = None;
-            }
-            Err(e) => self.list_message = Some((true, e)),
-        }
+        let targets: BTreeMap<_, _> = entries.iter().map(|e| ((e.target, e.scope), e.target_text.as_str())).collect();
+        let contents = if targets.is_empty() {
+            Err("There are no targets to save")
+        } else {
+            let lines: Vec<&str> = targets.into_values().collect();
+            Ok((lines.len(), lines.join(NATIVE_NEWLINE)))
+        };
+        self.dialog.save(filename, overwrite, contents);
     }
 
     /// Reads `filename` (appending `.ips` if needed) and kicks off loading
     /// it: every line that parses as a literal IPv4/IPv6 address is used as
     /// is, and everything else is queued to be resolved as a hostname (both
-    /// A and AAAA - see `net::dns::resolve`) by `poll_list_load` over
+    /// A and AAAA - see `net::dns::resolve`) by `poll` over
     /// the following frames. Nothing is actually started as a ping target
     /// yet - that only happens once every hostname has its result,
     /// so a file of several hostnames doesn't start pinging some of them
     /// noticeably before others.
-    pub(super) fn load_list(&mut self, filename: &str) {
-        let list = list_files::filename(filename, ".ips").and_then(|filename| list_files::load(&filename));
-        let (path, contents) = match list {
-            Ok(list) => list,
-            Err(e) => {
-                self.list_message = Some((true, e));
-                return;
-            }
-        };
+    pub(super) fn load(&mut self, filename: &str) {
+        let Some((path, contents)) = self.dialog.load(filename) else { return };
 
         let mut literals = Vec::new();
         let mut lookups = Vec::new();
@@ -144,9 +137,8 @@ impl PingTab {
             }
         }
 
-        self.list_load_input = None;
-        self.list_message = None;
-        self.list_loads.push_back(PingListLoadState {
+        self.dialog.close();
+        self.loads.push_back(ListLoad {
             path,
             lookups,
             literals,
@@ -159,13 +151,18 @@ impl PingTab {
     /// the next lookups, and - once every hostname has its result - finalizes
     /// the batch: every address (literal IPs from the file, then the
     /// hostnames' in the order of the file) is started as a ping target, and
-    /// if anything failed to parse or resolve, `list_errors` is set so the
+    /// if anything failed to parse or resolve, `errors` is set so the
     /// error window renders with the specific reason for each.
-    pub(super) fn poll_list_load(&mut self, servers: &[DnsServer]) {
-        if self.list_loads.is_empty() {
+    pub(super) fn poll(
+        &mut self,
+        servers: &[DnsServer],
+        dns_tx: &mpsc::Sender<DnsCommand>,
+        tx: &mpsc::UnboundedSender<WorkerCommand>,
+    ) {
+        if self.loads.is_empty() {
             return;
         }
-        let load = &mut self.list_loads[0];
+        let load = &mut self.loads[0];
         let mut running = 0;
         for (_, lookup) in &mut load.lookups {
             let ListLookup::Running(rx) = lookup else { continue };
@@ -182,7 +179,7 @@ impl PingTab {
         for (name, lookup) in waiting.take(MAX_LIST_LOOKUPS - running) {
             let (respond_to, rx) = oneshot::channel();
             let command = DnsCommand::Resolve { name: name.clone(), servers: servers.to_vec(), respond_to };
-            *lookup = match self.dns_tx.try_send(command) {
+            *lookup = match dns_tx.try_send(command) {
                 Ok(()) => ListLookup::Running(rx),
                 // The worker is busy, the next frame tries again.
                 Err(mpsc::error::TrySendError::Full(_)) => break,
@@ -193,7 +190,7 @@ impl PingTab {
         }
 
         if load.left() == 0 {
-            let load = self.list_loads.pop_front().expect("checked above");
+            let load = self.loads.pop_front().expect("checked above");
             let mut resolved: Vec<(IpAddr, u32, Option<String>)> =
                 load.literals.into_iter().map(|(ip, scope)| (ip, scope, None)).collect();
             let mut errors = load.errors;
@@ -214,19 +211,49 @@ impl PingTab {
                 count: None,
                 label,
             };
-            errors.extend(send_starts(&self.tx, resolved.into_iter().map(request).collect()));
+            errors.extend(send_starts(tx, resolved.into_iter().map(request).collect()));
 
-            self.list_message = Some((
-                false,
-                format!(
-                    "Loaded {} target(s) from {}",
-                    loaded,
-                    load.path.display()
-                ),
-            ));
-
+            self.dialog.report(false, format!("Loaded {loaded} target(s) from {}", load.path.display()));
             if !errors.is_empty() {
-                self.list_errors.get_or_insert_default().extend(errors);
+                self.errors.get_or_insert_default().extend(errors);
+            }
+        }
+    }
+
+    /// Error window: only ever shown after a file load finishes with at
+    /// least one entry that was neither a valid IP nor a resolvable
+    /// hostname. Non-modal (doesn't block the rest of the UI) - closing
+    /// it (either the titlebar X or the OK button) just dismisses it,
+    /// the successfully-resolved targets from the same load have
+    /// already been started regardless.
+    pub(super) fn ui_errors(&mut self, ctx: &egui::Context) {
+        if let Some(errors) = self.errors.clone() {
+            let mut still_open = true;
+            let mut close_via_button = false;
+            egui::Window::new("Some entries could not be loaded")
+                .collapsible(false)
+                .resizable(true)
+                .default_width(420.0)
+                .open(&mut still_open)
+                .show(ctx, |ui| {
+                    let count = errors.len();
+                    ui.label(format!(
+                        "{count} entr{} could not be added:",
+                        if count == 1 { "y" } else { "ies" }
+                    ));
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        for err in &errors {
+                            ui.colored_label(egui::Color32::RED, err);
+                        }
+                    });
+                    ui.add_space(8.0);
+                    if ui.button("OK").clicked() {
+                        close_via_button = true;
+                    }
+                });
+            if !still_open || close_via_button {
+                self.errors = None;
             }
         }
     }
