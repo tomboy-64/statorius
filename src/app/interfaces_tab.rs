@@ -3,11 +3,10 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use tokio::sync::oneshot;
 
-use super::StatoriusApp;
 use crate::net::{gateway, interfaces};
 
 /// A network interface as the tab shows it.
-pub struct Adapter {
+struct Adapter {
     interface: netdev::Interface,
     ipv4_gateway: Option<Ipv4Addr>,
     ipv6_gateway: Option<Ipv6Addr>,
@@ -15,7 +14,7 @@ pub struct Adapter {
 
 impl Adapter {
     /// All interfaces of this computer. Can take a moment.
-    pub fn list() -> Vec<Self> {
+    fn list() -> Vec<Self> {
         interfaces::list().into_iter().map(Self::new).collect()
     }
 
@@ -28,21 +27,40 @@ impl Adapter {
     }
 }
 
-impl StatoriusApp {
-    /// Kicks off a background refresh of `self.interfaces`, unless one is
+pub(super) struct InterfacesTab {
+    /// Snapshot of every network interface on the machine. Populated once at
+    /// startup, then every second while the tab is shown and on demand via its
+    /// "Refresh" button - not re-queried every frame, since interface
+    /// enumeration is a real (if cheap) system call.
+    adapters: Vec<Adapter>,
+    updated: Instant,
+    /// By interface index: outer is open, inner is open, ip is valid.
+    open: Vec<(bool, bool, bool)>,
+    /// `Some` while a background `Adapter::list()` call is in
+    /// flight - see `start_refresh`. Never
+    /// called directly on the UI thread.
+    refresh_rx: Option<oneshot::Receiver<Vec<Adapter>>>,
+}
+
+impl InterfacesTab {
+    pub(super) fn new() -> Self {
+        Self { adapters: Adapter::list(), updated: Instant::now(), open: Vec::new(), refresh_rx: None }
+    }
+
+    /// Kicks off a background refresh of `adapters`, unless one is
     /// already in flight. `Adapter::list()` is a blocking OS
     /// call - on Windows in particular, enumerating adapters can
     /// occasionally take a noticeable amount of time - so it never runs
     /// directly on the UI thread: it's offloaded to a tokio blocking-pool
     /// thread via `spawn_blocking` and the result is picked up later by
-    /// `poll_interfaces_refresh`, the same non-blocking `try_recv` pattern
+    /// `poll_refresh`, the same non-blocking `try_recv` pattern
     /// every other background operation in this app already uses.
-    fn start_interfaces_refresh(&mut self) {
-        if self.interfaces_refresh_rx.is_some() {
+    fn start_refresh(&mut self) {
+        if self.refresh_rx.is_some() {
             return; // already running - let it finish before starting another
         }
         let (tx, rx) = oneshot::channel();
-        self.interfaces_refresh_rx = Some(rx);
+        self.refresh_rx = Some(rx);
         tokio::task::spawn_blocking(move || {
             let _ = tx.send(Adapter::list());
         });
@@ -52,42 +70,42 @@ impl StatoriusApp {
     /// applies it - same shape as `ping_tab`'s `poll_dns_resolution`.
     /// Called once per frame while the Interfaces tab is shown.
     ///
-    /// Deliberately does NOT touch `interfaces_open`: `interfaces` is also
-    /// populated synchronously at startup (`StatoriusApp::new`), before any
-    /// background refresh has finished, so sizing `interfaces_open` on this
+    /// Deliberately does NOT touch `open`: `adapters` is also
+    /// populated synchronously at startup (`InterfacesTab::new`), before any
+    /// background refresh has finished, so sizing `open` on this
     /// completion path alone would leave the render loop indexing into a
     /// still-empty vec. `interface_open_state` grows the vec on demand
     /// instead, so there's no ordering between the two lists to keep in
     /// sync, here or anywhere else.
-    fn poll_interfaces_refresh(&mut self) {
-        let Some(rx) = &mut self.interfaces_refresh_rx else {
+    fn poll_refresh(&mut self) {
+        let Some(rx) = &mut self.refresh_rx else {
             return;
         };
         match rx.try_recv() {
             Ok(interfaces) => {
-                self.interfaces_refresh_rx = None;
-                self.interface_update = Instant::now();
-                self.interfaces = interfaces;
+                self.refresh_rx = None;
+                self.updated = Instant::now();
+                self.adapters = interfaces;
             }
             Err(oneshot::error::TryRecvError::Empty) => {}
             Err(oneshot::error::TryRecvError::Closed) => {
                 // Extremely unlikely (the blocking task would have to
                 // panic), but reset the timer regardless so a persistent
                 // failure doesn't retry every single frame forever.
-                self.interfaces_refresh_rx = None;
-                self.interface_update = Instant::now();
+                self.refresh_rx = None;
+                self.updated = Instant::now();
             }
         }
     }
 
-    pub(super) fn ui_interfaces_tab(&mut self, ui: &mut egui::Ui) {
-        self.poll_interfaces_refresh();
+    pub(super) fn ui(&mut self, ui: &mut egui::Ui) {
+        self.poll_refresh();
 
         // Top bar for controls
         ui.horizontal(|ui| {
             ui.heading("Network Interfaces");
             if ui.button("Refresh Interfaces").clicked() {
-                self.start_interfaces_refresh();
+                self.start_refresh();
             }
         });
 
@@ -97,14 +115,14 @@ impl StatoriusApp {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             // Prevent querying the OS 60 times a second - but never do the
             // querying itself right here; just kick off the background
-            // refresh once a second and let `poll_interfaces_refresh`
+            // refresh once a second and let `poll_refresh`
             // (called at the top of this function, every frame) pick up
             // the result whenever it arrives.
-            if self.interface_update.elapsed() >= Duration::from_secs(1) {
-                self.start_interfaces_refresh();
+            if self.updated.elapsed() >= Duration::from_secs(1) {
+                self.start_refresh();
             }
 
-            for adapter in &self.interfaces {
+            for adapter in &self.adapters {
                 let iface = &adapter.interface;
 
                 // Convert the MacAddr struct into a String, or provide a fallback
@@ -117,14 +135,14 @@ impl StatoriusApp {
                 let has_valid_ip = !iface.ipv4.is_empty() || !iface.ipv6.is_empty();
 
                 let index = iface.index as usize;
-                if has_valid_ip && !interface_open_state(&mut self.interfaces_open, index).2 {
-                    let state = interface_open_state(&mut self.interfaces_open, index);
+                if has_valid_ip && !interface_open_state(&mut self.open, index).2 {
+                    let state = interface_open_state(&mut self.open, index);
                     state.0 = true;
                     state.2 = true;
                 }
 
                 // The unique title string acts as its own ID naturally.
-                let outer_open = interface_open_state(&mut self.interfaces_open, index).0;
+                let outer_open = interface_open_state(&mut self.open, index).0;
                 let outer_header_resp = egui::CollapsingHeader::new(format!("{} ({})", iface.name, mac_str))
                     .open(Some(outer_open))
                     .show(ui, |ui| {
@@ -182,7 +200,7 @@ impl StatoriusApp {
 
                         // --- Advanced Details Toggle ---
                         // Egui automatically scopes this ID to the parent header
-                        let inner_open = interface_open_state(&mut self.interfaces_open, index).1;
+                        let inner_open = interface_open_state(&mut self.open, index).1;
                         let inner_header_resp = egui::CollapsingHeader::new("Advanced")
                             .open(Some(inner_open))
                             .show(ui, |ui| {
@@ -228,13 +246,13 @@ impl StatoriusApp {
                                 });
                             });
                         if inner_header_resp.header_response.clicked() {
-                            interface_open_state(&mut self.interfaces_open, index).1 =
-                                !interface_open_state(&mut self.interfaces_open, index).1;
+                            interface_open_state(&mut self.open, index).1 =
+                                !interface_open_state(&mut self.open, index).1;
                         }
                     });
                 if outer_header_resp.header_response.clicked() {
-                    interface_open_state(&mut self.interfaces_open, index).0 =
-                        !interface_open_state(&mut self.interfaces_open, index).0;
+                    interface_open_state(&mut self.open, index).0 =
+                        !interface_open_state(&mut self.open, index).0;
                 }
             }
         });
@@ -243,8 +261,8 @@ impl StatoriusApp {
 
 /// Returns a mutable reference to `open[index]`, growing `open` first if
 /// `index` is out of bounds. The system's interface indices
-/// aren't small/contiguous, and `interfaces` can legitimately be populated
-/// (at startup, or by a background refresh) before `interfaces_open` has
+/// aren't small/contiguous, and `adapters` can legitimately be populated
+/// (at startup, or by a background refresh) before `open` has
 /// ever been sized to match - so every access goes through here rather
 /// than a raw `open[index]`, which would panic as soon as those two get
 /// out of step.
@@ -303,12 +321,12 @@ mod tests {
     fn interfaces_tab(interfaces: Vec<Interface>) -> Screen {
         let mut t = test_app();
         t.app.active_tab = ActiveTab::Interfaces;
-        t.app.interfaces = interfaces.into_iter().map(Adapter::new).collect();
+        t.app.interfaces.adapters = interfaces.into_iter().map(Adapter::new).collect();
         // As if a refresh was running, so that the computer's own interfaces
         // don't replace these.
         let (tx, rx) = oneshot::channel();
         std::mem::forget(tx);
-        t.app.interfaces_refresh_rx = Some(rx);
+        t.app.interfaces.refresh_rx = Some(rx);
         Screen::new(t)
     }
 
@@ -336,27 +354,27 @@ mod tests {
     fn a_refresh_replaces_the_list() {
         let mut screen = interfaces_tab(vec![interface(1, "old0", None)]);
         let (tx, rx) = oneshot::channel();
-        screen.app.interfaces_refresh_rx = Some(rx);
+        screen.app.interfaces.refresh_rx = Some(rx);
         screen.click("Refresh Interfaces"); // one is running already
         assert!(tx.send(vec![Adapter::new(interface(2, "new0", None))]).is_ok());
         screen.draw();
         assert!(screen.shows("new0") && !screen.shows("old0"));
-        assert!(screen.app.interfaces_refresh_rx.is_none());
+        assert!(screen.app.interfaces.refresh_rx.is_none());
     }
 
     #[tokio::test]
     async fn the_button_reads_the_interfaces_of_this_computer() {
         let mut screen = interfaces_tab(Vec::new());
-        screen.app.interfaces_refresh_rx = None;
+        screen.app.interfaces.refresh_rx = None;
         screen.click("Refresh Interfaces");
         for _ in 0..200 {
-            if !screen.app.interfaces.is_empty() {
+            if !screen.app.interfaces.adapters.is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
             screen.draw();
         }
-        assert_eq!(screen.app.interfaces.len(), interfaces::list().len());
+        assert_eq!(screen.app.interfaces.adapters.len(), interfaces::list().len());
     }
 
     #[test]
@@ -376,12 +394,12 @@ mod tests {
     #[test]
     fn the_gateways_are_shown() {
         let mut screen = interfaces_tab(vec![interface(1, "eth0", Some([192, 0, 2, 7]))]);
-        screen.app.interfaces[0].ipv4_gateway = None;
-        screen.app.interfaces[0].ipv6_gateway = Some("fe80::1".parse().unwrap());
+        screen.app.interfaces.adapters[0].ipv4_gateway = None;
+        screen.app.interfaces.adapters[0].ipv6_gateway = Some("fe80::1".parse().unwrap());
         screen.draw();
         let shows = |screen: &Screen, text: &str| screen.texts().iter().any(|(t, _)| t == text);
         assert!(shows(&screen, "fe80::1"));
-        screen.app.interfaces[0].ipv4_gateway = Some("192.0.2.1".parse().unwrap());
+        screen.app.interfaces.adapters[0].ipv4_gateway = Some("192.0.2.1".parse().unwrap());
         screen.draw();
         assert!(shows(&screen, "192.0.2.1") && shows(&screen, "fe80::1"));
     }

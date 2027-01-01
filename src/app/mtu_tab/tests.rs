@@ -55,11 +55,11 @@ fn a_scan_is_started_shown_and_stopped() {
     }
     assert!(!screen.shows("Enter an IP address or a hostname"));
 
-    let mut scan = Scan::new(screen.app.mtu_form.request().unwrap());
+    let mut scan = Scan::new(screen.app.mtu.form.request().unwrap());
     scan.doing = "ping, 1432 bytes".to_owned();
     scan.largest = Some(1500);
     (scan.ping.passed, scan.ping.too_big) = (Some(1420), Some(1440));
-    screen.app.mtu_state.set(scan.clone());
+    screen.app.mtu.state.set(scan.clone());
     screen.draw();
     assert!(screen.shows("1420 \u{2013} 1439") && screen.shows("so far") && screen.shows("Step 1 of 5: ping, 1432 bytes"));
     // One at a time.
@@ -81,7 +81,7 @@ fn a_scan_is_started_shown_and_stopped() {
         detail: "no answer 3 times".to_owned(),
     };
     scan.log.push(entry);
-    screen.app.mtu_state.set(scan.clone());
+    screen.app.mtu.state.set(scan.clone());
     screen.draw();
     for text in ["MSS 1380", "Finished in 3.0 s", "Black hole above 1420 bytes", "no answer 3 times"] {
         assert!(screen.shows(text), "{text}: {:?}", screen.texts());
@@ -94,7 +94,7 @@ fn a_scan_is_started_shown_and_stopped() {
 
     (scan.ping.passed, scan.end) = (None, Some((End::Failed, std::time::Duration::from_secs(3))));
     scan.problems.push(Message::new(Severity::Bad, "Port 8443 is closed", ""));
-    screen.app.mtu_state.set(scan);
+    screen.app.mtu.state.set(scan);
     screen.draw();
     assert!(screen.shows("unknown") && screen.shows("Port 8443 is closed"));
 }

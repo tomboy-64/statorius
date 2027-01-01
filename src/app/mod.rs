@@ -1,6 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use eframe::egui;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::net::dhcp_state::DhcpState;
 use crate::net::dns::{DnsCommand, SharedDnsServers};
@@ -22,10 +22,13 @@ mod mtu_tab;
 mod ping_tab;
 mod widgets;
 
+use about_tab::AboutTab;
 use dhcp_tab::DhcpTab;
 use dns_tab::DnsTab;
+use interfaces_tab::InterfacesTab;
 use l2_mode::L2Mode;
 use l2_tab::L2PingTab;
+use mtu_tab::MtuTab;
 use ping_tab::PingListLoadState;
 
 /// Which tab is currently shown.
@@ -93,21 +96,11 @@ pub struct StatoriusApp {
     l2: L2Mode,
     l2_ping: L2PingTab,
     dhcp: DhcpTab,
-
-    /// Snapshot of every network interface on the machine, for the
-    /// "Interfaces" tab. Populated once at startup and on demand via its
-    /// "Refresh" button - not re-queried every frame, since interface
-    /// enumeration is a real (if cheap) system call and this data rarely
-    /// changes mid-session.
-    interfaces: Vec<interfaces_tab::Adapter>,
-    interface_update: Instant,
-    interfaces_open: Vec::<(bool,bool,bool)>, // (outer is open, inner is open, ip is valid)
-    /// `Some` while a background `Adapter::list()` call is in
-    /// flight - see `interfaces_tab::start_interfaces_refresh`. Never
-    /// called directly on the UI thread.
-    interfaces_refresh_rx: Option<oneshot::Receiver<Vec<interfaces_tab::Adapter>>>,
-
+    interfaces: InterfacesTab,
     dns: DnsTab,
+    mtu: MtuTab,
+    about: AboutTab,
+
     /// Sends one-off `DnsCommand::Resolve` jobs to the background
     /// `dns_worker` task - used by the Ping tab when Enter is pressed on
     /// something that isn't already a literal IP address.
@@ -144,22 +137,6 @@ pub struct StatoriusApp {
     /// formatted as `"<entry>: <reason>"`. Drives the error window; `None`
     /// means nothing to show.
     ping_list_errors: Option<Vec<String>>,
-
-    /// The input of the MTU tab.
-    mtu_form: mtu_tab::MtuForm,
-    mtu_tx: mpsc::UnboundedSender<MtuCommand>,
-    /// The scan that runs, or the last one.
-    mtu_state: MtuState,
-
-    /// The app icon (ico/statorius-icon.png), decoded once and uploaded as
-    /// a texture in `main.rs` alongside the native window icon - rendered
-    /// small in the About tab. A `TextureHandle`, not a texture id, so the
-    /// GPU texture stays alive for as long as this app does.
-    app_icon_texture: egui::TextureHandle,
-
-    /// The About tab's "Graphics" section: active backend, the check against
-    /// what was requested, and the preferred-backend toggle - see `graphics`.
-    graphics: crate::graphics::GraphicsPanel,
 }
 
 /// The channels to the background tasks and the states they write, from which
@@ -204,11 +181,10 @@ impl StatoriusApp {
             l2: L2Mode::new(workers.l2_readiness, workers.l2_tx, workers.l2_status),
             l2_ping: L2PingTab::new(workers.l2_pinger_tx, workers.l2_pinger_state, workers.l2_job_tx),
             dhcp: DhcpTab::new(workers.dhcp_state),
-            interfaces: interfaces_tab::Adapter::list(),
-            interface_update: Instant::now(),
-            interfaces_open: Vec::new(),
-            interfaces_refresh_rx: None,
+            interfaces: InterfacesTab::new(),
             dns: DnsTab::new(workers.dns_servers, workers.dns_tx.clone()),
+            mtu: MtuTab::new(workers.mtu_tx, workers.mtu_state),
+            about: AboutTab::new(app_icon_texture, graphics),
             dns_tx: workers.dns_tx,
             ping_lookups: Vec::new(),
             ping_lookup_errors: Vec::new(),
@@ -219,11 +195,6 @@ impl StatoriusApp {
             ping_list_io_message: None,
             ping_list_loads: std::collections::VecDeque::new(),
             ping_list_errors: None,
-            mtu_form: Default::default(),
-            mtu_tx: workers.mtu_tx,
-            mtu_state: workers.mtu_state,
-            app_icon_texture,
-            graphics,
         }
     }
 }
@@ -248,10 +219,10 @@ impl eframe::App for StatoriusApp {
                 ActiveTab::Ping => self.ui_ping_tab(ui),
                 ActiveTab::L2Ping => self.l2_ping.ui(ui, &self.l2),
                 ActiveTab::Dhcp => self.dhcp.ui(ui, &self.l2),
-                ActiveTab::Interfaces => (&mut*self).ui_interfaces_tab(ui),
+                ActiveTab::Interfaces => self.interfaces.ui(ui),
                 ActiveTab::Dns => self.dns.ui(ui),
-                ActiveTab::Mtu => self.ui_mtu_tab(ui),
-                ActiveTab::About => (&mut*self).ui_about_tab(ui),
+                ActiveTab::Mtu => self.mtu.ui(ui, &self.dns),
+                ActiveTab::About => self.about.ui(ui),
             }
         });
 

@@ -1,16 +1,31 @@
 use eframe::egui;
 
-use super::StatoriusApp;
+use crate::graphics::GraphicsPanel;
 
-impl StatoriusApp {
+pub(super) struct AboutTab {
+    /// The app icon (ico/statorius-icon.png), decoded once and uploaded as
+    /// a texture in `main.rs` alongside the native window icon - rendered
+    /// small here. A `TextureHandle`, not a texture id, so the
+    /// GPU texture stays alive for as long as this app does.
+    icon: egui::TextureHandle,
+    /// The "Graphics" section: active backend, the check against
+    /// what was requested, and the preferred-backend toggle - see `graphics`.
+    graphics: GraphicsPanel,
+}
+
+impl AboutTab {
+    pub(super) fn new(icon: egui::TextureHandle, graphics: GraphicsPanel) -> Self {
+        Self { icon, graphics }
+    }
+
     /// License/copyright info and the graphics section; the whole tab scrolls
     /// when the window is too small for it.
-    pub(super) fn ui_about_tab(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn ui(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add(
-                    egui::Image::new(&self.app_icon_texture)
+                    egui::Image::new(&self.icon)
                         .fit_to_exact_size(egui::vec2(96.0, 96.0)),
                 );
                 ui.add_space(4.0);

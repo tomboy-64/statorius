@@ -2,18 +2,19 @@ use std::fmt::Write;
 
 use eframe::egui;
 use egui::{Align2, Color32, FontId, RichText, Stroke, pos2, vec2};
+use tokio::sync::mpsc;
 
-use crate::net::mtu::{BASE_SIZE, End, Family, LARGEST, Lane, LogEntry, MtuCommand, Outcome, SMALLEST_IPV4, Scan, ScanRequest, Severity, tcp_headers};
+use crate::net::mtu::{BASE_SIZE, End, Family, LARGEST, Lane, LogEntry, MtuCommand, MtuState, Outcome, SMALLEST_IPV4, Scan, ScanRequest, Severity, tcp_headers};
 use crate::net::scope::format_target;
 
-use super::StatoriusApp;
+use super::dns_tab::DnsTab;
 use super::widgets::{AMBER, GREEN, RED, enter_pressed_in};
 
 /// The log doesn't get lower than this; in a small window, the whole tab
 /// scrolls instead.
 const LOG_HEIGHT: f32 = 150.0;
 
-pub(super) struct MtuForm {
+struct MtuForm {
     target: String,
     /// Empty: only pings.
     port: String,
@@ -80,17 +81,29 @@ impl MtuForm {
     }
 }
 
-impl StatoriusApp {
+pub(super) struct MtuTab {
+    form: MtuForm,
+    tx: mpsc::UnboundedSender<MtuCommand>,
+    /// The scan that runs, or the last one.
+    state: MtuState,
+}
+
+impl MtuTab {
+    pub(super) fn new(tx: mpsc::UnboundedSender<MtuCommand>, state: MtuState) -> Self {
+        Self { form: MtuForm::default(), tx, state }
+    }
+
     /// Finds the largest packet that gets to a target, see `net::mtu`. From top
     /// to bottom: the form, the result, what each kind of probe has found,
-    /// messages and the log.
-    pub(super) fn ui_mtu_tab(&mut self, ui: &mut egui::Ui) {
-        let scan = self.mtu_state.snapshot();
+    /// messages and the log. Hostnames are looked up with the servers checked on
+    /// the DNS tab.
+    pub(super) fn ui(&mut self, ui: &mut egui::Ui, dns: &DnsTab) {
+        let scan = self.state.snapshot();
         let height = ui.available_height();
         egui::ScrollArea::vertical().id_salt("mtu_scroll").auto_shrink(false).show(ui, |ui| {
             let top = ui.cursor().top();
             ui.heading("MTU");
-            self.ui_mtu_form(ui, scan.as_ref().is_some_and(|scan| scan.end.is_none()));
+            self.ui_form(ui, dns, scan.as_ref().is_some_and(|scan| scan.end.is_none()));
             ui.separator();
             let Some(scan) = &scan else {
                 ui.label(
@@ -134,8 +147,8 @@ impl StatoriusApp {
         });
     }
 
-    fn ui_mtu_form(&mut self, ui: &mut egui::Ui, running: bool) {
-        let form = &mut self.mtu_form;
+    fn ui_form(&mut self, ui: &mut egui::Ui, dns: &DnsTab, running: bool) {
+        let form = &mut self.form;
         let mut enter = false;
         let mut clicked = false;
         ui.horizontal(|ui| {
@@ -180,18 +193,18 @@ impl StatoriusApp {
             enter |= enter_pressed_in(&response);
         });
         if running && clicked {
-            let _ = self.mtu_tx.send(MtuCommand::Stop);
+            let _ = self.tx.send(MtuCommand::Stop);
         } else if !running && (clicked || enter) {
-            match self.mtu_form.request() {
+            match self.form.request() {
                 Ok(request) => {
-                    self.mtu_form.error = None;
-                    let request = ScanRequest { dns_servers: self.dns.checked_servers(), ..request };
-                    let _ = self.mtu_tx.send(MtuCommand::Start(request));
+                    self.form.error = None;
+                    let request = ScanRequest { dns_servers: dns.checked_servers(), ..request };
+                    let _ = self.tx.send(MtuCommand::Start(request));
                 }
-                Err(e) => self.mtu_form.error = Some(e),
+                Err(e) => self.form.error = Some(e),
             }
         }
-        if let Some(e) = &self.mtu_form.error {
+        if let Some(e) = &self.form.error {
             ui.colored_label(Color32::RED, e);
         }
     }
