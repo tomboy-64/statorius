@@ -8,6 +8,7 @@ use crate::net::l2::L2Readiness;
 use crate::net::l2_manager::L2Status;
 
 use super::l2_mode::L2Mode;
+use super::local_time::format_timestamp;
 
 pub(super) struct DhcpTab {
     /// Captured DHCP exchanges - written by `l2_manager` as they're captured,
@@ -66,6 +67,9 @@ impl DhcpTab {
         ui.horizontal(|ui| {
             ui.heading("DHCP Exchanges");
             ui.weak(format!("({} transaction(s) seen)", transactions.len()));
+            if ui.add_enabled(!transactions.is_empty(), egui::Button::new("Clear")).clicked() {
+                self.state.clear();
+            }
         });
         ui.separator();
 
@@ -311,37 +315,6 @@ fn wrap_line(line: &str, width: usize) -> String {
     out.trim_end_matches('\n').to_owned()
 }
 
-/// `unix_ms` -> `"YYYY-MM-DD HH:MM:SS UTC"`. No date/time crate is a
-/// dependency of this project, so this is a small, self-contained
-/// implementation rather than pulling one in just for this one display
-/// helper - `civil_from_days` is Howard Hinnant's well-known public-domain
-/// algorithm for turning a day count since the Unix epoch into a
-/// proleptic-Gregorian (year, month, day), reproduced here as-is.
-fn format_timestamp(unix_ms: u64) -> String {
-    let total_secs = unix_ms / 1000;
-    let secs_of_day = total_secs % 86400;
-    let days = (total_secs / 86400) as i64;
-    let (y, m, d) = civil_from_days(days);
-    let h = secs_of_day / 3600;
-    let mi = (secs_of_day % 3600) / 60;
-    let s = secs_of_day % 60;
-    format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC")
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,7 +371,7 @@ mod tests {
             ..message(DhcpVersion::V4, "DHCPOFFER", 2_000)
         });
         screen.draw();
-        let header = "DHCPv4 xid 0x00abcdef  \u{2014}  1970-01-01 00:00:01 UTC  \u{2014}  2 message(s)";
+        let header = &format!("DHCPv4 xid 0x00abcdef  \u{2014}  {}  \u{2014}  2 message(s)", format_timestamp(1_000));
         assert!(screen.shows(header), "{:?}", screen.texts());
         assert!(!screen.shows("DHCPOFFER"), "closed at first");
         screen.click(header);
@@ -426,7 +399,7 @@ mod tests {
             ..message(DhcpVersion::V6, "REPLY", 0)
         });
         screen.draw();
-        screen.click("DHCPv6 xid 0xabcdef  \u{2014}  1970-01-01 00:00:00 UTC  \u{2014}  1 message(s)");
+        screen.click(&format!("DHCPv6 xid 0xabcdef  \u{2014}  {}  \u{2014}  1 message(s)", format_timestamp(0)));
         for text in [
             "fe80::1 \u{2192} ff02::1:2",
             "client DUID-LL 1",
@@ -436,6 +409,22 @@ mod tests {
         ] {
             assert!(screen.shows(text), "{text}: {:?}", screen.texts());
         }
+    }
+
+    #[test]
+    fn the_list_can_be_cleared() {
+        let mut screen = dhcp_tab();
+        assert!(!screen.enabled("Clear"));
+        screen.app.dhcp.state.record(message(DhcpVersion::V4, "DHCPDISCOVER", 0));
+        screen.draw();
+        assert!(screen.shows("(1 transaction(s) seen)"));
+        screen.click("Clear");
+        screen.draw();
+        assert!(screen.shows("No DHCP traffic captured yet") && !screen.enabled("Clear"));
+        // The capture goes on.
+        screen.app.dhcp.state.record(message(DhcpVersion::V4, "DHCPOFFER", 0));
+        screen.draw();
+        assert!(screen.shows("(1 transaction(s) seen)"));
     }
 
     #[test]
@@ -453,18 +442,5 @@ mod tests {
         assert_eq!(wrap_text("aa:bb:cc:dd", 7), "aa:bb:\ncc:dd");
         assert_eq!(wrap_text("abcdefgh", 3), "abc\ndef\ngh");
         assert_eq!(wrap_text("\u{e4}\u{f6}\u{fc}\u{df}", 2), "\u{e4}\u{f6}\n\u{fc}\u{df}");
-    }
-
-    #[test]
-    fn capture_times_are_calendar_dates() {
-        for (secs, text) in [
-            (0, "1970-01-01 00:00:00 UTC"),
-            (951_782_399, "2000-02-28 23:59:59 UTC"),
-            (951_782_400, "2000-02-29 00:00:00 UTC"),
-            (1_798_761_599, "2026-12-31 23:59:59 UTC"),
-            (4_107_542_400, "2100-03-01 00:00:00 UTC"),
-        ] {
-            assert_eq!(format_timestamp(secs * 1000 + 999), text);
-        }
     }
 }

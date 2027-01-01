@@ -76,6 +76,11 @@ impl DhcpState {
         }
     }
 
+    /// Forget every captured message. The capture itself goes on.
+    pub fn clear(&self) {
+        self.inner.lock().unwrap().clear();
+    }
+
     /// Record the sniffer's startup outcome - `None` means it's genuinely
     /// listening, `Some(reason)` means it never got going.
     pub fn set_sniffer_error(&self, error: Option<String>) {

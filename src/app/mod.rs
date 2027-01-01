@@ -17,6 +17,7 @@ mod interfaces_tab;
 mod l2_mode;
 mod l2_tab;
 mod list_files;
+mod local_time;
 mod mtu_tab;
 mod ping_tab;
 mod widgets;
