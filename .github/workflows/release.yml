@@ -182,10 +182,10 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
+          # Not the newest Ubuntu: a binary may need the glibc version it was
+          # built with, or a newer one. Keep the systems in README.md in line with this.
+          - os: ubuntu-24.04
             binary: statorius-linux-amd64
-          # There is no `-latest` for ARM64. The older Ubuntu lets the binary
-          # run on distributions with an older glibc as well.
           - os: ubuntu-24.04-arm
             binary: statorius-linux-arm64
           - os: windows-latest
@@ -244,12 +244,12 @@ jobs:
           - kind: arch
             os: ubuntu-latest
             artifact: statorius-arch-pkgbuild
+          # On the system the binary was built on, as the package's dependencies
+          # are read from the libraries installed there.
           - kind: deb
-            os: ubuntu-latest
+            os: ubuntu-24.04
             artifact: statorius-debian-amd64
             binary: statorius-linux-amd64
-          # On ARM64 as well, as the package's dependencies are read from the
-          # libraries installed there.
           - kind: deb
             os: ubuntu-24.04-arm
             artifact: statorius-debian-arm64
