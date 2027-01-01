@@ -365,6 +365,9 @@ impl DnsTab {
                 self.submit_query();
             }
             if busy {
+                if ui.button("Stop").clicked() {
+                    self.stop_query();
+                }
                 ui.spinner();
             }
         });
@@ -495,6 +498,17 @@ impl DnsTab {
             self.query_question = Some(question);
         } else {
             self.query_error = Some("Failed to queue the query - try again".to_owned());
+        }
+    }
+
+    /// Gives up the current query or `+trace`. The worker ends it once its
+    /// receiver is gone; what was already sent to a server at most runs into
+    /// its timeout.
+    fn stop_query(&mut self) {
+        self.query_rx = None;
+        self.trace_rx = None;
+        if let Some(question) = &mut self.query_question {
+            question.push_str(" (stopped)");
         }
     }
 
@@ -869,6 +883,30 @@ mod tests {
         drop(screen.lookups.try_recv());
         screen.draw();
         assert!(screen.shows("went away before answering") && screen.enabled("Query"));
+    }
+
+    #[test]
+    fn a_query_or_trace_can_be_stopped() {
+        for trace in [false, true] {
+            let mut screen = dns_tab();
+            screen.write(0, "192.0.2.53");
+            screen.press_enter();
+            screen.app.dns.query_trace = trace;
+            screen.app.dns.query_input = "example.com".to_owned();
+            screen.draw();
+            assert!(!screen.shows("Stop"));
+            screen.click("Query");
+            let command = screen.lookups.try_recv().unwrap();
+            screen.click("Stop");
+            let stopped = match &command {
+                DnsCommand::Query { respond_to, .. } => respond_to.is_closed(),
+                DnsCommand::Trace { respond_to, .. } => respond_to.is_closed(),
+                DnsCommand::Resolve { .. } => panic!("not a query"),
+            };
+            assert!(stopped && screen.enabled("Query") && !screen.shows("Stop"));
+            let question = if trace { "example.com A +trace (stopped)" } else { "example.com A (stopped)" };
+            assert!(screen.shows(question), "{:?}", screen.texts());
+        }
     }
 
     #[test]

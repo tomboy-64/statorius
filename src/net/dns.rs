@@ -186,20 +186,29 @@ pub async fn dns_worker(mut rx: mpsc::Receiver<DnsCommand>, shared: SharedDnsSer
                     }
                     DnsCommand::Query { name, servers, options, respond_to } => {
                         tokio::spawn(async move {
-                            let outcomes = dns_query::query_all(&name, &servers, options).await;
-                            let _ = respond_to.send(outcomes);
+                            let job = dns_query::query_all(&name, &servers, options);
+                            answer_unless_stopped(job, respond_to).await;
                         });
                     }
                     DnsCommand::Trace { name, record_type, dnssec_ok, fallback_servers, respond_to } => {
                         tokio::spawn(async move {
-                            let outcome =
-                                dns_query::trace(&name, record_type, dnssec_ok, &fallback_servers).await;
-                            let _ = respond_to.send(outcome);
+                            let job = dns_query::trace(&name, record_type, dnssec_ok, &fallback_servers);
+                            answer_unless_stopped(job, respond_to).await;
                         });
                     }
                 }
             }
         }
+    }
+}
+
+/// Sends the result of `job`, which ends early if nobody waits for it any more.
+async fn answer_unless_stopped<T>(job: impl Future<Output = T>, mut respond_to: oneshot::Sender<T>) {
+    tokio::select! {
+        outcome = job => {
+            let _ = respond_to.send(outcome);
+        }
+        () = respond_to.closed() => {}
     }
 }
 
@@ -535,6 +544,22 @@ pub(super) mod tests {
         // The worker ends with the app.
         drop(tx);
         assert!(tokio::time::timeout(Duration::from_secs(5), worker).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_job_nobody_waits_for_ends() {
+        let (running, mut ended) = oneshot::channel::<()>();
+        let (respond_to, answer) = oneshot::channel::<()>();
+        let job = async move {
+            let _running = running;
+            std::future::pending().await
+        };
+        let task = tokio::spawn(answer_unless_stopped(job, respond_to));
+        tokio::task::yield_now().await;
+        assert_eq!(ended.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        drop(answer);
+        assert!(tokio::time::timeout(Duration::from_secs(5), task).await.is_ok());
+        assert_eq!(ended.try_recv(), Err(oneshot::error::TryRecvError::Closed));
     }
 
     #[tokio::test]
