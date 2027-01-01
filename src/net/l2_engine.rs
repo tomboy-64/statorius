@@ -956,8 +956,7 @@ fn duplicate_outcome(ctx: &InterfaceContext, mut seen: Vec<MacAddr>) -> L2Duplic
 /// of returning on the first reply exists to also catch every other MAC if
 /// more than one host answers (worth showing all of them), not to require
 /// more than one before calling it a duplicate. A duplicate host that
-/// simply doesn't answer within the window will still be missed (see the
-/// explanation given alongside this feature).
+/// simply doesn't answer within the window will still be missed.
 fn do_duplicate_check_v4(
     cap: &mut crate::pcap::Capture<crate::pcap::Active>,
     ctx: &InterfaceContext,

@@ -2,8 +2,8 @@
 //! over raw Ethernet frames (via `l2_manager`/`l2_engine`), each with its
 //! own VLAN, target IP/prefix, source IP, per-ping timeout, and method
 //! (full ICMP echo, or a bare ARP/NDP exchange - see `L2PingMethod`). Every
-//! round checks the *source* IP for duplicateness first (not the target -
-//! see the explanation given alongside this feature) before actually
+//! round checks the *source* IP for duplicateness first (not the target:
+//! the source is the address the pings claim as their own) before actually
 //! pinging, then sleeps a second before the next round.
 //!
 //! Mirrors `state::SharedState`/`net::ping_worker`'s shape on purpose:

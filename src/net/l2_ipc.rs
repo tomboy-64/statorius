@@ -36,7 +36,7 @@ pub enum L2Message {
     /// Helper -> GUI: result of a `PingRequest` with the same `id`.
     PingResponse { id: u64, outcome: L2PingOutcome },
 
-    /// GUI -> Helper: check whether more than one host answers for
+    /// GUI -> Helper: check whether another device answers for
     /// `candidate` - a source address the user is considering using, not a
     /// ping target.
     DuplicateCheckRequest {
@@ -56,7 +56,8 @@ pub enum L2Message {
     /// capture handle) finished starting up. `error: None` means it's
     /// genuinely listening; `Some(reason)` means it never got going, and
     /// DHCP capture will show nothing until whatever `reason` describes is
-    /// fixed. Sent exactly once, right alongside `Ready`/`Failed`.
+    /// fixed. Sent right before the first `Ready`, after the helper has moved
+    /// to another interface, and if the sniffer stops.
     DhcpSnifferStatus { error: Option<String> },
 
     /// Helper -> GUI, unsolicited: one DHCP/BOOTP message the helper's
@@ -110,9 +111,9 @@ pub enum L2PingOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum L2DuplicateOutcome {
-    /// Zero or one distinct MAC answered - nothing to flag.
+    /// Nobody else answered for the address.
     Clear,
-    /// More than one distinct MAC answered for the same IP.
+    /// These other devices answered for it; one is enough.
     Duplicate { macs: Vec<String> },
     Error(String),
 }

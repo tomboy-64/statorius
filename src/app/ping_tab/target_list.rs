@@ -49,9 +49,8 @@ struct ListLoad {
 enum ListLookup {
     Waiting,
     Running(oneshot::Receiver<Result<Vec<IpAddr>, String>>),
-    /// The addresses, or the resolver's own error message (or the specific
-    /// local failure) - never invented here, per the request that these be
-    /// accurate rather than generic.
+    /// The addresses, or the resolver's own error message, or the specific
+    /// local failure.
     Done(Result<Vec<IpAddr>, String>),
 }
 

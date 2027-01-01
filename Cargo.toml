@@ -67,7 +67,7 @@ async-trait = "0.1.92"
 # Deliberately pnet_packet, NOT the full pnet crate: pnet also pulls in
 # pnet_datalink (its own native capture layer), which links Packet.lib on
 # Windows even though we never call into it - our own L2 engine does its own
-# capture via the `pcap` crate above. pnet_packet alone is pure Rust with no
+# capture through src/pcap.rs. pnet_packet alone is pure Rust with no
 # native linking at all, so it can't cause this class of problem.
 pnet_packet = "0.35.0"
 # MacAddr itself lives here, not in pnet_packet::util (that module is just

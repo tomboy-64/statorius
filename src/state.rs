@@ -28,7 +28,7 @@ pub enum PingMethod {
     /// A "null" UDP probe: an empty datagram, success/failure read from
     /// whatever comes back (a reply, an ICMP Port Unreachable surfaced as a
     /// socket error, or silence) - see `backend::UdpProbeBackend` for why
-    /// silence is reported as `Timeout` rather than a positive result.
+    /// silence is reported as `Silent` rather than a positive result.
     Udp { port: u16 },
     /// An HTTP `GET`, in plain text or over TLS (`HttpRequest::tls`); any
     /// status code is a success, whatever is wrong with the certificate - see
