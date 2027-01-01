@@ -13,7 +13,7 @@ cargo build --target x86_64-pc-windows-gnu --release   # see cross_compile_for_w
 
 - Needs a recent stable Rust: edition 2024, and `Cargo.toml` uses multi-line inline tables (cargo 1.91 rejects it, 1.97 works).
 - `ico/*.png` are Git LFS files and `build.rs` reads `ico/statorius-master.png`. Without `git lfs pull` (LFS pointer files) the build script panics; in a scratch environment replace the master PNG with any 750x750 PNG.
-- CI: `.github/workflows/release.yml` runs only for `v*` tags: it checks version consistency, runs `cargo test` on Linux and Windows (tests that may skip themselves elsewhere fail there if `net::on_windows_runner()`) and builds the MSI (WiX, `wix/`) and the `.deb`. Only a version without a pre-release suffix (`-pre1`, `-rc1`) gets a GitHub release. Its actions are pinned to commits, with the version in a comment; Dependabot updates both. `arch/PKGBUILD` is for Arch.
+- CI: `.github/workflows/release.yml` runs only for `v*` tags: it checks version consistency, runs `cargo test` on Linux and Windows (tests that may skip themselves elsewhere fail there if `net::on_windows_runner()`) and builds the binaries. Once all of them are done, the `package` stage makes the packages from them without compiling again: the `.deb`, the MSI (WiX, `wix/main.wxs`), the `.exe` installer around the MSI (Inno Setup, `wix/setup.iss`) and the `PKGBUILD` pinned to the tagged commit. Only a version without a pre-release suffix (`-pre1`, `-rc1`) gets a GitHub release. Its actions are pinned to commits, with the version in a comment; Dependabot updates both. `arch/PKGBUILD` is for Arch.
 
 ## Process model
 
