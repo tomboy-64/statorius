@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.1-rc1
+
+- Ping tab: buttons to stop, resume and delete all pings at once. Deleting asks first.
+- Ping tab: `.ips` lists can contain ranges such as `192.168.1.0/24`, like the target field, up to 512 addresses per list.
+- L2 Ping tab: if another device uses the source IP, the list says "source IP in use" and "not sent" instead of "error" and "no response". The tooltip names the MAC address of that device.
+- DHCP tab: times are local times with their difference to UTC, and the list can be cleared.
+- DNS tab: a running query or `+trace` can be stopped.
+- Interfaces tab: shows the MTU, and whether an interface is up and has a link.
+- Ping tab: port 0 is refused, as in the MTU tab.
+- MTU tab: a scan of this computer itself (`127.0.0.1`) says that nothing is narrower, instead of "65535 or more" and a path MTU supposedly learned earlier.
+- MTU tab: if the scan ended at the "Largest size" that was entered, the message says so. Without a TCP port, it gave the missing port as the reason.
+- MTU tab: round trips below 0.1 ms are shown in µs instead of as "0.0 ms", a failed lookup names the host only once, and the lines for TCP also say so if TCP is unticked.
+- The DNS tab mentions that the checked servers are used for the MTU tab, too.
+
 ## 0.9.1-pre4
 
 - No changes to the program itself since 0.9.1-pre2. 0.9.1-pre3 was only a test of the release workflow and isn't part of this version.

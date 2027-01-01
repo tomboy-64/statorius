@@ -11,22 +11,22 @@ A desktop tool (Rust, egui) for probing and inspecting networks. Windows and Lin
 - HTTPS with the SSL button: the certificate is checked for validity period, host name, trusted issuer and outdated algorithms. Certificate problems are shown in yellow and don't stop the request; only a missing status code is an error (red). TLS 1.2 and 1.3.
 - Every HTTP pinger keeps a history of the status codes and, separately, of the certificates, showing when they changed.
 - DNS shows the response code and the returned records next to the time. Any DNS response is an answer (also NXDOMAIN or REFUSED); only getting none is a failure. Name, record type, port and UDP/TCP are configurable. Several different answers to one query are all shown, and a history per server lists every different answer and when it changed.
-- Targets can be literal IPs (link-local IPv6 with its interface: `fe80::1%eth0` or `fe80::1%3`), CIDR ranges (swept, up to 512 hosts) or hostnames (resolved once, short ones with the system's search domains; TCP/UDP/HTTP/DNS probe a single address, ICMP every resolved address). Optional ping count; target lists save to and load from `.ips` files in the config directory (`%APPDATA%\Statorius` or `~/.config/statorius`).
+- Targets can be literal IPs (link-local IPv6 with its interface: `fe80::1%eth0` or `fe80::1%3`), CIDR ranges (swept, up to 512 hosts) or hostnames (resolved once, short ones with the system's search domains; TCP/UDP/HTTP/DNS probe a single address, ICMP every resolved address). Optional ping count; target lists save to and load from `.ips` files in the config directory (`%APPDATA%\Statorius` or `~/.config/statorius`), which can also contain ranges. All pings can be stopped, resumed or deleted at once.
 
 **L2 Ping** (needs Npcap on Windows, libpcap on Linux, and elevation for the helper process if the system asks for it)
 - ICMP echo, ICMP timestamp (IPv4 only) and ARP/NDP pings sent as hand-built Ethernet frames, with optional 802.1Q VLAN tag and selectable source IP.
 - The MAC address of each target, or of the gateway to it. A change is highlighted, and "History" lists the earlier addresses with times until the ping is deleted or the program ends.
-- Duplicate-address check for the chosen source IP (RFC 5227 ARP probe, IPv6 DAD).
+- Duplicate-address check for the chosen source IP (RFC 5227 ARP probe, IPv6 DAD). Nothing is sent while another device uses it.
 
 **L2 mode** - the switch at the top right. Ticked, the helper for L2 pings and the DHCP capture starts when you first use one of them, with a single request for administrator rights if the system needs one. A declined request or a helper that stopped is never retried by itself: L2 mode is then off until you tick it again. Unticked, Statorius never asks. It is ticked at every start of the program.
 
-**DHCP** - passive capture of DHCPv4 and DHCPv6 exchanges (needs L2 mode) with decoded options and per-field explanations; DHCPv6 shows the DUIDs and the addresses and prefixes handed out.
+**DHCP** - passive capture of DHCPv4 and DHCPv6 exchanges (needs L2 mode) with decoded options and per-field explanations; DHCPv6 shows the DUIDs and the addresses and prefixes handed out. Times are local times.
 
 **DNS** - system DNS server discovery with per-server checks, link-local servers (`fe80::1%eth0`), manual server lists (`.dns` files, also in the config directory) and a dig-like query panel (record type, TCP/UDP, RD/CD/DO bits, trace).
 
 **MTU** - finds the largest packet that reaches a target unfragmented (path MTU) and the matching MSS, one scan per click and without administrator rights. It also works where the ICMP messages about packets that are too big are blocked: a size counts as too big if it stays unanswered several times while small packets pass, and with packet loss it is tried more often. Pings and TCP segments show the way to the target; a TCP port whose service sends enough, such as HTTPS, shows the way back (Linux only). The scan names the hop where the limit is, warns about black holes and an MSS that doesn't fit, and logs every step; the report can be copied.
 
-**Interfaces** - network adapters with addresses, gateways and flags.
+**Interfaces** - network adapters with status, MTU, addresses, gateways and flags.
 
 **About** - version, license, and the graphics backend in use (Vulkan, then OpenGL, then others, software rendering last) with a switch; backends the machine cannot offer are greyed out with the missing library or driver named. `WGPU_BACKEND` overrides the setting. If the window cannot be created on the selected backend the app relaunches on the next one; if none works it shows an error dialog and writes `startup-error.log` to the config directory (`%APPDATA%\Statorius` or `~/.config/statorius`).
 
