@@ -1,12 +1,31 @@
+use std::collections::HashMap;
+
 use eframe::egui;
 
 use crate::net::dhcp::{self, DhcpMessageWire, DhcpVersion};
+use crate::net::dhcp_state::DhcpState;
 use crate::net::l2::L2Readiness;
 use crate::net::l2_manager::L2Status;
 
-use super::StatoriusApp;
+use super::l2_mode::L2Mode;
 
-impl StatoriusApp {
+pub(super) struct DhcpTab {
+    /// Captured DHCP exchanges - written by `l2_manager` as they're captured,
+    /// read via `.snapshot()` every frame this tab is shown. See
+    /// `net::dhcp_state`.
+    state: DhcpState,
+    /// Per-transaction collapsing-header open/closed state, keyed by
+    /// `xid` - `egui::CollapsingHeader` needs this held outside itself to
+    /// stay controllable (closed until toggled) the same way
+    /// `InterfacesTab::open` does.
+    open: HashMap<(DhcpVersion, u32), bool>,
+}
+
+impl DhcpTab {
+    pub(super) fn new(state: DhcpState) -> Self {
+        Self { state, open: HashMap::new() }
+    }
+
     /// The "DHCP" tab: every DHCPv4/BOOTP and DHCPv6 exchange the passive
     /// sniffer (see `net::dhcp_sniffer`, running inside the L2 helper) has
     /// captured so far, grouped by transaction id and listed oldest
@@ -15,27 +34,27 @@ impl StatoriusApp {
     /// seen for it; expanding it shows every message in that exchange
     /// (DISCOVER/OFFER/REQUEST/ACK/..., SOLICIT/ADVERTISE/REPLY/... or plain
     /// BOOTP) with its options fully decoded.
-    pub(super) fn ui_dhcp_tab(&mut self, ui: &mut egui::Ui) {
-        let l2_status = self.l2_status.get();
+    pub(super) fn ui(&mut self, ui: &mut egui::Ui, l2: &L2Mode) {
+        let l2_status = l2.status.get();
         let l2_active = matches!(l2_status, L2Status::Active { .. });
-        if self.render_l2_notice(ui) {
+        if l2.render_notice(ui) {
             ui.separator();
         } else if matches!(l2_status, L2Status::Standby) {
             ui.horizontal(|ui| {
                 if ui.button("Start capture").clicked() {
-                    let _ = self.request_l2();
+                    let _ = l2.request();
                 }
-                if let L2Readiness::NeedsElevation { .. } = self.l2_readiness {
+                if let L2Readiness::NeedsElevation { .. } = l2.readiness {
                     ui.weak("Asks for administrator rights once, for L2 pings too.");
                 }
             });
             ui.separator();
         }
 
-        let transactions = self.dhcp_state.snapshot();
-        self.dhcp_open.retain(|key, _| transactions.iter().any(|t| (t.version, t.xid) == *key));
+        let transactions = self.state.snapshot();
+        self.open.retain(|key, _| transactions.iter().any(|t| (t.version, t.xid) == *key));
 
-        if let Some(error) = self.dhcp_state.sniffer_error().filter(|_| l2_active) {
+        if let Some(error) = self.state.sniffer_error().filter(|_| l2_active) {
             ui.colored_label(
                 egui::Color32::from_rgb(220, 80, 80),
                 format!("DHCP capture isn't running: {error}"),
@@ -69,7 +88,7 @@ impl StatoriusApp {
 
             for txn in &transactions {
                 let key = (txn.version, txn.xid);
-                let is_open = *self.dhcp_open.entry(key).or_insert(false);
+                let is_open = *self.open.entry(key).or_insert(false);
                 let header_title = format!(
                     "{} {}  —  {}  —  {} message(s)",
                     txn.version.label(),
@@ -86,7 +105,7 @@ impl StatoriusApp {
                         }
                     });
                 if resp.header_response.clicked() {
-                    self.dhcp_open.insert(key, !is_open);
+                    self.open.insert(key, !is_open);
                 }
             }
         });
@@ -370,7 +389,7 @@ mod tests {
 
     fn dhcp_tab() -> Screen {
         let mut t = test_app();
-        t.app.l2_status.set(L2Status::Active { detail: String::new() });
+        t.app.l2.status.set(L2Status::Active { detail: String::new() });
         t.app.active_tab = ActiveTab::Dhcp;
         Screen::new(t)
     }
@@ -379,7 +398,7 @@ mod tests {
     fn an_exchange_opens_to_its_messages_and_options() {
         let mut screen = dhcp_tab();
         assert!(screen.shows("No DHCP traffic captured yet"));
-        let state = screen.app.dhcp_state.clone();
+        let state = screen.app.dhcp.state.clone();
         state.record(DhcpMessageWire {
             client_mac: Some("02:00:00:00:00:01".to_owned()),
             vlan: Some(20),
@@ -415,7 +434,7 @@ mod tests {
     #[test]
     fn dhcpv6_shows_who_talked_and_what_was_assigned() {
         let mut screen = dhcp_tab();
-        screen.app.dhcp_state.record(DhcpMessageWire {
+        screen.app.dhcp.state.record(DhcpMessageWire {
             src_ip: Some("fe80::1".to_owned()),
             dst_ip: Some("ff02::1:2".to_owned()),
             client_duid: Some("DUID-LL 1".to_owned()),
@@ -439,7 +458,7 @@ mod tests {
     #[test]
     fn a_capture_that_failed_says_why() {
         let mut screen = dhcp_tab();
-        screen.app.dhcp_state.set_sniffer_error(Some("device busy".to_owned()));
+        screen.app.dhcp.state.set_sniffer_error(Some("device busy".to_owned()));
         screen.draw();
         assert!(screen.shows("DHCP capture isn't running: device busy"));
     }

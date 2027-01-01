@@ -7,10 +7,9 @@ use crate::net::dns::{DnsCommand, SharedDnsServers};
 use crate::net::dns_server::DnsServer;
 use crate::net::dns_query::{QueryOutcome, TraceOutcome};
 use crate::net::l2::L2Readiness;
-use crate::net::l2_ipc::L2DuplicateOutcome;
 use crate::net::l2_manager::{L2Command, L2JobRequest, SharedL2Status};
 use crate::net::mtu::{MtuCommand, MtuState};
-use crate::net::l2_pinger::{L2PingMethod, L2PingerCommand, L2PingerState};
+use crate::net::l2_pinger::{L2PingerCommand, L2PingerState};
 use crate::state::{PingKey, SharedState, WorkerCommand};
 use hickory_resolver::proto::rr::RecordType;
 
@@ -18,13 +17,16 @@ mod about_tab;
 mod dhcp_tab;
 mod dns_tab;
 mod interfaces_tab;
+mod l2_mode;
 mod l2_tab;
 mod list_files;
 mod mtu_tab;
 mod ping_tab;
 mod widgets;
 
-use l2_tab::{render_l2_checkbox, L2InputValidation};
+use dhcp_tab::DhcpTab;
+use l2_mode::L2Mode;
+use l2_tab::L2PingTab;
 use ping_tab::PingListLoadState;
 
 /// Which tab is currently shown.
@@ -77,8 +79,6 @@ pub struct StatoriusApp {
     ping_dns_use_tcp: bool,
     /// HTTP and DNS pingers whose history window is open.
     ping_history_open: std::collections::BTreeSet<PingKey>,
-    /// L2 pingers whose window with the MAC addresses is open.
-    l2_history_open: std::collections::BTreeSet<crate::net::l2_pinger::L2PingerKey>,
     /// ICMP payload size in bytes, when `ping_method_choice` is ICMP.
     /// Defaults to `state::DEFAULT_ICMP_PAYLOAD_SIZE` as text.
     ping_icmp_size_input: String,
@@ -91,47 +91,9 @@ pub struct StatoriusApp {
 
     active_tab: ActiveTab,
 
-    /// Whether L2 is possible at all as launched, and if not, whether
-    /// elevation would plausibly fix it (see `net::l2`) - checked once at
-    /// startup, never re-probed, never used to request privileges itself.
-    l2_readiness: L2Readiness,
-    /// Tells what the user did about L2 mode to the background `l2_manager_task`, which
-    /// owns spawning the (possibly elevated) helper process and its IPC
-    /// connection - the GUI never touches a raw socket directly.
-    l2_tx: mpsc::Sender<L2Command>,
-    /// The manager's live status, read fresh every frame - ground truth for
-    /// what the checkbox should show, not a bool we own ourselves.
-    l2_status: SharedL2Status,
-
-    // --- L2 Pingers: add-form state ---
-    /// The address the user intends to send *from* - this is what gets
-    /// live-validated and duplicate-checked, not the target.
-    l2_pinger_source_input: String,
-    l2_pinger_target_input: String,
-    l2_pinger_vlan_input: String,
-    l2_pinger_timeout_input: String,
-    /// Method for the *next* pairing started from the add-form - see
-    /// `L2PingMethod`. Each already-running pairing keeps whatever it was
-    /// started with, same relationship `ping_method_choice` has to the
-    /// plain Ping tab's running targets.
-    l2_pinger_method: L2PingMethod,
-    /// VLANs entered so far this run, offered back as quick-select buttons.
-    known_vlans: Vec<u16>,
-    l2_pinger_error: Option<String>,
-    /// Which (source-IP field, VLAN field) combo `l2_input_validation`
-    /// currently reflects - re-validating only happens when this stops
-    /// matching the live input, instead of re-checking every single frame.
-    l2_input_validated_for: String,
-    l2_input_validation: L2InputValidation,
-    l2_input_check_rx: Option<oneshot::Receiver<L2DuplicateOutcome>>,
-
-    // --- L2 Pingers: channels/state ---
-    l2_pinger_tx: mpsc::Sender<L2PingerCommand>,
-    l2_pinger_state: L2PingerState,
-    /// Used directly by the add-form's live duplicate-check on whatever's
-    /// currently typed - separate from `l2_pinger_tx`, which only ever
-    /// controls already-added, tracked pingers.
-    l2_job_tx: mpsc::Sender<L2JobRequest>,
+    l2: L2Mode,
+    l2_ping: L2PingTab,
+    dhcp: DhcpTab,
 
     /// Snapshot of every network interface on the machine, for the
     /// "Interfaces" tab. Populated once at startup and on demand via its
@@ -145,16 +107,6 @@ pub struct StatoriusApp {
     /// flight - see `interfaces_tab::start_interfaces_refresh`. Never
     /// called directly on the UI thread.
     interfaces_refresh_rx: Option<oneshot::Receiver<Vec<interfaces_tab::Adapter>>>,
-
-    /// Captured DHCP exchanges for the "DHCP" tab - written by
-    /// `l2_manager` as they're captured, read via `.snapshot()` every
-    /// frame this tab is shown. See `net::dhcp_state`.
-    dhcp_state: DhcpState,
-    /// Per-transaction collapsing-header open/closed state, keyed by
-    /// `xid` - `egui::CollapsingHeader` needs this held outside itself to
-    /// stay controllable (open-by-default-until-toggled) the same way
-    /// `interfaces_open` does for the Interfaces tab.
-    dhcp_open: std::collections::HashMap<(crate::net::dhcp::DhcpVersion, u32), bool>,
 
     /// The OS's currently-configured DNS servers, refreshed in the
     /// background every 10s - read fresh every frame for the "DNS" tab,
@@ -311,35 +263,19 @@ impl StatoriusApp {
             ping_dns_type: RecordType::A,
             ping_dns_use_tcp: false,
             ping_history_open: std::collections::BTreeSet::new(),
-            l2_history_open: std::collections::BTreeSet::new(),
             ping_icmp_size_input: crate::state::DEFAULT_ICMP_PAYLOAD_SIZE.to_string(),
             ping_count_input: String::new(),
             tx: workers.ping_tx,
             state: workers.ping_state,
             last_error: None,
             active_tab: ActiveTab::Ping,
-            l2_readiness: workers.l2_readiness,
-            l2_tx: workers.l2_tx,
-            l2_status: workers.l2_status,
-            l2_pinger_source_input: String::new(),
-            l2_pinger_target_input: String::new(),
-            l2_pinger_vlan_input: String::new(),
-            l2_pinger_timeout_input: "1000".to_owned(),
-            l2_pinger_method: L2PingMethod::Icmp,
-            known_vlans: Vec::new(),
-            l2_pinger_error: None,
-            l2_input_validated_for: String::new(),
-            l2_input_validation: L2InputValidation::Invalid,
-            l2_input_check_rx: None,
-            l2_pinger_tx: workers.l2_pinger_tx,
-            l2_pinger_state: workers.l2_pinger_state,
-            l2_job_tx: workers.l2_job_tx,
+            l2: L2Mode::new(workers.l2_readiness, workers.l2_tx, workers.l2_status),
+            l2_ping: L2PingTab::new(workers.l2_pinger_tx, workers.l2_pinger_state, workers.l2_job_tx),
+            dhcp: DhcpTab::new(workers.dhcp_state),
             interfaces: interfaces_tab::Adapter::list(),
             interface_update: Instant::now(),
             interfaces_open: Vec::new(),
             interfaces_refresh_rx: None,
-            dhcp_state: workers.dhcp_state,
-            dhcp_open: std::collections::HashMap::new(),
             dns_shared: workers.dns_servers,
             dns_tx: workers.dns_tx,
             dns_selected: std::collections::HashMap::new(),
@@ -389,25 +325,18 @@ impl eframe::App for StatoriusApp {
         // Lookups go on while another tab is open.
         self.poll_dns_resolution();
         self.poll_ping_list_load();
-        self.forget_l2_input_validation_when_inactive();
-        self.update_l2_readiness();
+        self.l2_ping.forget_validation_when_inactive(&self.l2);
+        self.l2.update_readiness();
 
-        let pingers_waiting = self.l2_pinger_state.snapshot().iter().any(|entry| entry.running);
+        let pingers_waiting = self.l2_ping.state.snapshot().iter().any(|entry| entry.running);
         egui::CentralPanel::default().show(ui, |ui| {
-            render_tab_bar(
-                ui,
-                &mut self.active_tab,
-                &self.l2_readiness,
-                &self.l2_status,
-                &self.l2_tx,
-                pingers_waiting,
-            );
+            render_tab_bar(ui, &mut self.active_tab, &self.l2, pingers_waiting);
             ui.separator();
 
             match self.active_tab {
                 ActiveTab::Ping => self.ui_ping_tab(ui),
-                ActiveTab::L2Ping => self.ui_l2_ping_tab(ui),
-                ActiveTab::Dhcp => self.ui_dhcp_tab(ui),
+                ActiveTab::L2Ping => self.l2_ping.ui(ui, &self.l2),
+                ActiveTab::Dhcp => self.dhcp.ui(ui, &self.l2),
                 ActiveTab::Interfaces => (&mut*self).ui_interfaces_tab(ui),
                 ActiveTab::Dns => self.ui_dns_tab(ui),
                 ActiveTab::Mtu => self.ui_mtu_tab(ui),
@@ -425,14 +354,7 @@ impl eframe::App for StatoriusApp {
 /// The tab bar, plus the "L2 mode" switch right-aligned in the same row. Every
 /// tab can always be opened; `pingers_waiting` says whether switching L2 mode
 /// on has to start the helper right away.
-fn render_tab_bar(
-    ui: &mut egui::Ui,
-    active_tab: &mut ActiveTab,
-    readiness: &L2Readiness,
-    l2_status: &SharedL2Status,
-    l2_tx: &mpsc::Sender<L2Command>,
-    pingers_waiting: bool,
-) {
+fn render_tab_bar(ui: &mut egui::Ui, active_tab: &mut ActiveTab, l2: &L2Mode, pingers_waiting: bool) {
     ui.horizontal(|ui| {
         for (tab, label) in [
             (ActiveTab::Ping, "Ping"),
@@ -452,7 +374,7 @@ fn render_tab_bar(
         // left-hand tabs first, then let this claim what's left from the
         // right edge inward, rather than giving it its own row.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            render_l2_checkbox(ui, readiness, l2_status, l2_tx, pingers_waiting);
+            l2.render_checkbox(ui, pingers_waiting);
         });
     });
 }
@@ -729,11 +651,11 @@ mod tests {
     #[test]
     fn only_clicks_ask_for_the_l2_helper() {
         let mut t = test_app();
-        t.app.l2_readiness = L2Readiness::NeedsElevation { detail: "asks once.".to_owned() };
+        t.app.l2.readiness = L2Readiness::NeedsElevation { detail: "asks once.".to_owned() };
         let mut screen = Screen::new(t);
         let declined = L2Status::Failed { reason: "declined".to_owned() };
         for status in [L2Status::Standby, L2Status::Starting, L2Status::Off, declined.clone()] {
-            screen.app.l2_status.set(status);
+            screen.app.l2.status.set(status);
             for tab in ["DHCP", "L2 Ping", "Ping"] {
                 screen.click(tab);
                 if tab == "L2 Ping" {
@@ -752,7 +674,7 @@ mod tests {
         // A pinger that is waiting changes nothing about that.
         let (from, to) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
         let method = crate::net::l2_pinger::L2PingMethod::Icmp;
-        screen.app.l2_pinger_state.ensure_target(from, to, 24, None, Duration::from_secs(1), method);
+        screen.app.l2_ping.state.ensure_target(from, to, 24, None, Duration::from_secs(1), method);
         screen.click("L2 Ping");
         assert!(screen.shows("L2 mode stopped: declined"));
         for _ in 0..25 {
@@ -766,7 +688,7 @@ mod tests {
         screen.click("L2 mode (failed)");
         assert_eq!(screen.l2_commands.try_recv(), Ok(L2Command::SwitchOn { start: true }));
         assert!(screen.l2_commands.try_recv().is_err());
-        screen.app.l2_status.set(L2Status::Starting);
+        screen.app.l2.status.set(L2Status::Starting);
         screen.draw();
         assert!(!screen.shows("L2 mode is off. Tick \"L2 mode\" at the top right first."));
     }
@@ -774,7 +696,7 @@ mod tests {
     #[test]
     fn the_first_use_starts_l2_mode() {
         let mut t = test_app();
-        t.app.l2_readiness = L2Readiness::NeedsElevation { detail: "asks once.".to_owned() };
+        t.app.l2.readiness = L2Readiness::NeedsElevation { detail: "asks once.".to_owned() };
         let mut screen = Screen::new(t);
         screen.click("DHCP");
         screen.click("Start capture");
@@ -791,7 +713,7 @@ mod tests {
         assert!(screen.l2_pings.try_recv().is_ok());
 
         // Once it runs, there is nothing to start any more.
-        screen.app.l2_status.set(L2Status::Active { detail: "opened eth0.".to_owned() });
+        screen.app.l2.status.set(L2Status::Active { detail: "opened eth0.".to_owned() });
         screen.draw();
         screen.click("Add");
         assert!(screen.l2_commands.try_recv().is_err() && screen.l2_pings.try_recv().is_ok());
@@ -821,26 +743,26 @@ mod tests {
     #[test]
     fn the_l2_checkbox_switches_l2_mode_off_and_on() {
         let mut t = test_app();
-        t.app.l2_readiness = L2Readiness::NeedsElevation { detail: "asks once.".to_owned() };
+        t.app.l2.readiness = L2Readiness::NeedsElevation { detail: "asks once.".to_owned() };
         let mut screen = Screen::new(t);
         screen.point_at("L2 mode");
         assert!(screen.shows("asks once. Untick to never be asked."));
         screen.click("L2 mode");
         assert_eq!(screen.l2_commands.try_recv(), Ok(L2Command::SwitchOff));
 
-        screen.app.l2_status.set(L2Status::Off);
+        screen.app.l2.status.set(L2Status::Off);
         screen.click("DHCP");
         assert!(screen.shows("DHCP Exchanges") && !screen.shows("Start capture"));
         screen.click("L2 mode");
         assert_eq!(screen.l2_commands.try_recv(), Ok(L2Command::SwitchOn { start: false }));
 
-        screen.app.l2_status.set(L2Status::Starting);
+        screen.app.l2.status.set(L2Status::Starting);
         screen.draw();
         // The prompt is on its way, another click must not repeat it.
         screen.click("L2 mode (starting...)");
         assert!(screen.l2_commands.try_recv().is_err());
 
-        screen.app.l2_status.set(L2Status::Active { detail: "opened eth0.".to_owned() });
+        screen.app.l2.status.set(L2Status::Active { detail: "opened eth0.".to_owned() });
         screen.draw();
         screen.point_at("L2 mode");
         assert!(screen.shows("opened eth0. Untick to stop."));
@@ -851,7 +773,7 @@ mod tests {
     #[test]
     fn l2_mode_cannot_be_switched_on_without_libpcap() {
         let mut t = test_app();
-        t.app.l2_readiness = L2Readiness::Unavailable { detail: "no libpcap here".to_owned() };
+        t.app.l2.readiness = L2Readiness::Unavailable { detail: "no libpcap here".to_owned() };
         let mut screen = Screen::new(t);
         assert!(!screen.enabled("L2 mode"));
         screen.click("L2 mode");
