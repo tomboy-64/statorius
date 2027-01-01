@@ -28,6 +28,8 @@ mod raw_echo;
 pub(crate) mod scope;
 pub(crate) mod tls;
 mod windows_elevate;
+#[cfg(any(windows, test))]
+mod windows_search_domains;
 
 use std::collections::HashMap;
 use std::net::IpAddr;

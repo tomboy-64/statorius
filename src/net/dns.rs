@@ -22,7 +22,8 @@
 //! through `hickory_resolver` (except that `dns_server` reads
 //! `/etc/resolv.conf`, to keep the interface of a link-local server):
 //! `system_conf::read_system_conf()` already knows how to read the registry on
-//! Windows, and the resolver itself already follows CNAME chains as part
+//! Windows (but not the search domains, see `windows_search_domains`), and the
+//! resolver itself already follows CNAME chains as part
 //! of a normal A/AAAA lookup - neither needs bespoke platform code here.
 //! DNSSEC is never requested or validated for a `Resolve` (that's
 //! `ResolverOpts`'s default, and this module never turns it on) - `Query`
@@ -224,14 +225,15 @@ async fn answer_unless_stopped<T>(job: impl Future<Output = T>, mut respond_to: 
 /// if both record types fail, or if the name resolves to no addresses at
 /// all.
 async fn resolve(name: &str, servers: &[DnsServer]) -> Result<Vec<IpAddr>, String> {
-    let mut system = system_names();
+    let mut system = system_names(name);
     system.hosts =
         std::fs::read(hosts_path()).map(|contents| String::from_utf8_lossy(&contents).into_owned()).unwrap_or_default();
     resolve_on(DNS_PORT, name, servers, system).await
 }
 
 /// How this system completes names, without the hosts file.
-fn system_names() -> SystemNames {
+#[cfg(not(windows))]
+fn system_names(_name: &str) -> SystemNames {
     read_system_conf().map_or_else(
         |_| SystemNames::default(),
         |(config, options)| SystemNames {
@@ -242,8 +244,16 @@ fn system_names() -> SystemNames {
     )
 }
 
+/// The same for `name` on Windows, which only completes names without a dot.
+#[cfg(windows)]
+fn system_names(name: &str) -> SystemNames {
+    let search = if name.contains('.') { Vec::new() } else { super::windows_search_domains::read() };
+    SystemNames { search, ..Default::default() }
+}
+
 /// The search list of resolv.conf. The domain of this computer's own name only
 /// stands in for a missing one, as in resolv.conf(5).
+#[cfg(any(not(windows), test))]
 fn search_domains(config: &ResolverConfig) -> Vec<Name> {
     if config.search().is_empty() { config.domain().cloned().into_iter().collect() } else { config.search().to_vec() }
 }
