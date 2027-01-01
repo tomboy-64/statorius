@@ -228,7 +228,10 @@ impl PingForm {
     fn port_number(&self) -> Result<u16, String> {
         match self.port.trim() {
             "" => self.default_port().ok_or_else(|| "Enter a port, e.g. 443".to_owned()),
-            text => text.parse().map_err(|_| format!("'{text}' isn't a valid port number")),
+            text => match text.parse() {
+                Ok(port) if port > 0 => Ok(port),
+                _ => Err(format!("'{text}' isn't a valid port number (1 to 65535)")),
+            },
         }
     }
 

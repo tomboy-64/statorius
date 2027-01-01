@@ -96,6 +96,7 @@ fn the_fields_decide_the_method() {
         (Tcp, "", Err("Enter a port")),
         (Tcp, " 443 ", Ok("TCP/443")),
         (Tcp, "65536", Err("port")),
+        (Udp, "0", Err("1 to 65535")),
         (Udp, "5000", Ok("UDP/5000")),
         (Udp, "-1", Err("port")),
         (Http, "", Ok("HTTP/80")),
