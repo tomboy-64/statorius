@@ -64,7 +64,7 @@ fn utc_offset(unix_secs: i64) -> Option<i64> {
             && SystemTimeToFileTime(&local_date, &mut local) != 0
     };
     let local = (u64::from(local.dwHighDateTime) << 32) | u64::from(local.dwLowDateTime);
-    ok.then(|| (local as i64 - steps as i64) / STEPS_PER_SEC)
+    ok.then_some((local as i64 - steps as i64) / STEPS_PER_SEC)
 }
 
 /// Howard Hinnant's well-known public-domain algorithm for turning a day count
