@@ -4,8 +4,6 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::net::dhcp_state::DhcpState;
 use crate::net::dns::{DnsCommand, SharedDnsServers};
-use crate::net::dns_server::DnsServer;
-use crate::net::dns_query::{QueryOutcome, TraceOutcome};
 use crate::net::l2::L2Readiness;
 use crate::net::l2_manager::{L2Command, L2JobRequest, SharedL2Status};
 use crate::net::mtu::{MtuCommand, MtuState};
@@ -25,6 +23,7 @@ mod ping_tab;
 mod widgets;
 
 use dhcp_tab::DhcpTab;
+use dns_tab::DnsTab;
 use l2_mode::L2Mode;
 use l2_tab::L2PingTab;
 use ping_tab::PingListLoadState;
@@ -108,20 +107,11 @@ pub struct StatoriusApp {
     /// called directly on the UI thread.
     interfaces_refresh_rx: Option<oneshot::Receiver<Vec<interfaces_tab::Adapter>>>,
 
-    /// The OS's currently-configured DNS servers, refreshed in the
-    /// background every 10s - read fresh every frame for the "DNS" tab,
-    /// same as `l2_status`/`dhcp_state`. See `net::dns`.
-    dns_shared: SharedDnsServers,
-    /// Sends one-off `DnsCommand::Resolve`/`Query`/`Trace` jobs to the
-    /// background `dns_worker` task - `Resolve` is used by the Ping tab
-    /// when Enter is pressed on something that isn't already a literal IP
-    /// address; `Query`/`Trace` by the DNS tab's own Query panel.
+    dns: DnsTab,
+    /// Sends one-off `DnsCommand::Resolve` jobs to the background
+    /// `dns_worker` task - used by the Ping tab when Enter is pressed on
+    /// something that isn't already a literal IP address.
     dns_tx: mpsc::Sender<DnsCommand>,
-    /// Which of `dns_shared`'s servers are checked in the "DNS" tab, keyed
-    /// by address so a selection survives the list being refreshed out
-    /// from under it. A server not yet in this map (just discovered)
-    /// defaults to checked/selected.
-    dns_selected: std::collections::HashMap<DnsServer, bool>,
     /// The hostname lookups in flight for the Ping tab's target box.
     ping_lookups: Vec<ping_tab::PingLookup>,
     /// Why lookups failed whose name isn't in the target box any longer, until
@@ -132,76 +122,18 @@ pub struct StatoriusApp {
     /// for exactly as long as it still equals `text`, and clears back to
     /// normal the moment the user types anything else.
     dns_failed_for: Option<(String, String)>,
-    /// Servers added by hand on the DNS tab (the "+" field), on top of
-    /// whatever `dns_shared` reports the OS has configured. Never touched
-    /// by the 10s background refresh - only removed by the user's own "x"
-    /// button, or implicitly by loading a `.dns` file that doesn't mention
-    /// them.
-    dns_manual_servers: Vec<DnsServer>,
-    /// Live text of the DNS tab's "add a server" field.
-    dns_add_input: String,
-    /// Set when `dns_add_input` didn't parse as an IP address; rendered in
-    /// red under the add field until that is edited.
-    dns_add_error: Option<String>,
-    /// `Some(filename-in-progress)` while the "save as" field is open;
-    /// `None` otherwise. Only one of this and `dns_load_input` is open at a
-    /// time.
-    dns_save_input: Option<String>,
-    /// The existing file that saving would replace, until the user has said
-    /// whether to do that.
-    dns_overwrite: Option<String>,
-    /// `Some(filename-in-progress)` while the "open" field is open; `None`
-    /// otherwise.
-    dns_load_input: Option<String>,
-    /// Result of the last save/load attempt, shown under the 💾/📁 row
-    /// until the next one begins or is cancelled - `(is_error, message)`.
-    dns_io_message: Option<(bool, String)>,
-
-    // --- DNS tab: Query panel ---
-    /// Live text of the Query panel's "name" field.
-    dns_query_input: String,
-    /// Selected record type in the panel's dropdown.
-    dns_query_type: RecordType,
-    dns_query_use_tcp: bool,
-    dns_query_recursion_desired: bool,
-    dns_query_dnssec_ok: bool,
-    dns_query_checking_disabled: bool,
-    /// dig's `+trace` - see `dns_query::trace` for what this changes about
-    /// where the query actually goes.
-    dns_query_trace: bool,
-    /// `Some` while a plain (non-trace) query is in flight - only one of
-    /// this and `dns_trace_rx` is ever `Some` at a time, same pattern as
-    /// `dns_save_input`/`dns_load_input` above.
-    dns_query_rx: Option<oneshot::Receiver<Vec<QueryOutcome>>>,
-    /// `Some` while a `+trace` job is in flight.
-    dns_trace_rx: Option<oneshot::Receiver<TraceOutcome>>,
-    /// What the results below answer, or what is being asked right now, e.g.
-    /// `example.com MX`.
-    dns_query_question: Option<String>,
-    /// The last (non-trace) query's per-server results; `None` until it has
-    /// finished, and once something else is asked.
-    dns_query_results: Option<Vec<QueryOutcome>>,
-    /// The last completed `+trace`'s hops - same idea, for trace jobs.
-    dns_trace_result: Option<TraceOutcome>,
-    /// Set when the Query panel couldn't even submit a job (an empty name
-    /// field, no servers checked for a non-trace query, or a full command
-    /// channel) - shown in red under the option row. Per-server/per-hop
-    /// failures of a job that *did* submit are shown inline with that
-    /// server/hop instead, not here.
-    dns_query_error: Option<String>,
-
     /// `Some(filename-in-progress)` while the Ping tab's "save as" field is
     /// open for the target list; `None` otherwise. Only one of this and
     /// `ping_list_load_input` is open at a time - same pattern as the DNS
     /// tab's save/load pair.
     ping_list_save_input: Option<String>,
-    /// Same as `dns_overwrite`, for the target list.
+    /// Same as `DnsTab::overwrite`, for the target list.
     ping_list_overwrite: Option<String>,
     /// `Some(filename-in-progress)` while the Ping tab's "open" field is
     /// open for the target list; `None` otherwise.
     ping_list_load_input: Option<String>,
     /// Result of the last target-list save/load attempt, shown the same
-    /// way `dns_io_message` is - `(is_error, message)`.
+    /// way `DnsTab::io_message` is - `(is_error, message)`.
     ping_list_io_message: Option<(bool, String)>,
     /// The `.ips` files being loaded: the first one's hostnames are
     /// being looked up, the others wait for it - see
@@ -276,32 +208,11 @@ impl StatoriusApp {
             interface_update: Instant::now(),
             interfaces_open: Vec::new(),
             interfaces_refresh_rx: None,
-            dns_shared: workers.dns_servers,
+            dns: DnsTab::new(workers.dns_servers, workers.dns_tx.clone()),
             dns_tx: workers.dns_tx,
-            dns_selected: std::collections::HashMap::new(),
             ping_lookups: Vec::new(),
             ping_lookup_errors: Vec::new(),
             dns_failed_for: None,
-            dns_manual_servers: Vec::new(),
-            dns_add_input: String::new(),
-            dns_add_error: None,
-            dns_save_input: None,
-            dns_overwrite: None,
-            dns_load_input: None,
-            dns_io_message: None,
-            dns_query_input: String::new(),
-            dns_query_type: RecordType::A,
-            dns_query_use_tcp: false,
-            dns_query_recursion_desired: true,
-            dns_query_dnssec_ok: false,
-            dns_query_checking_disabled: false,
-            dns_query_trace: false,
-            dns_query_rx: None,
-            dns_trace_rx: None,
-            dns_query_question: None,
-            dns_query_results: None,
-            dns_trace_result: None,
-            dns_query_error: None,
             ping_list_save_input: None,
             ping_list_overwrite: None,
             ping_list_load_input: None,
@@ -338,7 +249,7 @@ impl eframe::App for StatoriusApp {
                 ActiveTab::L2Ping => self.l2_ping.ui(ui, &self.l2),
                 ActiveTab::Dhcp => self.dhcp.ui(ui, &self.l2),
                 ActiveTab::Interfaces => (&mut*self).ui_interfaces_tab(ui),
-                ActiveTab::Dns => self.ui_dns_tab(ui),
+                ActiveTab::Dns => self.dns.ui(ui),
                 ActiveTab::Mtu => self.ui_mtu_tab(ui),
                 ActiveTab::About => (&mut*self).ui_about_tab(ui),
             }

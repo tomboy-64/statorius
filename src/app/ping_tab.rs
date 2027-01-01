@@ -312,7 +312,7 @@ impl StatoriusApp {
             return;
         }
 
-        let servers = self.checked_dns_servers();
+        let servers = self.dns.checked_servers();
 
         let (respond_to, rx) = oneshot::channel();
         let command = DnsCommand::Resolve { name: trimmed.clone(), servers, respond_to };
@@ -493,7 +493,7 @@ impl StatoriusApp {
         if self.ping_list_loads.is_empty() {
             return;
         }
-        let servers = self.checked_dns_servers();
+        let servers = self.dns.checked_servers();
         let load = &mut self.ping_list_loads[0];
         let mut running = 0;
         for (_, lookup) in &mut load.lookups {
@@ -1423,9 +1423,9 @@ mod tests {
     fn names_are_looked_up_on_every_checked_server() {
         let mut t = test_app();
         let (system, unchecked, added) = (ip("192.0.2.1").into(), ip("192.0.2.2").into(), ip("192.0.2.3").into());
-        t.app.dns_shared.set(vec![system, unchecked]);
-        t.app.dns_selected.insert(unchecked, false);
-        t.app.dns_manual_servers.push(added);
+        t.app.dns.shared.set(vec![system, unchecked]);
+        t.app.dns.selected.insert(unchecked, false);
+        t.app.dns.manual_servers.push(added);
         t.app.target_input = "example.com".to_owned();
         t.app.submit_ping_target();
         let file = ListFile::new("lookup.ips");

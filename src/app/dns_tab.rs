@@ -1,13 +1,15 @@
+use std::collections::HashMap;
+
 use eframe::egui;
 use hickory_resolver::proto::rr::RecordType;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::net::dns::DnsCommand;
+use crate::net::dns::{DnsCommand, SharedDnsServers};
 use crate::net::dns_server::DnsServer;
 use crate::net::dns_query::{DnsAnswer, QueryOptions, QueryOutcome, ResponseFlags, TraceHop, TraceOutcome};
 
 use super::widgets::enter_pressed_in;
-use super::{StatoriusApp, list_files};
+use super::list_files;
 
 /// Record types offered in the Query panel's dropdown - the common ones a
 /// network engineer would actually reach for, not every one of the ~35
@@ -33,20 +35,122 @@ pub(super) const QUERY_TYPE_CHOICES: &[RecordType] = &[
     RecordType::ANY,
 ];
 
-impl StatoriusApp {
+/// The DNS tab: the list of servers, which the other tabs use for hostnames,
+/// and the Query panel.
+pub(super) struct DnsTab {
+    /// The OS's currently-configured DNS servers, refreshed in the
+    /// background every 10s - read fresh every frame for the "DNS" tab,
+    /// same as the other shared states. See `net::dns`.
+    pub(super) shared: SharedDnsServers,
+    /// Sends one-off `DnsCommand::Query`/`Trace` jobs of the Query panel to the
+    /// background `dns_worker` task.
+    tx: mpsc::Sender<DnsCommand>,
+    /// Which of `shared`'s servers are checked in the "DNS" tab, keyed
+    /// by address so a selection survives the list being refreshed out
+    /// from under it. A server not yet in this map (just discovered)
+    /// defaults to checked/selected.
+    pub(super) selected: HashMap<DnsServer, bool>,
+    /// Servers added by hand on the DNS tab (the "+" field), on top of
+    /// whatever `shared` reports the OS has configured. Never touched
+    /// by the 10s background refresh - only removed by the user's own "x"
+    /// button, or implicitly by loading a `.dns` file that doesn't mention
+    /// them.
+    pub(super) manual_servers: Vec<DnsServer>,
+    /// Live text of the DNS tab's "add a server" field.
+    add_input: String,
+    /// Set when `add_input` didn't parse as an IP address; rendered in
+    /// red under the add field until that is edited.
+    add_error: Option<String>,
+    /// `Some(filename-in-progress)` while the "save as" field is open;
+    /// `None` otherwise. Only one of this and `load_input` is open at a
+    /// time.
+    save_input: Option<String>,
+    /// The existing file that saving would replace, until the user has said
+    /// whether to do that.
+    overwrite: Option<String>,
+    /// `Some(filename-in-progress)` while the "open" field is open; `None`
+    /// otherwise.
+    load_input: Option<String>,
+    /// Result of the last save/load attempt, shown under the 💾/📁 row
+    /// until the next one begins or is cancelled - `(is_error, message)`.
+    io_message: Option<(bool, String)>,
+
+    // --- Query panel ---
+    /// Live text of the Query panel's "name" field.
+    query_input: String,
+    /// Selected record type in the panel's dropdown.
+    query_type: RecordType,
+    query_use_tcp: bool,
+    query_recursion_desired: bool,
+    query_dnssec_ok: bool,
+    query_checking_disabled: bool,
+    /// dig's `+trace` - see `dns_query::trace` for what this changes about
+    /// where the query actually goes.
+    query_trace: bool,
+    /// `Some` while a plain (non-trace) query is in flight - only one of
+    /// this and `trace_rx` is ever `Some` at a time, same pattern as
+    /// `save_input`/`load_input` above.
+    query_rx: Option<oneshot::Receiver<Vec<QueryOutcome>>>,
+    /// `Some` while a `+trace` job is in flight.
+    trace_rx: Option<oneshot::Receiver<TraceOutcome>>,
+    /// What the results below answer, or what is being asked right now, e.g.
+    /// `example.com MX`.
+    query_question: Option<String>,
+    /// The last (non-trace) query's per-server results; `None` until it has
+    /// finished, and once something else is asked.
+    query_results: Option<Vec<QueryOutcome>>,
+    /// The last completed `+trace`'s hops - same idea, for trace jobs.
+    trace_result: Option<TraceOutcome>,
+    /// Set when the Query panel couldn't even submit a job (an empty name
+    /// field, no servers checked for a non-trace query, or a full command
+    /// channel) - shown in red under the option row. Per-server/per-hop
+    /// failures of a job that *did* submit are shown inline with that
+    /// server/hop instead, not here.
+    query_error: Option<String>,
+}
+
+impl DnsTab {
+    pub(super) fn new(shared: SharedDnsServers, tx: mpsc::Sender<DnsCommand>) -> Self {
+        Self {
+            shared,
+            tx,
+            selected: HashMap::new(),
+            manual_servers: Vec::new(),
+            add_input: String::new(),
+            add_error: None,
+            save_input: None,
+            overwrite: None,
+            load_input: None,
+            io_message: None,
+            query_input: String::new(),
+            query_type: RecordType::A,
+            query_use_tcp: false,
+            query_recursion_desired: true,
+            query_dnssec_ok: false,
+            query_checking_disabled: false,
+            query_trace: false,
+            query_rx: None,
+            trace_rx: None,
+            query_question: None,
+            query_results: None,
+            trace_result: None,
+            query_error: None,
+        }
+    }
+
     /// Two things live on this tab: the server list (which OS-configured
     /// and manually-added DNS servers are known and checked - checking one
     /// makes it eligible both for the Ping tab's hostname resolution and
     /// as a target for the Query panel below), and the Query panel itself
     /// - an actual dig-like query/`+trace` sent to those servers, with the
-    /// raw response shown back. See `ui_dns_query_panel` for the latter.
-    pub(super) fn ui_dns_tab(&mut self, ui: &mut egui::Ui) {
-        let servers = self.combined_dns_servers();
-        let checked = self.checked_dns_servers();
+    /// raw response shown back. See `ui_query_panel` for the latter.
+    pub(super) fn ui(&mut self, ui: &mut egui::Ui) {
+        let servers = self.combined_servers();
+        let checked = self.checked_servers();
 
         // A server that is gone (e.g. when switching networks) may come back,
         // so it is remembered if it was unchecked. Checked is the default.
-        self.dns_selected.retain(|ip, checked| !*checked || servers.contains(ip));
+        self.selected.retain(|ip, checked| !*checked || servers.contains(ip));
 
         ui.heading("DNS");
         ui.label(
@@ -68,13 +172,13 @@ impl StatoriusApp {
                 .on_hover_text("Add this address to the server list below")
                 .clicked();
             let response = ui.add(
-                egui::TextEdit::singleline(&mut self.dns_add_input)
+                egui::TextEdit::singleline(&mut self.add_input)
                     .desired_width(140.0)
                     .hint_text("Add server IP"),
             );
             add_now = enter_pressed_in(&response) || add_clicked;
             if response.changed() {
-                self.dns_add_error = None;
+                self.add_error = None;
             }
 
             // Claims the rest of this row from the right edge inward - see
@@ -94,39 +198,39 @@ impl StatoriusApp {
             });
         });
         if add_now {
-            self.try_add_manual_dns_server();
+            self.try_add_manual_server();
         }
         if open_save {
-            self.dns_load_input = None;
-            self.dns_save_input = Some(String::new());
+            self.load_input = None;
+            self.save_input = Some(String::new());
         }
         if open_load {
-            self.dns_save_input = None;
-            self.dns_load_input = Some(String::new());
+            self.save_input = None;
+            self.load_input = Some(String::new());
         }
-        if let Some(err) = &self.dns_add_error {
+        if let Some(err) = &self.add_error {
             ui.colored_label(egui::Color32::RED, err);
         }
 
-        let save_now = list_files::ask_name(ui, "dns_save", "Save as:", "Save", &mut self.dns_save_input, open_save, &mut self.dns_io_message);
+        let save_now = list_files::ask_name(ui, "dns_save", "Save as:", "Save", &mut self.save_input, open_save, &mut self.io_message);
         if let Some(name) = save_now {
-            self.save_dns_servers(&name, false);
+            self.save(&name, false);
         }
         // The question only applies to the name it was asked for.
-        let typed = self.dns_save_input.as_ref().and_then(|name| list_files::filename(name, ".dns").ok());
-        self.dns_overwrite.take_if(|existing| typed.as_ref() != Some(existing));
-        if let Some(existing) = self.dns_overwrite.clone() {
+        let typed = self.save_input.as_ref().and_then(|name| list_files::filename(name, ".dns").ok());
+        self.overwrite.take_if(|existing| typed.as_ref() != Some(existing));
+        if let Some(existing) = self.overwrite.clone() {
             if list_files::ask_to_overwrite(ui, &existing) {
-                self.save_dns_servers(&existing, true);
+                self.save(&existing, true);
             }
         }
 
-        let load_now = list_files::ask_name(ui, "dns_open", "Open:", "Open", &mut self.dns_load_input, open_load, &mut self.dns_io_message);
+        let load_now = list_files::ask_name(ui, "dns_open", "Open:", "Open", &mut self.load_input, open_load, &mut self.io_message);
         if let Some(name) = load_now {
-            self.load_dns_servers(&name);
+            self.load(&name);
         }
 
-        if let Some((is_error, message)) = &self.dns_io_message {
+        if let Some((is_error, message)) = &self.io_message {
             let color = if *is_error {
                 egui::Color32::RED
             } else {
@@ -153,8 +257,8 @@ impl StatoriusApp {
                         // Newly-discovered/added servers default to
                         // selected, so DNS resolution works out of the box
                         // without a trip to this tab first.
-                        let is_manual = self.dns_manual_servers.contains(ip);
-                        let selected = self.dns_selected.entry(*ip).or_insert(true);
+                        let is_manual = self.manual_servers.contains(ip);
+                        let selected = self.selected.entry(*ip).or_insert(true);
                         ui.horizontal(|ui| {
                             ui.checkbox(selected, ip.to_string());
                             if is_manual
@@ -168,27 +272,27 @@ impl StatoriusApp {
                         });
                     }
                     if let Some(ip) = remove_ip {
-                        self.dns_manual_servers.retain(|s| *s != ip);
-                        self.dns_selected.remove(&ip);
+                        self.manual_servers.retain(|s| *s != ip);
+                        self.selected.remove(&ip);
                     }
                 });
         }
 
-        if self.checked_dns_servers() != checked {
-            self.dns_query_error = None;
+        if self.checked_servers() != checked {
+            self.query_error = None;
         }
 
         ui.separator();
-        self.ui_dns_query_panel(ui);
+        self.ui_query_panel(ui);
     }
 
     /// Every DNS server currently known: the OS-configured ones plus
     /// whatever's been added manually on this tab, deduplicated (manual
     /// entries that happen to match an OS-configured one don't show up
     /// twice).
-    fn combined_dns_servers(&self) -> Vec<DnsServer> {
-        let mut all = self.dns_shared.get();
-        for ip in &self.dns_manual_servers {
+    fn combined_servers(&self) -> Vec<DnsServer> {
+        let mut all = self.shared.get();
+        for ip in &self.manual_servers {
             if !all.contains(ip) {
                 all.push(*ip);
             }
@@ -196,32 +300,32 @@ impl StatoriusApp {
         all
     }
 
-    /// The servers to ask: all of `combined_dns_servers` that aren't unchecked.
-    pub(super) fn checked_dns_servers(&self) -> Vec<DnsServer> {
-        let mut servers = self.combined_dns_servers();
-        servers.retain(|ip| *self.dns_selected.get(ip).unwrap_or(&true));
+    /// The servers to ask: all of `combined_servers` that aren't unchecked.
+    pub(super) fn checked_servers(&self) -> Vec<DnsServer> {
+        let mut servers = self.combined_servers();
+        servers.retain(|ip| *self.selected.get(ip).unwrap_or(&true));
         servers
     }
 
-    /// Parses `dns_add_input` as an IP and, if valid, adds it as a manually
-    /// managed server (pre-checked). Leaves `dns_add_error` set - rendered
+    /// Parses `add_input` as an IP and, if valid, adds it as a manually
+    /// managed server (pre-checked). Leaves `add_error` set - rendered
     /// in red below the add field - if it isn't a valid address.
-    fn try_add_manual_dns_server(&mut self) {
-        let trimmed = self.dns_add_input.trim().to_owned();
+    fn try_add_manual_server(&mut self) {
+        let trimmed = self.add_input.trim().to_owned();
         if trimmed.is_empty() {
-            self.dns_add_error = Some("Enter the IP address of a DNS server".to_owned());
+            self.add_error = Some("Enter the IP address of a DNS server".to_owned());
             return;
         }
         match DnsServer::parse(&trimmed) {
             Ok(ip) => {
-                if !self.dns_shared.get().contains(&ip) && !self.dns_manual_servers.contains(&ip) {
-                    self.dns_manual_servers.push(ip);
+                if !self.shared.get().contains(&ip) && !self.manual_servers.contains(&ip) {
+                    self.manual_servers.push(ip);
                 }
-                self.dns_selected.insert(ip, true);
-                self.dns_add_input.clear();
-                self.dns_add_error = None;
+                self.selected.insert(ip, true);
+                self.add_input.clear();
+                self.add_error = None;
             }
-            Err(e) => self.dns_add_error = Some(e),
+            Err(e) => self.add_error = Some(e),
         }
     }
 
@@ -229,36 +333,36 @@ impl StatoriusApp {
     /// (appending `.dns` if it doesn't already end in that) in the
     /// user's config directory (see `list_files`). Unless `overwrite` is set, a
     /// list of that name is kept and the user asked first.
-    fn save_dns_servers(&mut self, filename: &str, overwrite: bool) {
-        self.dns_overwrite = None;
+    fn save(&mut self, filename: &str, overwrite: bool) {
+        self.overwrite = None;
         let filename = match list_files::filename(filename, ".dns") {
             Ok(filename) => filename,
             Err(e) => {
-                self.dns_io_message = Some((true, e));
+                self.io_message = Some((true, e));
                 return;
             }
         };
-        let selected: Vec<DnsServer> = self.checked_dns_servers();
+        let selected: Vec<DnsServer> = self.checked_servers();
         if selected.is_empty() {
-            self.dns_io_message = Some((true, "No DNS servers are checked, so there is nothing to save".to_owned()));
+            self.io_message = Some((true, "No DNS servers are checked, so there is nothing to save".to_owned()));
             return;
         }
         if !overwrite && list_files::exists(&filename) {
-            self.dns_io_message = None;
-            self.dns_overwrite = Some(filename);
+            self.io_message = None;
+            self.overwrite = Some(filename);
             return;
         }
         let contents = selected.iter().map(DnsServer::to_string).collect::<Vec<_>>().join("\n");
 
         match list_files::save(&filename, &contents) {
             Ok(path) => {
-                self.dns_io_message = Some((
+                self.io_message = Some((
                     false,
                     format!("Saved {} server(s) to {}", selected.len(), path.display()),
                 ));
-                self.dns_save_input = None;
+                self.save_input = None;
             }
-            Err(e) => self.dns_io_message = Some((true, e)),
+            Err(e) => self.io_message = Some((true, e)),
         }
     }
 
@@ -269,12 +373,12 @@ impl StatoriusApp {
     /// reproduces the exact selection it was saved from, not a merge with
     /// whatever happened to already be checked. A file without any server
     /// is an error and changes nothing.
-    fn load_dns_servers(&mut self, filename: &str) {
+    fn load(&mut self, filename: &str) {
         let list = list_files::filename(filename, ".dns").and_then(|filename| list_files::load(&filename));
         let (path, contents) = match list {
             Ok(list) => list,
             Err(e) => {
-                self.dns_io_message = Some((true, e));
+                self.io_message = Some((true, e));
                 return;
             }
         };
@@ -293,22 +397,22 @@ impl StatoriusApp {
         }
 
         if loaded.is_empty() {
-            self.dns_io_message = Some((true, format!("{} contains no server addresses", path.display())));
+            self.io_message = Some((true, format!("{} contains no server addresses", path.display())));
             return;
         }
 
-        for selected in self.dns_selected.values_mut() {
+        for selected in self.selected.values_mut() {
             *selected = false;
         }
-        let system = self.dns_shared.get();
+        let system = self.shared.get();
         for ip in &loaded {
-            if !system.contains(ip) && !self.dns_manual_servers.contains(ip) {
-                self.dns_manual_servers.push(*ip);
+            if !system.contains(ip) && !self.manual_servers.contains(ip) {
+                self.manual_servers.push(*ip);
             }
-            self.dns_selected.insert(*ip, true);
+            self.selected.insert(*ip, true);
         }
 
-        self.dns_io_message = Some((
+        self.io_message = Some((
             false,
             if bad_lines > 0 {
                 format!(
@@ -320,17 +424,17 @@ impl StatoriusApp {
                 format!("Loaded {} server(s) from {}", loaded.len(), path.display())
             },
         ));
-        self.dns_load_input = None;
+        self.load_input = None;
     }
 
     /// The Query panel: an actual dig-like query against the servers
     /// checked above (or, with `+trace` checked, against the root hints
     /// instead - see `dns_query::trace`), with the raw response shown
     /// back rather than just resolved addresses. Polls whichever of
-    /// `dns_query_rx`/`dns_trace_rx` is in flight once per frame, the same
+    /// `query_rx`/`trace_rx` is in flight once per frame, the same
     /// pattern the Ping tab's hostname resolution uses.
-    fn ui_dns_query_panel(&mut self, ui: &mut egui::Ui) {
-        self.poll_dns_query();
+    fn ui_query_panel(&mut self, ui: &mut egui::Ui) {
+        self.poll_query();
 
         ui.strong("Query");
         ui.label(
@@ -340,39 +444,39 @@ impl StatoriusApp {
         );
         ui.add_space(4.0);
 
-        let busy = self.dns_query_rx.is_some() || self.dns_trace_rx.is_some();
-        let trace = self.dns_query_trace;
+        let busy = self.query_rx.is_some() || self.trace_rx.is_some();
+        let trace = self.query_trace;
 
         ui.horizontal(|ui| {
             ui.label("Name:");
-            let hint = if self.dns_query_type == RecordType::PTR {
+            let hint = if self.query_type == RecordType::PTR {
                 "203.0.113.5 (or a name)"
             } else {
                 "example.com"
             };
             // Stays enabled while busy, as it would lose the keyboard otherwise.
             let response = ui.add(
-                egui::TextEdit::singleline(&mut self.dns_query_input)
+                egui::TextEdit::singleline(&mut self.query_input)
                     .id(egui::Id::new("dns_query_name"))
                     .desired_width(200.0)
                     .hint_text(hint),
             );
             let enter_pressed = enter_pressed_in(&response);
             if response.changed() {
-                self.dns_query_error = None;
+                self.query_error = None;
             }
 
             egui::ComboBox::from_id_salt("dns_query_type")
-                .selected_text(self.dns_query_type.to_string())
+                .selected_text(self.query_type.to_string())
                 .show_ui(ui, |ui| {
                     for ty in QUERY_TYPE_CHOICES {
-                        ui.selectable_value(&mut self.dns_query_type, *ty, ty.to_string());
+                        ui.selectable_value(&mut self.query_type, *ty, ty.to_string());
                     }
                 });
 
             let query_clicked = ui.add_enabled(!busy, egui::Button::new("Query")).clicked();
             if !busy && (query_clicked || enter_pressed) {
-                self.submit_dns_query();
+                self.submit_query();
             }
             if busy {
                 ui.spinner();
@@ -381,27 +485,27 @@ impl StatoriusApp {
 
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!trace, |ui| {
-                ui.checkbox(&mut self.dns_query_recursion_desired, "Recursion desired")
+                ui.checkbox(&mut self.query_recursion_desired, "Recursion desired")
             })
                 .inner
                 .on_hover_text(
                     "dig's +[no]recurse (the RD bit). Always off during +trace - each hop is asked \
                  only what it itself knows.",
                 );
-            ui.add_enabled_ui(!trace, |ui| ui.checkbox(&mut self.dns_query_use_tcp, "TCP"))
+            ui.add_enabled_ui(!trace, |ui| ui.checkbox(&mut self.query_use_tcp, "TCP"))
                 .inner
                 .on_hover_text(
                     "dig's +tcp - use TCP even if UDP would do. +trace always starts over UDP, \
                      retrying a hop over TCP itself if that server's reply comes back \
                      truncated.",
                 );
-            ui.checkbox(&mut self.dns_query_dnssec_ok, "+dnssec").on_hover_text(
+            ui.checkbox(&mut self.query_dnssec_ok, "+dnssec").on_hover_text(
                 "Sets the EDNS DO bit and shows any DNSSEC records (RRSIG/DNSKEY/...) the \
                  server includes. This only requests and displays them - it doesn't validate \
                  the signatures.",
             );
             ui.add_enabled_ui(!trace, |ui| {
-                ui.checkbox(&mut self.dns_query_checking_disabled, "+cdflag")
+                ui.checkbox(&mut self.query_checking_disabled, "+cdflag")
             })
                 .inner
                 .on_hover_text(
@@ -409,30 +513,30 @@ impl StatoriusApp {
                  that fails its own DNSSEC check. Mainly useful together with +dnssec when \
                  inspecting a broken zone.",
                 );
-            let trace = ui.checkbox(&mut self.dns_query_trace, "+trace").on_hover_text(
+            let trace = ui.checkbox(&mut self.query_trace, "+trace").on_hover_text(
                 "Starts at the root servers and follows delegations by hand, one hop at a time \
                  - ignores the servers checked above, same as plain `dig +trace`.",
             );
             if trace.changed() {
-                self.dns_query_error = None;
+                self.query_error = None;
             }
         });
 
-        if let Some(err) = &self.dns_query_error {
+        if let Some(err) = &self.query_error {
             ui.colored_label(egui::Color32::RED, err);
         }
 
         ui.separator();
 
         egui::ScrollArea::vertical().id_salt("dns_query_results_scroll").auto_shrink(false).show(ui, |ui| {
-            if let Some(question) = &self.dns_query_question {
+            if let Some(question) = &self.query_question {
                 ui.strong(question);
                 ui.add_space(2.0);
             }
-            if let Some(result) = &self.dns_trace_result {
+            if let Some(result) = &self.trace_result {
                 render_trace_result(ui, result);
             }
-            if let Some(results) = &self.dns_query_results {
+            if let Some(results) = &self.query_results {
                 for outcome in results {
                     render_query_outcome(ui, outcome);
                     ui.add_space(6.0);
@@ -442,106 +546,106 @@ impl StatoriusApp {
     }
 
     /// Starts (or restarts) the Query panel's current request: either a
-    /// normal fan-out to every checked server, or (with `dns_query_trace`
+    /// normal fan-out to every checked server, or (with `query_trace`
     /// set) a single `+trace` job that starts at the root hints instead -
     /// see `dns_query::trace` for why that ignores the checked servers
     /// entirely. A no-op while a previous job is still in flight - see
-    /// `busy` in `ui_dns_query_panel`, which already disables the button and
+    /// `busy` in `ui_query_panel`, which already disables the button and
     /// ignores Enter for exactly that case, so this is a backstop more than
     /// something normally reachable.
-    fn submit_dns_query(&mut self) {
-        if self.dns_query_rx.is_some() || self.dns_trace_rx.is_some() {
+    fn submit_query(&mut self) {
+        if self.query_rx.is_some() || self.trace_rx.is_some() {
             return;
         }
         // The earlier results are no answer to what is asked now, also if that
         // can't be sent.
-        self.dns_query_question = None;
-        self.dns_query_results = None;
-        self.dns_trace_result = None;
+        self.query_question = None;
+        self.query_results = None;
+        self.trace_result = None;
 
-        let name = self.dns_query_input.trim().to_owned();
+        let name = self.query_input.trim().to_owned();
         if name.is_empty() {
-            self.dns_query_error = Some("Enter a name to query".to_owned());
+            self.query_error = Some("Enter a name to query".to_owned());
             return;
         }
-        self.dns_query_error = None;
+        self.query_error = None;
 
-        let record_type = self.dns_query_type;
-        let selected_servers: Vec<DnsServer> = self.checked_dns_servers();
+        let record_type = self.query_type;
+        let selected_servers: Vec<DnsServer> = self.checked_servers();
 
-        if self.dns_query_trace {
+        if self.query_trace {
             let question = format!("{name} {record_type} +trace");
             let (respond_to, rx) = oneshot::channel();
             let command = DnsCommand::Trace {
                 name,
                 record_type,
-                dnssec_ok: self.dns_query_dnssec_ok,
+                dnssec_ok: self.query_dnssec_ok,
                 // Only consulted if a referral is missing glue - see
                 // `dns_query::trace`'s docs.
                 fallback_servers: selected_servers,
                 respond_to,
             };
-            if self.dns_tx.try_send(command).is_ok() {
-                self.dns_trace_rx = Some(rx);
-                self.dns_query_question = Some(question);
+            if self.tx.try_send(command).is_ok() {
+                self.trace_rx = Some(rx);
+                self.query_question = Some(question);
             } else {
-                self.dns_query_error = Some("Failed to queue the trace - try again".to_owned());
+                self.query_error = Some("Failed to queue the trace - try again".to_owned());
             }
             return;
         }
 
         if selected_servers.is_empty() {
-            self.dns_query_error = Some("No DNS servers selected above".to_owned());
+            self.query_error = Some("No DNS servers selected above".to_owned());
             return;
         }
 
         let options = QueryOptions {
             record_type,
-            use_tcp: self.dns_query_use_tcp,
-            recursion_desired: self.dns_query_recursion_desired,
-            dnssec_ok: self.dns_query_dnssec_ok,
-            checking_disabled: self.dns_query_checking_disabled,
+            use_tcp: self.query_use_tcp,
+            recursion_desired: self.query_recursion_desired,
+            dnssec_ok: self.query_dnssec_ok,
+            checking_disabled: self.query_checking_disabled,
         };
 
         let question = format!("{name} {record_type}");
         let (respond_to, rx) = oneshot::channel();
         let command = DnsCommand::Query { name, servers: selected_servers, options, respond_to };
-        if self.dns_tx.try_send(command).is_ok() {
-            self.dns_query_rx = Some(rx);
-            self.dns_query_question = Some(question);
+        if self.tx.try_send(command).is_ok() {
+            self.query_rx = Some(rx);
+            self.query_question = Some(question);
         } else {
-            self.dns_query_error = Some("Failed to queue the query - try again".to_owned());
+            self.query_error = Some("Failed to queue the query - try again".to_owned());
         }
     }
 
     /// Checks whether the in-flight query/trace job (if any) has finished,
     /// same polling pattern as the Ping tab's `poll_dns_resolution`.
-    /// Called once per frame from `ui_dns_query_panel`.
-    fn poll_dns_query(&mut self) {
-        if let Some(rx) = &mut self.dns_query_rx {
+    /// Called once per frame from `ui_query_panel`.
+    fn poll_query(&mut self) {
+        if let Some(rx) = &mut self.query_rx {
             match rx.try_recv() {
                 Ok(outcomes) => {
-                    self.dns_query_rx = None;
-                    self.dns_query_results = Some(outcomes);
+                    self.query_rx = None;
+                    self.query_results = Some(outcomes);
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {}
                 Err(oneshot::error::TryRecvError::Closed) => {
-                    self.dns_query_rx = None;
-                    self.dns_query_error =
+                    self.query_rx = None;
+                    self.query_error =
                         Some("The query worker went away before answering".to_owned());
                 }
             }
         }
-        if let Some(rx) = &mut self.dns_trace_rx {
+        if let Some(rx) = &mut self.trace_rx {
             match rx.try_recv() {
                 Ok(outcome) => {
-                    self.dns_trace_rx = None;
-                    self.dns_trace_result = Some(outcome);
+                    self.trace_rx = None;
+                    self.trace_result = Some(outcome);
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {}
                 Err(oneshot::error::TryRecvError::Closed) => {
-                    self.dns_trace_rx = None;
-                    self.dns_query_error =
+                    self.trace_rx = None;
+                    self.query_error =
                         Some("The trace worker went away before answering".to_owned());
                 }
             }
@@ -655,7 +759,7 @@ fn format_flags(flags: &ResponseFlags) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::ActiveTab;
+    use crate::app::{ActiveTab, StatoriusApp};
     use crate::app::test_support::{ListFile, Screen, test_app};
     use std::time::Duration;
 
@@ -663,21 +767,21 @@ mod tests {
     fn servers_are_added_by_address_only_and_once() {
         let mut t = test_app();
         for text in ["192.0.2.53", " 192.0.2.53 ", "2001:db8::53"] {
-            t.app.dns_add_input = text.to_owned();
-            t.app.try_add_manual_dns_server();
-            assert_eq!((t.app.dns_add_error.as_ref(), t.app.dns_add_input.as_str()), (None, ""));
+            t.app.dns.add_input = text.to_owned();
+            t.app.dns.try_add_manual_server();
+            assert_eq!((t.app.dns.add_error.as_ref(), t.app.dns.add_input.as_str()), (None, ""));
         }
-        assert_eq!(t.app.dns_manual_servers.len(), 2);
-        t.app.dns_add_input = "dns.example".to_owned();
-        t.app.try_add_manual_dns_server();
-        assert!(t.app.dns_add_error.is_some());
-        assert_eq!(t.app.dns_manual_servers.len(), 2);
+        assert_eq!(t.app.dns.manual_servers.len(), 2);
+        t.app.dns.add_input = "dns.example".to_owned();
+        t.app.dns.try_add_manual_server();
+        assert!(t.app.dns.add_error.is_some());
+        assert_eq!(t.app.dns.manual_servers.len(), 2);
     }
 
     fn selected(app: &StatoriusApp) -> Vec<String> {
-        app.combined_dns_servers()
+        app.dns.combined_servers()
             .into_iter()
-            .filter(|ip| *app.dns_selected.get(ip).unwrap_or(&true))
+            .filter(|ip| *app.dns.selected.get(ip).unwrap_or(&true))
             .map(|ip| ip.to_string())
             .collect()
     }
@@ -687,21 +791,21 @@ mod tests {
         let file = ListFile::new("servers.dns");
         std::fs::write(&file.path, "192.0.2.53\r\n\nnonsense\n2001:db8::53\nfe80::1%7\n").unwrap();
         let mut t = test_app();
-        t.app.dns_manual_servers.push(DnsServer::parse("192.0.2.99").unwrap()); // selected, but not in the file
+        t.app.dns.manual_servers.push(DnsServer::parse("192.0.2.99").unwrap()); // selected, but not in the file
         // The checkboxes, once the tab was shown.
-        for ip in t.app.combined_dns_servers() {
-            t.app.dns_selected.insert(ip, true);
+        for ip in t.app.dns.combined_servers() {
+            t.app.dns.selected.insert(ip, true);
         }
-        t.app.load_dns_servers(&file.name);
-        let (is_error, message) = t.app.dns_io_message.clone().unwrap();
+        t.app.dns.load(&file.name);
+        let (is_error, message) = t.app.dns.io_message.clone().unwrap();
         assert!(!is_error && message.contains("3 server(s)") && message.contains("1 line(s) ignored"));
         assert_eq!(selected(&t.app), ["192.0.2.53", "2001:db8::53", "fe80::1%7"]);
 
-        t.app.save_dns_servers(&file.name, false);
-        assert_eq!(t.app.dns_overwrite.as_ref(), Some(&file.name));
+        t.app.dns.save(&file.name, false);
+        assert_eq!(t.app.dns.overwrite.as_ref(), Some(&file.name));
         assert!(std::fs::read_to_string(&file.path).unwrap().contains("nonsense"));
-        t.app.save_dns_servers(&file.name, true);
-        assert_eq!(t.app.dns_overwrite, None);
+        t.app.dns.save(&file.name, true);
+        assert_eq!(t.app.dns.overwrite, None);
         let saved = std::fs::read_to_string(&file.path).unwrap();
         assert_eq!(saved.lines().collect::<Vec<_>>(), selected(&t.app));
     }
@@ -710,38 +814,38 @@ mod tests {
     fn an_unchecked_server_stays_unchecked_when_it_comes_back() {
         let mut screen = dns_tab();
         let server = DnsServer::parse("192.0.2.53").unwrap();
-        screen.app.dns_shared.set(vec![server]);
+        screen.app.dns.shared.set(vec![server]);
         screen.draw();
         screen.click("192.0.2.53");
-        assert!(screen.app.checked_dns_servers().is_empty());
+        assert!(screen.app.dns.checked_servers().is_empty());
         for servers in [Vec::new(), vec![server]] {
-            screen.app.dns_shared.set(servers);
+            screen.app.dns.shared.set(servers);
             screen.draw();
         }
-        assert!(screen.app.checked_dns_servers().is_empty());
+        assert!(screen.app.dns.checked_servers().is_empty());
         screen.click("192.0.2.53");
-        assert_eq!(screen.app.checked_dns_servers(), [server]);
+        assert_eq!(screen.app.dns.checked_servers(), [server]);
     }
 
     #[test]
     fn a_query_needs_a_name_and_a_server() {
         let mut t = test_app();
-        t.app.submit_dns_query();
-        assert!(t.app.dns_query_error.as_ref().unwrap().contains("name"));
+        t.app.dns.submit_query();
+        assert!(t.app.dns.query_error.as_ref().unwrap().contains("name"));
 
-        t.app.dns_query_input = " example.com ".to_owned();
-        for ip in t.app.combined_dns_servers() {
-            t.app.dns_selected.insert(ip, false);
+        t.app.dns.query_input = " example.com ".to_owned();
+        for ip in t.app.dns.combined_servers() {
+            t.app.dns.selected.insert(ip, false);
         }
-        t.app.submit_dns_query();
-        assert!(t.app.dns_query_error.as_ref().unwrap().contains("No DNS servers"));
+        t.app.dns.submit_query();
+        assert!(t.app.dns.query_error.as_ref().unwrap().contains("No DNS servers"));
         assert!(t.lookups.try_recv().is_err());
 
-        t.app.dns_add_input = "192.0.2.53".to_owned();
-        t.app.try_add_manual_dns_server();
-        t.app.dns_query_type = RecordType::MX;
-        t.app.submit_dns_query();
-        assert_eq!(t.app.dns_query_error, None);
+        t.app.dns.add_input = "192.0.2.53".to_owned();
+        t.app.dns.try_add_manual_server();
+        t.app.dns.query_type = RecordType::MX;
+        t.app.dns.submit_query();
+        assert_eq!(t.app.dns.query_error, None);
         let Ok(DnsCommand::Query { name, servers, options, .. }) = t.lookups.try_recv() else {
             panic!("no query")
         };
@@ -753,7 +857,7 @@ mod tests {
         let mut t = test_app();
         t.app.active_tab = ActiveTab::Dns;
         // Not the servers of the computer the tests run on.
-        t.app.dns_shared.set(Vec::new());
+        t.app.dns.shared.set(Vec::new());
         Screen::new(t)
     }
 
@@ -763,12 +867,12 @@ mod tests {
         assert!(screen.shows("No DNS servers configured or added yet."));
         screen.write(0, "dns.example");
         screen.click("+");
-        assert!(screen.app.dns_add_error.is_some());
+        assert!(screen.app.dns.add_error.is_some());
         for server in ["192.0.2.53", "192.0.2.54"] {
             screen.write(0, server);
             screen.press_enter();
         }
-        assert!(screen.app.dns_add_error.is_none());
+        assert!(screen.app.dns.add_error.is_none());
         screen.click("192.0.2.53");
         assert_eq!(selected(&screen.app), ["192.0.2.54"]);
         screen.click_nth("x", 0);
@@ -811,7 +915,7 @@ mod tests {
             screen.click(icon);
             screen.type_text(&file.name);
             screen.press_enter();
-            let (is_error, message) = screen.app.dns_io_message.take().unwrap();
+            let (is_error, message) = screen.app.dns.io_message.take().unwrap();
             assert!(!is_error && message.contains("2 server(s)"), "{message}");
         }
     }
@@ -825,7 +929,7 @@ mod tests {
         assert!(!screen.shows("Enter the IP address of a DNS server"));
         screen.press_enter();
         for cure in ["192.0.2.53", "+trace"] {
-            screen.app.dns_selected.insert(DnsServer::parse("192.0.2.53").unwrap(), false);
+            screen.app.dns.selected.insert(DnsServer::parse("192.0.2.53").unwrap(), false);
             screen.write(1, "example.com");
             screen.press_enter();
             assert!(screen.shows("No DNS servers selected"));
@@ -978,9 +1082,9 @@ mod tests {
         let mut screen = dns_tab();
         screen.write(0, "192.0.2.53");
         screen.press_enter();
-        screen.app.load_dns_servers(&file.name);
+        screen.app.dns.load(&file.name);
         assert_eq!(selected(&screen.app), ["192.0.2.53"]);
-        let (is_error, message) = screen.app.dns_io_message.clone().unwrap();
+        let (is_error, message) = screen.app.dns.io_message.clone().unwrap();
         assert!(is_error && message.contains("no server addresses"), "{message}");
     }
 
@@ -989,11 +1093,11 @@ mod tests {
         let mut screen = Screen::new(test_app());
         screen.click("DNS");
         screen.write(1, "www");
-        let mut servers = screen.app.dns_shared.get();
+        let mut servers = screen.app.dns.shared.get();
         servers.push(std::net::IpAddr::from([192, 0, 2, 1]).into());
-        screen.app.dns_shared.set(servers);
+        screen.app.dns.shared.set(servers);
         screen.draw();
         screen.type_text(".example");
-        assert_eq!(screen.app.dns_query_input, "www.example");
+        assert_eq!(screen.app.dns.query_input, "www.example");
     }
 }

@@ -185,7 +185,7 @@ impl StatoriusApp {
             match self.mtu_form.request() {
                 Ok(request) => {
                     self.mtu_form.error = None;
-                    let request = ScanRequest { dns_servers: self.checked_dns_servers(), ..request };
+                    let request = ScanRequest { dns_servers: self.dns.checked_servers(), ..request };
                     let _ = self.mtu_tx.send(MtuCommand::Start(request));
                 }
                 Err(e) => self.mtu_form.error = Some(e),
