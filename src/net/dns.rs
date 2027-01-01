@@ -224,18 +224,28 @@ async fn answer_unless_stopped<T>(job: impl Future<Output = T>, mut respond_to: 
 /// if both record types fail, or if the name resolves to no addresses at
 /// all.
 async fn resolve(name: &str, servers: &[DnsServer]) -> Result<Vec<IpAddr>, String> {
-    let mut system = read_system_conf().map_or_else(
-        |_| SystemNames::default(),
-        |(config, options)| SystemNames {
-            domain: config.domain().cloned(),
-            search: config.search().to_vec(),
-            ndots: Some(options.ndots),
-            hosts: String::new(),
-        },
-    );
+    let mut system = system_names();
     system.hosts =
         std::fs::read(hosts_path()).map(|contents| String::from_utf8_lossy(&contents).into_owned()).unwrap_or_default();
     resolve_on(DNS_PORT, name, servers, system).await
+}
+
+/// How this system completes names, without the hosts file.
+fn system_names() -> SystemNames {
+    read_system_conf().map_or_else(
+        |_| SystemNames::default(),
+        |(config, options)| SystemNames {
+            search: search_domains(&config),
+            ndots: Some(options.ndots),
+            hosts: String::new(),
+        },
+    )
+}
+
+/// The search list of resolv.conf. The domain of this computer's own name only
+/// stands in for a missing one, as in resolv.conf(5).
+fn search_domains(config: &ResolverConfig) -> Vec<Name> {
+    if config.search().is_empty() { config.domain().cloned().into_iter().collect() } else { config.search().to_vec() }
 }
 
 #[cfg(not(windows))]
@@ -271,7 +281,6 @@ fn in_hosts(hosts: &str, name: &Name) -> Vec<IpAddr> {
 /// What the system's configuration says about names.
 #[derive(Default)]
 struct SystemNames {
-    domain: Option<Name>,
     search: Vec<Name>,
     /// Names with at least so many dots are first tried as they are.
     ndots: Option<usize>,
@@ -356,7 +365,7 @@ fn names_to_try(name: &str, system: &SystemNames) -> Result<Vec<Name>, String> {
     }
     let first = as_it_is.is_localhost() || usize::from(as_it_is.num_labels()) > system.ndots.unwrap_or(1);
     let mut names = Vec::new();
-    for domain in system.domain.iter().chain(&system.search) {
+    for domain in &system.search {
         // Without those that get too long.
         if let Ok(completed) = as_it_is.clone().append_domain(domain)
             && !names.contains(&completed)
@@ -506,7 +515,6 @@ pub(super) mod tests {
         })
         .await;
         let search = || SystemNames {
-            domain: None,
             search: ["office.example.", "home.example."].map(|d| Name::from_ascii(d).unwrap()).into(),
             ndots: Some(1),
             hosts: String::new(),
@@ -645,12 +653,7 @@ pub(super) mod tests {
     }
 
     fn corp_search() -> SystemNames {
-        SystemNames {
-            domain: None,
-            search: vec![Name::from_ascii("corp.example.").unwrap()],
-            ndots: Some(1),
-            hosts: String::new(),
-        }
+        SystemNames { search: vec![Name::from_ascii("corp.example.").unwrap()], ndots: Some(1), hosts: String::new() }
     }
 
     /// The name exists with an IPv4 address only; the wildcard of the
@@ -695,9 +698,8 @@ pub(super) mod tests {
     #[test]
     fn names_are_completed_in_the_order_of_resolv_conf() {
         let names = |name: &str, ndots| {
-            let search = ["a.example.", "b.example."].map(|d| Name::from_ascii(d).unwrap()).into();
-            let domain = Some(Name::from_ascii("a.example.").unwrap());
-            let list = SystemNames { domain, search, ndots, hosts: String::new() };
+            let search = ["a.example.", "b.example.", "a.example."].map(|d| Name::from_ascii(d).unwrap()).into();
+            let list = SystemNames { search, ndots, hosts: String::new() };
             names_to_try(name, &list).unwrap().iter().map(Name::to_ascii).collect::<Vec<_>>()
         };
         assert_eq!(names("nas", Some(1)), ["nas.a.example.", "nas.b.example.", "nas."]);
@@ -706,6 +708,15 @@ pub(super) mod tests {
         assert_eq!(names("nas.", Some(1)), ["nas."]);
         assert_eq!(names("localhost", Some(1))[0], "localhost.");
         assert_eq!(names_to_try("nas", &SystemNames::default()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_domain_of_the_host_name_only_replaces_a_missing_search_list() {
+        let domain = || Name::from_ascii("corp.example.").unwrap();
+        let home = Name::from_ascii("home.example.").unwrap();
+        let config = |search| ResolverConfig::from_parts(Some(domain()), search, Vec::new());
+        assert_eq!(search_domains(&config(vec![home.clone()])), [home]);
+        assert_eq!(search_domains(&config(Vec::new())), [domain()]);
     }
 
     /// The first search domain doesn't know the name, and the server says
@@ -727,7 +738,7 @@ pub(super) mod tests {
         })
         .await;
         let search = ["office.example.", "home.example."].map(|d| Name::from_ascii(d).unwrap()).into();
-        let search = SystemNames { domain: None, search, ndots: Some(1), hosts: String::new() };
+        let search = SystemNames { search, ndots: Some(1), hosts: String::new() };
         let started = std::time::Instant::now();
         assert_eq!(resolve_on(port, "nas", &[LO], search).await, Ok(vec!["192.0.2.7".parse().unwrap()]));
         assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
