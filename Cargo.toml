@@ -51,7 +51,7 @@ strip = true        # Automatically strips symbols from the binary
 
 [dependencies]
 eframe = "0.36.2" # GUI framework
-tokio = { version = "1.53.2", features = ["full"] } # Async runtime
+tokio = { version = "1.54", features = ["full"] } # Async runtime
 surge-ping = "0.9.1" # Async ICMP
 # Lists the network interfaces. Without its `gateway` feature, which asks the
 # network for the gateways; those come from src/net/gateway.rs.

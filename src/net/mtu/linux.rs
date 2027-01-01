@@ -275,7 +275,8 @@ impl EchoProbe {
         }
         let _ = set_raw_option(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, 1 << 20);
         let _ = set_raw_option(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, 1 << 20);
-        Ok(Self { fd: AsyncFd::new(socket)?, raw })
+        // SAFETY: the socket is owned by the `AsyncFd`, which closes it last.
+        Ok(Self { fd: unsafe { AsyncFd::register(socket) }?, raw })
     }
 
     async fn ping(&self, target: IpAddr, zone: u32, size: u32, seq: u16, ttl: Option<u8>, wait: Duration) -> io::Result<Echo> {

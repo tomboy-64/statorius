@@ -114,7 +114,8 @@ impl Shared {
         // system may grant less.
         let _ = set_option(&socket, libc::SOL_SOCKET, libc::SO_RCVBUF, 4 << 20);
 
-        let socket = Arc::new(AsyncFd::new(socket)?);
+        // SAFETY: the socket is owned by the `AsyncFd`, which closes it last.
+        let socket = Arc::new(unsafe { AsyncFd::register(socket) }?);
         let waiting = Waiting::default();
         let reader = tokio::spawn(read_answers(socket.clone(), waiting.clone(), for_groups));
         let (group, next_seq) = Default::default();
