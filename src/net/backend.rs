@@ -297,7 +297,8 @@ impl PingBackend for UdpProbeBackend {
             return udp_failure(e, self.port);
         }
 
-        let mut buf = [0u8; 512];
+        // Room for any reply: Windows reports an error if one doesn't fit.
+        let mut buf = vec![0u8; 65_535];
         match timeout(UDP_TIMEOUT, socket.recv(&mut buf)).await {
             Ok(Ok(_n)) => PingResult::Success(start.elapsed()),
             Ok(Err(e)) => udp_failure(e, self.port),
@@ -371,6 +372,18 @@ mod tests {
             if let Ok((_, from)) = srv.recv_from(&mut b).await {
                 let _ = srv.send_to(b"x", from).await;
             }
+        });
+        let r = UdpProbeBackend::new(port, 0).ping_once(LO, 0).await;
+        assert!(matches!(r, PingResult::Success(_)), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_large_udp_reply_is_a_success() {
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = s.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (_, from) = s.recv_from(&mut [0; 10]).await.unwrap();
+            s.send_to(&[0; 1000], from).await.unwrap();
         });
         let r = UdpProbeBackend::new(port, 0).ping_once(LO, 0).await;
         assert!(matches!(r, PingResult::Success(_)), "{r:?}");
