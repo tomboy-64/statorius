@@ -111,7 +111,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 # holds on no system, so they are in Cargo.lock but never compiled.
 [target.'cfg(any())'.dependencies]
 dotenv = "=0.15.0"
-smallvec = "=0.6.13"
+smallvec = "=0.6.14"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
