@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.1
+
+- Windows: short hostnames are completed with the system's search domains, including the ones that come from the router. Before, `nas` was only looked up as `nas`.
+- Linux: if the name of the computer itself contains a domain, that domain no longer comes before the search list of `resolv.conf`. Before, a short name could lead to the wrong host.
+- Windows: a UDP ping that gets a reply of more than 512 bytes is a success instead of an error.
+- A name that isn't found is no longer looked up twice if the search list is only `.`.
+
 ## 0.9.1-rc3
 
 - Release workflow: all Linux jobs, including the tests and lints, run on Ubuntu 24.04 instead of the newest Ubuntu.
