@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.1-pre2
+
+- No intended changes to what the program does. The code of each tab is separate from the others now, and the Ping tab is split into smaller parts.
+- All dependencies are updated, which closes the known security advisories for the old versions.
+- The release workflow also runs Clippy and checks the dependencies for security advisories. Neither holds up a release.
+
 ## 0.9.1-pre1
 
 - New MTU tab: finds the largest packet that reaches a target without being fragmented, and the matching MSS. One scan per click, without administrator rights.
