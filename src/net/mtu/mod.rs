@@ -135,6 +135,15 @@ pub struct LogEntry {
     pub detail: String,
 }
 
+/// Why a search ended without an exact result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doubt {
+    /// Small packets got lost, too.
+    Loss,
+    /// The target no longer answered what it had answered before.
+    NoReplies,
+}
+
 /// One way of measuring: which sizes passed, and which didn't.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Lane {
@@ -148,6 +157,8 @@ pub struct Lane {
     pub trying: Option<u32>,
     /// Why there is no result, or why larger sizes couldn't be tried.
     pub note: Option<String>,
+    /// Why the search was given up, if it was for lack of answers.
+    pub doubt: Option<Doubt>,
     /// The limit is exact: `too_big` is one byte more than `passed`, or there
     /// is nothing larger to try.
     pub complete: bool,
@@ -348,6 +359,28 @@ impl Scan {
     pub fn too_big(&self) -> Option<u32> {
         let passed = self.outward().unwrap_or(0);
         [self.ping.too_big, self.tcp_out.too_big].into_iter().flatten().filter(|size| *size > passed).min()
+    }
+
+    /// The smallest size that the path doesn't carry in at least one direction.
+    pub fn upper(&self) -> Option<u32> {
+        let mtu = self.mtu()?;
+        [self.too_big(), self.tcp_in.too_big].into_iter().flatten().filter(|size| *size > mtu).min()
+    }
+
+    /// Whether the way back is the narrower one.
+    pub fn limited_inward(&self) -> bool {
+        self.inward_limit().is_some_and(|inward| self.outward().is_some_and(|outward| inward < outward))
+    }
+
+    /// Why the result isn't exact, if it is for lack of answers.
+    pub fn doubt(&self) -> Option<Doubt> {
+        if self.exact() {
+            None
+        } else if self.limited_inward() {
+            self.tcp_in.doubt
+        } else {
+            self.tcp_out.doubt.or(self.ping.doubt)
+        }
     }
 
     /// The state in one line.

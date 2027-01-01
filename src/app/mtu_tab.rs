@@ -233,7 +233,7 @@ fn headline(scan: &Scan) -> (String, String, Color32) {
         };
     };
     let mss = format!("MSS {}", mtu.saturating_sub(tcp_headers(scan.ipv6())));
-    let number = match scan.too_big().filter(|too_big| *too_big > mtu + 1) {
+    let number = match scan.upper() {
         _ if scan.exact() => mtu.to_string(),
         Some(too_big) => format!("{mtu} \u{2013} {}", too_big - 1),
         None => format!("{mtu} or more"),

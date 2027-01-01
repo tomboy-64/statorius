@@ -42,8 +42,8 @@ enum Verdict {
     TooBig(Option<u32>),
     /// Only sizes up to this one can be tried, and it passed.
     Limited(u32),
-    /// Loss makes it impossible to say.
-    Unclear,
+    /// It is impossible to say.
+    Unclear(Doubt),
     /// There is no point in trying any size.
     Impossible(String),
 }
@@ -259,8 +259,9 @@ impl Scanner {
 
     /// Whether a small packet passes right now, and if so, whether the first one
     /// did. Waits a little longer each time it doesn't.
-    async fn path_works(&mut self, probe: Probe) -> Option<bool> {
+    async fn path_works(&mut self, probe: Probe) -> Result<bool, Doubt> {
         const ATTEMPTS: u32 = 4;
+        let mut connected = false;
         for attempt in 1..=ATTEMPTS {
             let tries = format!("{attempt}/{ATTEMPTS}");
             let (passed, rtt) = if probe == Probe::Ping {
@@ -268,11 +269,22 @@ impl Scanner {
                     Echo::Reply(rtt) => (true, Some(rtt)),
                     _ => (false, None),
                 }
+            } else if probe == Probe::TcpIn {
+                let request = self.request.clone();
+                self.count(request.len() as u64 + u64::from(tcp_headers(self.ipv6)));
+                match self.prober.receive_segments(self.base, &request, self.segment_wait()).await {
+                    Response::Data { bytes, rtt, .. } if bytes * 10 >= self.response * 9 => (true, Some(rtt)),
+                    _ => (false, None),
+                }
             } else {
                 match self.segment(self.base).await {
                     Segment::Acknowledged { rtt, .. } => (true, Some(rtt)),
                     Segment::Limited(_) => (true, None),
-                    _ => (false, None),
+                    Segment::NoConnection(_) => (false, None),
+                    _ => {
+                        connected = true;
+                        (false, None)
+                    }
                 }
             };
             if probe == Probe::Ping {
@@ -280,22 +292,28 @@ impl Scanner {
             }
             if passed {
                 self.patience = 1;
-                self.log(probe_of_control(probe), Some(self.base), tries, Outcome::Passed, rtt, "the path works");
-                return Some(attempt == 1);
+                self.log(probe, Some(self.base), tries, Outcome::Passed, rtt, "the path works");
+                return Ok(attempt == 1);
             }
             self.patience = (self.patience * 2).min(8);
             let pause = Duration::from_millis(250) * attempt;
             self.log(
-                probe_of_control(probe),
+                probe,
                 Some(self.base),
                 tries,
                 Outcome::Lost,
                 None,
-                format!("loss, not size: pausing {}", ms(pause)),
+                format!("not because of the size: pausing {}", ms(pause)),
             );
             self.prober.pause(pause).await;
         }
-        None
+        let target_is_silent = match probe {
+            Probe::Ping => false,
+            // The target gets the request, but doesn't react to it.
+            Probe::TcpIn => matches!(self.segment(self.base).await, Segment::Acknowledged { .. } | Segment::Limited(_)),
+            _ => !connected,
+        };
+        Err(if target_is_silent { Doubt::NoReplies } else { Doubt::Loss })
     }
 
     // --- One size ---
@@ -319,7 +337,7 @@ impl Scanner {
                     lane.probes.insert(limit, true);
                     lane.passed = lane.passed.max(Some(limit));
                 }
-                Verdict::Unclear | Verdict::Impossible(_) => {}
+                Verdict::Unclear(_) | Verdict::Impossible(_) => {}
             }
         });
         self.pace().await;
@@ -347,9 +365,22 @@ impl Scanner {
             let last = silent >= wanted;
             let detail = if last { silence.clone() } else { join(&silence, &format!("checking {} bytes", self.base)) };
             self.log(probe, Some(size), tries, Outcome::NoReply, None, detail);
-            let Some(at_once) = self.path_works(probe).await else {
-                self.log(probe, Some(size), String::new(), Outcome::Unclear, None, "small packets don't pass either");
-                return Verdict::Unclear;
+            // Packets that pass don't yet mean that the target still replies to
+            // requests. Asking for that takes longer, so it is done once.
+            let control = match probe {
+                Probe::TcpIn if !last => Probe::TcpOut,
+                _ => probe,
+            };
+            let at_once = match self.path_works(control).await {
+                Ok(at_once) => at_once,
+                Err(doubt) => {
+                    let detail = match doubt {
+                        Doubt::Loss => "small packets don't pass either",
+                        Doubt::NoReplies => "the target doesn't answer small packets any more either",
+                    };
+                    self.log(probe, Some(size), String::new(), Outcome::Unclear, None, detail);
+                    return Verdict::Unclear(doubt);
+                }
             };
             if !at_once {
                 // It may have been lost for the same reason as the small one.
@@ -364,7 +395,7 @@ impl Scanner {
             }
         }
         self.log(probe, Some(size), String::new(), Outcome::Unclear, None, "too much loss to tell");
-        Verdict::Unclear
+        Verdict::Unclear(Doubt::Loss)
     }
 
     /// One attempt: a verdict, or what there is to say about the silence.
@@ -492,8 +523,12 @@ impl Scanner {
                     self.lane(probe, |lane| (lane.note, lane.complete) = (Some(note), true));
                     return;
                 }
-                Verdict::Unclear => {
-                    self.lane(probe, |lane| lane.note = Some("too much loss for an exact result".to_owned()));
+                Verdict::Unclear(doubt) => {
+                    let note = match doubt {
+                        Doubt::Loss => "too much loss for an exact result",
+                        Doubt::NoReplies => "the target stopped answering before there was an exact result",
+                    };
+                    self.lane(probe, |lane| (lane.note, lane.doubt) = (Some(note.to_owned()), Some(doubt)));
                     return;
                 }
                 Verdict::Impossible(reason) => {
@@ -617,7 +652,7 @@ impl Scanner {
         self.lane(Probe::TcpOut, |lane| lane.trying = Some(self.base));
         let mut verdict = self.check(Probe::TcpOut, self.base).await;
         // Unless a ping of this size has passed, the path may be narrower.
-        if matches!(verdict, Verdict::TooBig(_) | Verdict::Unclear)
+        if matches!(verdict, Verdict::TooBig(_) | Verdict::Unclear(_))
             && expected.is_none()
             && !self.ipv6
             && self.base > SMALLEST_IPV4
@@ -841,11 +876,6 @@ pub(super) fn host_header(target: &str) -> String {
         Some(address) if address.contains(':') => format!("[{address}]"),
         _ => target.to_owned(),
     }
-}
-
-/// The small probe between two attempts is logged under the same name.
-fn probe_of_control(probe: Probe) -> Probe {
-    if probe == Probe::Ping { Probe::Ping } else { Probe::TcpOut }
 }
 
 /// The size to try next, above `passed` and below `too_big`.

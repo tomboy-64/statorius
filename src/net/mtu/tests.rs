@@ -257,6 +257,7 @@ async fn loss_is_not_taken_for_a_limit() {
         let scan = path.scan(|_| {}).await;
         assert_eq!((scan.mtu(), scan.exact()), (Some(1492), true), "every {loses}th is lost");
         assert_says(&scan, "packet loss, also for small packets");
+        assert_says(&scan, "The limit isn't certain");
         assert!(!scan.changed);
     }
 }
@@ -304,6 +305,80 @@ async fn the_directions_are_told_apart() {
     assert_eq!((scan.outward(), scan.inward_limit(), scan.mtu()), (Some(1500), Some(1400), Some(1400)));
     assert!(scan.exact());
     assert_says(&scan, "The directions differ");
+}
+
+/// After some requests, the target stops replying to them, or nothing gets there
+/// any more.
+struct Outage {
+    path: Path,
+    replies: u32,
+    complete: bool,
+}
+
+#[async_trait]
+impl Prober for Outage {
+    async fn ping(&mut self, size: u32, ttl: Option<u8>, wait: Duration) -> Echo {
+        self.path.ping(size, ttl, wait).await
+    }
+
+    async fn handshake(&mut self, wait: Duration) -> Result<Handshake, NoConnection> {
+        self.path.handshake(wait).await
+    }
+
+    async fn send_segment(&mut self, size: u32, wait: Duration) -> Segment {
+        if self.complete && self.replies == 0 {
+            return Segment::Silence { retransmitted: 2 };
+        }
+        self.path.send_segment(size, wait).await
+    }
+
+    async fn receive_segments(&mut self, size: u32, request: &[u8], wait: Duration) -> Response {
+        if self.replies == 0 {
+            return Response::Data { bytes: 0, largest: 0, allowed: size, rtt: RTT };
+        }
+        self.replies -= 1;
+        self.path.receive_segments(size, request, wait).await
+    }
+
+    async fn pause(&mut self, _: Duration) {}
+}
+
+#[tokio::test]
+async fn an_outage_is_not_taken_for_a_limit() {
+    for (complete, title) in [(false, "The target stopped answering"), (true, "Even small packets got lost")] {
+        let scan = async |inward, replies| {
+            let path = Path { outward: 1500, inward, ..Path::default() };
+            scan_with(Box::new(Outage { path, replies, complete }), 1500, |_| {}).await
+        };
+        let says = |scan: &Scan| {
+            let messages = scan.messages();
+            assert!(messages.iter().any(|m| m.title == title || m.text.contains(title)), "{messages:#?}");
+        };
+        // Right at the start: nothing is known about the way back.
+        let early = scan(1500, 1).await;
+        assert_eq!((early.mtu(), early.exact(), early.tcp_in.too_big), (Some(1500), true, None));
+        says(&early);
+        assert_silent_about(&early, "Black hole");
+
+        // At any time, no wrong limit is claimed.
+        let mut ranges = 0;
+        for replies in 1..30 {
+            let scan = scan(1433, replies).await;
+            let (mtu, exact) = (scan.mtu().unwrap(), scan.exact());
+            assert!(if exact { mtu == 1433 || mtu == 1500 } else { mtu <= 1433 }, "{replies}: {mtu}");
+            if exact {
+                continue;
+            }
+            ranges += 1;
+            assert!(scan.upper().unwrap() > 1433);
+            says(&scan);
+            assert_says(&scan, "The result isn't exact");
+            for title in ["Black hole", "The directions differ", "The MSS doesn't fit", "may carry more"] {
+                assert_silent_about(&scan, title);
+            }
+        }
+        assert!(ranges > 2);
+    }
 }
 
 #[tokio::test]

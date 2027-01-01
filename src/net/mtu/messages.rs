@@ -1,6 +1,6 @@
 //! What the result of a scan means, and what to do about it.
 
-use super::{BASE_SIZE, Scan, tcp_headers};
+use super::{BASE_SIZE, Doubt, Scan, tcp_headers};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -45,6 +45,10 @@ fn usual_reason(mtu: u32) -> Option<&'static str> {
     })
 }
 
+fn percent(share: f64) -> f64 {
+    (share * 100.0).round().max(1.0)
+}
+
 pub fn explain(scan: &Scan) -> Vec<Message> {
     use Severity::*;
     let mut messages = scan.problems.clone();
@@ -60,7 +64,7 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
         let size = scan.base;
         add(Message::new(
             if small.loss() >= 0.05 { Bad } else { Warn },
-            format!("{} % packet loss, also for small packets", (small.loss() * 100.0).round().max(1.0)),
+            format!("{} % packet loss, also for small packets", percent(small.loss())),
             format!(
                 "{} of {} pings of {size} bytes got no reply. That isn't an MTU problem. Each size is tried more often because of it.",
                 small.lost, small.sent
@@ -80,6 +84,7 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
     }
 
     let too_big = scan.too_big();
+    let doubt = scan.doubt();
     match (scan.mtu(), &scan.icmp.received) {
         // Silence, and no router said why.
         (Some(_), None) if scan.icmp.silent && !finished => add(Message::new(
@@ -90,7 +95,7 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
                 scan.base
             ),
         )),
-        (Some(mtu), None) if scan.icmp.silent => {
+        (Some(mtu), None) if scan.icmp.silent && doubt.is_none() => {
             let fits = mtu.saturating_sub(headers);
             let avoided = scan.mss.is_some_and(|(mss, or_more)| mss <= fits && !or_more);
             let effect = if avoided {
@@ -104,6 +109,16 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
             };
             let text = format!("Larger packets disappear, and no message about it arrives. {effect}");
             add(Message::new(Warn, format!("Black hole above {mtu} bytes"), text).about_mtu());
+            if small.loss() > 0.0 {
+                add(Message::new(
+                    Info,
+                    "The limit isn't certain",
+                    format!(
+                        "Larger packets got no answer, but this path also loses small ones ({} %). The limit is probably right; a second scan would confirm it.",
+                        percent(small.loss())
+                    ),
+                ));
+            }
         }
         (Some(_), Some((Some(stated), from))) if finished => {
             let measured = scan.outward().unwrap_or_default();
@@ -129,6 +144,7 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
     if finished {
         if let (Some(inward), Some(outward)) = (scan.inward_limit(), scan.outward())
             && inward != outward
+            && doubt.is_none()
         {
             add(Message::new(
                 Warn,
@@ -161,7 +177,7 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
         }
         if let (Some((mss, or_more)), Some(mtu)) = (scan.mss, scan.mtu()) {
             let fits = mtu.saturating_sub(headers);
-            if mss > fits && scan.icmp.received.is_none() && scan.icmp.silent {
+            if mss > fits && scan.icmp.received.is_none() && scan.icmp.silent && doubt.is_none() {
                 add(Message::new(
                     Warn,
                     "The MSS doesn't fit the path",
@@ -233,17 +249,18 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
     }
     if finished && scan.mtu().is_some() && !scan.exact() {
         let mtu = scan.mtu().unwrap_or_default();
-        let message = match scan.too_big().filter(|size| *size > mtu) {
-            Some(too_big) => Message::new(
-                Warn,
-                "The result isn't exact",
-                format!(
-                    "The limit is between {mtu} and {} bytes. Scan again when the network is less busy.",
-                    too_big - 1
-                ),
-            )
-            .about_mtu(),
-            None => {
+        let sizes = match scan.upper() {
+            Some(too_big) => format!("The limit is between {mtu} and {} bytes.", too_big - 1),
+            None => format!("{mtu} bytes pass, and larger packets got no answer."),
+        };
+        let inexact = |why: &str| Message::new(Warn, "The result isn't exact", format!("{sizes} {why}")).about_mtu();
+        let message = match (doubt, scan.upper()) {
+            (Some(Doubt::Loss), _) => inexact(
+                "Even small packets got lost during this step, so this may be packet loss and not a limit. Scan again when the network is less busy.",
+            ),
+            (Some(Doubt::NoReplies), _) => inexact("The target stopped answering before that was clear."),
+            (None, Some(_)) => inexact("Scan again when the network is less busy."),
+            (None, None) => {
                 let chosen = scan.request.largest.filter(|size| mtu >= *size);
                 let why = chosen
                     .map(|size| format!("no more than {size} bytes were to be tried"))
@@ -259,6 +276,29 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
         add(message);
     }
     let usual_base = scan.largest.map_or(BASE_SIZE, |largest| largest.min(BASE_SIZE));
+    if finished {
+        let way_back = if scan.tcp_in.too_big.is_some() { "measured exactly" } else { "measured" };
+        let lanes = [&scan.ping, &scan.tcp_out, &scan.tcp_in];
+        if scan.tcp_in.doubt == Some(Doubt::Loss) && !(scan.limited_inward() && doubt.is_some()) {
+            add(Message::new(
+                Warn,
+                "The way back isn't clear",
+                format!(
+                    "Even small packets got lost while it was tested, so it couldn't be {way_back}. Scan again when the network is less busy."
+                ),
+            ));
+        }
+        if lanes.iter().any(|lane| lane.doubt == Some(Doubt::NoReplies)) {
+            let missing = if scan.tcp_out.doubt.is_some() { "TCP" } else { "the way back" };
+            add(Message::new(
+                Warn,
+                "The target stopped answering",
+                format!(
+                    "It no longer answered requests, not even small ones. It may limit connections, so {missing} couldn't be {way_back}. Wait a few minutes or try another port."
+                ),
+            ));
+        }
+    }
     let pings = scan.baseline.answered() > 0;
     if scan.base < usual_base && (pings || scan.tcp_out.passed.is_some()) {
         add(Message::new(
