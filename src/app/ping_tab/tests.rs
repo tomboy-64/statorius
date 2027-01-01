@@ -839,3 +839,43 @@ fn the_mouse_wheel_scrolls_the_list_wherever_it_points_below_the_form() {
     screen.scroll_down_at(1500.0, 900.0);
     assert!(!first_row(&screen), "not scrolled");
 }
+
+#[test]
+fn all_pingers_are_stopped_resumed_and_deleted_at_once() {
+    let mut screen = Screen::new(test_app());
+    assert!(["Stop all", "Resume all", "Delete all"].iter().all(|button| !screen.enabled(button)));
+    let state = screen.app.ping.state.clone();
+    let methods = [PingMethod::Tcp { port: 1 }, PingMethod::Tcp { port: 2 }, PingMethod::Tcp { port: 3 }];
+    for method in &methods {
+        state.ensure_target(ip("192.0.2.1"), 0, method.clone(), Some(7), None);
+    }
+    let keys = methods.map(|method| method.key(ip("192.0.2.1"), 0));
+    state.set_running(&keys[2], false);
+    screen.draw();
+
+    let sent = |screen: &mut Screen| {
+        std::iter::from_fn(|| screen.pings.try_recv().ok())
+            .map(|command| match command {
+                WorkerCommand::Start(r) => {
+                    assert_eq!(r.count, Some(7));
+                    format!("start {}", r.method.label())
+                }
+                WorkerCommand::Stop(key) => format!("stop {}", key.port),
+                WorkerCommand::Delete(key) => format!("delete {}", key.port),
+            })
+            .collect::<Vec<_>>()
+    };
+    screen.click("Stop all");
+    assert_eq!(sent(&mut screen), ["stop 1", "stop 2"]);
+    screen.click("Resume all");
+    assert_eq!(sent(&mut screen), ["start TCP/3"]);
+
+    screen.click("Delete all");
+    assert!(screen.shows("Delete all 3 with their results?"));
+    screen.click("Cancel");
+    assert!(sent(&mut screen).is_empty());
+    screen.click("Delete all");
+    screen.click("Yes, delete");
+    assert_eq!(sent(&mut screen), ["delete 1", "delete 2", "delete 3"]);
+    assert!(screen.enabled("Delete all"));
+}

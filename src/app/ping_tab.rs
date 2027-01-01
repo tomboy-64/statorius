@@ -20,7 +20,7 @@ mod tests;
 
 use form::{PingForm, Submission};
 pub(super) use table::history_button;
-use table::{render_history_windows, render_table};
+use table::{render_buttons_for_all, render_history_windows, render_table};
 use target_list::TargetLists;
 
 /// A hostname from the target box that is being looked up, with the method and
@@ -50,6 +50,8 @@ pub(super) struct PingTab {
     failed_lookup: Option<(String, String)>,
     /// HTTP and DNS pingers whose history window is open.
     history_open: BTreeSet<PingKey>,
+    /// "Delete all" was pressed and waits to be confirmed.
+    confirm_delete: bool,
 
     lists: TargetLists,
 
@@ -71,6 +73,7 @@ impl PingTab {
             lookup_errors: Vec::new(),
             failed_lookup: None,
             history_open: BTreeSet::new(),
+            confirm_delete: false,
             lists: TargetLists::new(),
             tx,
             state,
@@ -220,12 +223,14 @@ impl PingTab {
         self.lists.ui(ui, &self.state);
 
         ui.separator();
-        ui.label("Targets:");
-        ui.add_space(4.0);
-
         // Read the worker's shared state directly - this IS the update
         // mechanism, there is no separate results channel.
         let entries = self.state.snapshot();
+        ui.horizontal(|ui| {
+            ui.label("Targets:");
+            render_buttons_for_all(ui, &entries, &self.tx, &mut self.confirm_delete);
+        });
+        ui.add_space(4.0);
         render_table(ui, &entries, &self.tx, &mut self.history_open);
         render_history_windows(ui.ctx(), &entries, &mut self.history_open);
         self.lists.ui_errors(ui.ctx());

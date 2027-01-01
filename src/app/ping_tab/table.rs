@@ -6,10 +6,59 @@ use eframe::egui;
 use tokio::sync::mpsc;
 
 use crate::app::widgets::{
-    render_cert_status, render_dns_history, render_dns_result, render_http_history, render_last_code_indicator,
+    AMBER, render_cert_status, render_dns_history, render_dns_result, render_http_history, render_last_code_indicator,
     render_last_indicator, render_ping_average_indicator, render_since_indicator,
 };
 use crate::state::{HISTORY_LEN, PingEntry, PingKey, PingMethod, PingRequest, WorkerCommand};
+
+fn resume(entry: &PingEntry) -> WorkerCommand {
+    WorkerCommand::Start(PingRequest {
+        target: entry.target,
+        scope: entry.scope,
+        method: entry.method.clone(),
+        count: entry.count,
+        label: entry.label.clone(),
+    })
+}
+
+/// The buttons for all pingers at once. Deleting them takes a second click, as
+/// it can't be undone; `confirm` says whether that is being waited for.
+pub(super) fn render_buttons_for_all(
+    ui: &mut egui::Ui,
+    entries: &[PingEntry],
+    tx: &mpsc::UnboundedSender<WorkerCommand>,
+    confirm: &mut bool,
+) {
+    *confirm &= !entries.is_empty();
+    if *confirm {
+        ui.colored_label(AMBER, format!("Delete all {} with their results?", entries.len()));
+        // First, as it is where a double click on "Delete all" ends up.
+        if ui.button("Cancel").clicked() {
+            *confirm = false;
+        }
+        if ui.button("Yes, delete").clicked() {
+            for entry in entries {
+                let _ = tx.send(WorkerCommand::Delete(entry.key.clone()));
+            }
+            *confirm = false;
+        }
+        return;
+    }
+    let running = entries.iter().filter(|entry| entry.running).count();
+    if ui.add_enabled(running > 0, egui::Button::new("Stop all")).clicked() {
+        for entry in entries.iter().filter(|entry| entry.running) {
+            let _ = tx.send(WorkerCommand::Stop(entry.key.clone()));
+        }
+    }
+    if ui.add_enabled(running < entries.len(), egui::Button::new("Resume all")).clicked() {
+        for entry in entries.iter().filter(|entry| !entry.running) {
+            let _ = tx.send(resume(entry));
+        }
+    }
+    if ui.add_enabled(!entries.is_empty(), egui::Button::new("Delete all")).clicked() {
+        *confirm = true;
+    }
+}
 
 /// One row per pinger.
 pub(super) fn render_table(
@@ -112,14 +161,7 @@ fn render_controls(
             if entry.running {
                 let _ = tx.send(WorkerCommand::Stop(entry.key.clone()));
             } else {
-                let request = PingRequest {
-                    target: entry.target,
-                    scope: entry.scope,
-                    method: entry.method.clone(),
-                    count: entry.count,
-                    label: entry.label.clone(),
-                };
-                let _ = tx.send(WorkerCommand::Start(request));
+                let _ = tx.send(resume(entry));
             }
         }
 
