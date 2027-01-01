@@ -327,11 +327,14 @@ impl Scan {
     }
 
     /// Whether `mtu` is the limit, and not just the largest size that could be
-    /// tried.
+    /// tried: one byte more is too big, or a router said so.
     pub fn exact(&self) -> bool {
         let Some(mtu) = self.mtu() else { return false };
         let next = [self.too_big(), self.tcp_in.too_big].into_iter().flatten().any(|too_big| too_big == mtu + 1);
-        next || self.interface_limit().is_some_and(|limit| mtu >= limit)
+        // Then the system refuses to send anything larger with TCP, so that the
+        // next size can't be tried.
+        let reported = self.too_big().is_some() && self.icmp.received.is_some_and(|(stated, _)| stated == Some(mtu));
+        next || reported || self.interface_limit().is_some_and(|limit| mtu >= limit)
     }
 
     /// The largest packet the interface can send. A loopback interface has a

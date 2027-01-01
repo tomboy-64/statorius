@@ -62,37 +62,35 @@ impl Path {
     }
 
     async fn scan(self, change: impl FnOnce(&mut ScanRequest)) -> Scan {
-        let mut request = ScanRequest {
-            target: "192.0.2.99".to_owned(),
-            family: Family::Any,
-            port: Some(443),
-            ping: true,
-            find_hop: true,
-            largest: None,
-            dns_servers: Vec::new(),
-        };
-        change(&mut request);
-        let largest = request.largest.unwrap_or(self.interface);
-        let mut scan = Scan::new(request);
-        scan.address = Some((ip(99), 0));
-        scan.interface = Some(("eth0".to_owned(), self.interface));
-        scan.largest = Some(largest);
-        let state = MtuState::default();
-        state.set(scan);
-        scanner::Scanner::new(Box::new(self), state.clone(), largest).run().await;
-        let scan = state.snapshot().unwrap();
-        for entry in &scan.log {
-            println!(
-                "{} {:?} {} {} {}",
-                entry.probe.label(),
-                entry.size,
-                entry.tries,
-                entry.outcome.label(),
-                entry.detail
-            );
-        }
-        scan
+        let interface = self.interface;
+        scan_with(Box::new(self), interface, change).await
     }
+}
+
+async fn scan_with(prober: Box<dyn Prober>, interface: u32, change: impl FnOnce(&mut ScanRequest)) -> Scan {
+    let mut request = ScanRequest {
+        target: "192.0.2.99".to_owned(),
+        family: Family::Any,
+        port: Some(443),
+        ping: true,
+        find_hop: true,
+        largest: None,
+        dns_servers: Vec::new(),
+    };
+    change(&mut request);
+    let largest = request.largest.unwrap_or(interface);
+    let mut scan = Scan::new(request);
+    scan.address = Some((ip(99), 0));
+    scan.interface = Some(("eth0".to_owned(), interface));
+    scan.largest = Some(largest);
+    let state = MtuState::default();
+    state.set(scan);
+    scanner::Scanner::new(prober, state.clone(), largest).run().await;
+    let scan = state.snapshot().unwrap();
+    for entry in &scan.log {
+        println!("{} {:?} {} {} {}", entry.probe.label(), entry.size, entry.tries, entry.outcome.label(), entry.detail);
+    }
+    scan
 }
 
 #[async_trait]
@@ -188,6 +186,54 @@ async fn a_router_that_reports_the_limit_saves_most_of_the_search() {
     assert_eq!(scan.mtu(), Some(1420));
     assert_silent_about(&scan, "Black hole");
     assert_eq!(scan.tcp_out.note.as_deref(), Some("not measured: TCP is off or has no port"));
+}
+
+/// As Linux does it: once a router has reported its MTU, TCP sends nothing
+/// larger.
+struct Reported {
+    limits: Vec<u32>,
+    learned: u32,
+}
+
+#[async_trait]
+impl Prober for Reported {
+    async fn ping(&mut self, _: u32, _: Option<u8>, _: Duration) -> Echo {
+        Echo::Silence
+    }
+
+    async fn handshake(&mut self, _: Duration) -> Result<Handshake, NoConnection> {
+        Ok(Handshake { mss: self.learned - 40, rtt: RTT })
+    }
+
+    async fn send_segment(&mut self, size: u32, _: Duration) -> Segment {
+        let sent = size.min(self.learned);
+        match self.limits.iter().find(|limit| sent > **limit) {
+            Some(limit) => {
+                self.learned = *limit;
+                Segment::TooBig { mtu: *limit }
+            }
+            None if sent < size => Segment::Limited(sent),
+            None => Segment::Acknowledged { rtt: RTT, retransmitted: 0 },
+        }
+    }
+
+    async fn receive_segments(&mut self, _: u32, _: &[u8], _: Duration) -> Response {
+        Response::Unsupported
+    }
+
+    async fn pause(&mut self, _: Duration) {}
+}
+
+async fn scan_with_reports(limits: &[u32]) -> Scan {
+    let prober = Reported { limits: limits.to_vec(), learned: 1500 };
+    scan_with(Box::new(prober), 1500, |request| request.ping = false).await
+}
+
+#[tokio::test]
+async fn a_reported_limit_is_exact_with_tcp_alone() {
+    let scan = scan_with_reports(&[1450]).await;
+    assert_eq!((scan.mtu(), scan.exact()), (Some(1450), true));
+    assert_eq!(titles(&scan), ["1450 is a common MTU"]);
 }
 
 #[tokio::test]
