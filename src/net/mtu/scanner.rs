@@ -404,7 +404,14 @@ impl Scanner {
                         None,
                         format!("this computer learned a path MTU of {mtu}"),
                     );
-                    self.state.update(|scan| scan.icmp.received = scan.icmp.received.or(Some((Some(mtu), None))));
+                    self.state.update(|scan| {
+                        // A second link may be narrower still. The system doesn't
+                        // tell which router said so.
+                        let known = &mut scan.icmp.received;
+                        if known.is_none_or(|(stated, _)| stated.is_some_and(|stated| stated > mtu)) {
+                            *known = Some((Some(mtu), None));
+                        }
+                    });
                     Ok(Verdict::TooBig(Some(mtu)))
                 }
                 Segment::Limited(limit) => limited(self, limit, "larger segments aren't possible on this connection"),

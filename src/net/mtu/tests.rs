@@ -237,6 +237,13 @@ async fn a_reported_limit_is_exact_with_tcp_alone() {
 }
 
 #[tokio::test]
+async fn the_narrowest_of_several_reports_counts() {
+    let scan = scan_with_reports(&[1450, 1400]).await;
+    assert_eq!((scan.mtu(), scan.exact(), scan.icmp.received), (Some(1400), true, Some((Some(1400), None))));
+    assert_silent_about(&scan, "A router states");
+}
+
+#[tokio::test]
 async fn a_wrong_report_is_not_believed() {
     let scan = Path { reports: Some(1492), ..Path::default() }.scan(|_| {}).await;
     assert_eq!((scan.mtu(), scan.exact()), (Some(1420), true));
