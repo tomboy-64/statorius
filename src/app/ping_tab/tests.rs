@@ -238,15 +238,19 @@ fn a_loaded_list_resolves_names_and_reports_bad_lines() {
 #[test]
 fn a_loaded_list_can_have_ranges() {
     let file = ListFile::new("ranges.ips");
-    std::fs::write(&file.path, "192.0.2.2\n192.0.2.0/30\n10.0.0.0/x\n2001:db8::/64\n10.0.0.0/23\n10.9.0.0/29\n")
-        .unwrap();
+    std::fs::write(
+        &file.path,
+        "192.0.2.2\n192.0.2.0/30\n10.0.0.0/x\n2001:db8::/64\n10.0.0.0/23\n10.9.0.0/29\n10.9.0.1\n",
+    )
+    .unwrap();
     let mut t = test_app();
     t.app.ping.lists.load(&file.name);
     t.app.ping.poll(&[]);
     let started = started(&mut t);
     assert_eq!(started[..2], ["192.0.2.2 ICMP", "192.0.2.1 ICMP"]);
-    // The /23 and the /30 have exactly 512 addresses, so the /29 is too much.
-    assert_eq!(started.len(), 2 + 510);
+    // The /23 and the /30 have exactly 512 addresses, so the /29 is too much. A
+    // single address isn't.
+    assert_eq!(started.len(), 2 + 510 + 1);
     let errors = t.app.ping.lists.errors.unwrap();
     assert_eq!(errors.len(), 3, "{errors:?}");
     assert_eq!(errors[0], "'10.0.0.0/x': invalid prefix length");

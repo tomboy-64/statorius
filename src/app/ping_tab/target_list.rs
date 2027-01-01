@@ -132,9 +132,11 @@ impl TargetLists {
                 continue;
             }
             match expand_target_part(line) {
-                Some(Ok(addresses)) if addresses.len() as u64 > MAX_SWEEP_HOSTS - swept => errors.push(format!(
-                    "{line}: too many addresses, the ranges of a list can have {MAX_SWEEP_HOSTS} together"
-                )),
+                Some(Ok(addresses)) if addresses.len() > 1 && addresses.len() as u64 > MAX_SWEEP_HOSTS - swept => {
+                    errors.push(format!(
+                        "{line}: too many addresses, the ranges of a list can have {MAX_SWEEP_HOSTS} together"
+                    ))
+                }
                 Some(Ok(addresses)) => {
                     if addresses.len() > 1 {
                         swept += addresses.len() as u64;

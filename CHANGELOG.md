@@ -7,6 +7,7 @@
 - MTU tab: with TCP alone, a limit that a router reports is exact instead of a range, and paths below 1280 bytes are measured, too. If several routers report a limit, the narrowest counts.
 - MTU tab: with a "Largest size" below 1280 bytes, the scale and the messages use that size.
 - MTU tab: the HTTP request to an IPv6 address has a valid `Host` header.
+- Ping tab: single addresses in an `.ips` list are accepted also if its ranges already have 512 addresses together.
 
 ## 0.9.1-rc1
 
