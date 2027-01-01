@@ -9,7 +9,7 @@
 //!
 //! Only the small API surface the app uses is provided, shaped like the
 //! `pcap` crate's (`Device`, `Capture<Inactive/Active>`,
-//! `Error::{PcapError, TimeoutExpired, LoadError}`).
+//! `Error::{Failed, TimeoutExpired, NotLoaded}`).
 //!
 //! The Npcap *driver* cannot be embedded; on Windows it has to be
 //! installed for L2 features to work.
@@ -27,19 +27,19 @@ use std::time::Duration;
 #[derive(Debug)]
 pub enum Error {
     /// libpcap reported an error (message from `pcap_geterr`/`errbuf`).
-    PcapError(String),
+    Failed(String),
     /// A read timed out without a packet - not a failure, just "try again".
     TimeoutExpired,
     /// The pcap library itself couldn't be loaded (not installed).
-    LoadError(String),
+    NotLoaded(String),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::PcapError(m) => write!(f, "{m}"),
+            Error::Failed(m) => write!(f, "{m}"),
             Error::TimeoutExpired => write!(f, "timeout expired"),
-            Error::LoadError(m) => write!(f, "{m}"),
+            Error::NotLoaded(m) => write!(f, "{m}"),
         }
     }
 }
@@ -229,7 +229,7 @@ fn api() -> Result<&'static Api, Error> {
     static API: OnceLock<Result<Api, String>> = OnceLock::new();
     API.get_or_init(load_api)
         .as_ref()
-        .map_err(|e| Error::LoadError(e.clone()))
+        .map_err(|e| Error::NotLoaded(e.clone()))
 }
 
 /// Whether the library can be loaded at all. Opens no device.
@@ -310,14 +310,14 @@ unsafe fn sockaddr_to_ip(sa: *const c_void) -> Option<IpAddr> {
 
 impl Device {
     /// All capture devices libpcap/Npcap knows about. Loads the library on
-    /// first call; `Error::LoadError` if it isn't installed.
+    /// first call; `Error::NotLoaded` if it isn't installed.
     pub fn list() -> Result<Vec<Device>, Error> {
         let api = api()?;
         let mut errbuf = [0 as c_char; ERRBUF_SIZE];
         let mut head: *mut PcapIf = ptr::null_mut();
         let rc = unsafe { (api.findalldevs)(&mut head, errbuf.as_mut_ptr()) };
         if rc != 0 {
-            return Err(Error::PcapError(errbuf_to_string(&errbuf)));
+            return Err(Error::Failed(errbuf_to_string(&errbuf)));
         }
 
         let mut out = Vec::new();
@@ -422,21 +422,21 @@ impl Capture<Inactive> {
     pub fn open(self) -> Result<Capture<Active>, Error> {
         let api = api()?;
         let cname = CString::new(self.name.as_str())
-            .map_err(|_| Error::PcapError("device name contains a NUL byte".to_owned()))?;
+            .map_err(|_| Error::Failed("device name contains a NUL byte".to_owned()))?;
         let mut errbuf = [0 as c_char; ERRBUF_SIZE];
         let h = unsafe { (api.create)(cname.as_ptr(), errbuf.as_mut_ptr()) };
         if h.is_null() {
-            return Err(Error::PcapError(errbuf_to_string(&errbuf)));
+            return Err(Error::Failed(errbuf_to_string(&errbuf)));
         }
 
         unsafe {
             (api.set_snaplen)(h, self.snaplen);
             (api.set_promisc)(h, self.promisc as c_int);
             (api.set_timeout)(h, self.timeout_ms);
-            if self.immediate {
-                if let Some(f) = api.set_immediate_mode {
-                    f(h, 1);
-                }
+            if self.immediate
+                && let Some(f) = api.set_immediate_mode
+            {
+                f(h, 1);
             }
         }
 
@@ -447,7 +447,7 @@ impl Capture<Inactive> {
             let detail = unsafe { cstr_to_string((api.geterr)(h)) }.filter(|s| !s.is_empty());
             let status = unsafe { cstr_to_string((api.statustostr)(rc)) }.unwrap_or_default();
             unsafe { (api.close)(h) };
-            return Err(Error::PcapError(match detail {
+            return Err(Error::Failed(match detail {
                 Some(d) if !status.is_empty() => format!("{status}: {d}"),
                 Some(d) => d,
                 None => status,
@@ -457,7 +457,7 @@ impl Capture<Inactive> {
         #[cfg(target_os = "linux")]
         if unsafe { (api.setnonblock)(h, 1, errbuf.as_mut_ptr()) } != 0 {
             unsafe { (api.close)(h) };
-            return Err(Error::PcapError(errbuf_to_string(&errbuf)));
+            return Err(Error::Failed(errbuf_to_string(&errbuf)));
         }
         // rc > 0 is a warning (e.g. promiscuous mode not supported); the
         // handle is usable, same as the `pcap` crate treats it.
@@ -518,7 +518,7 @@ impl Capture<Active> {
             _ => {
                 let reason = if rc == -2 { "end of capture".to_owned() } else { self.last_error() };
                 std::thread::sleep(Duration::from_millis(self.timeout_ms.max(0) as u64));
-                Err(Error::PcapError(reason))
+                Err(Error::Failed(reason))
             }
         }
     }
@@ -548,7 +548,7 @@ impl Capture<Active> {
         if rc == 0 {
             Ok(())
         } else {
-            Err(Error::PcapError(self.last_error()))
+            Err(Error::Failed(self.last_error()))
         }
     }
 
@@ -556,7 +556,7 @@ impl Capture<Active> {
     pub fn filter(&mut self, program: &str, optimize: bool) -> Result<(), Error> {
         let api = api()?;
         let c = CString::new(program)
-            .map_err(|_| Error::PcapError("filter contains a NUL byte".to_owned()))?;
+            .map_err(|_| Error::Failed("filter contains a NUL byte".to_owned()))?;
         let mut prog = BpfProgram {
             bf_len: 0,
             bf_insns: ptr::null_mut(),
@@ -564,13 +564,13 @@ impl Capture<Active> {
         // 0xffffffff = PCAP_NETMASK_UNKNOWN
         let rc = unsafe { (api.compile)(self.handle, &mut prog, c.as_ptr(), optimize as c_int, 0xffff_ffff) };
         if rc != 0 {
-            return Err(Error::PcapError(self.last_error()));
+            return Err(Error::Failed(self.last_error()));
         }
         let rc = unsafe { (api.setfilter)(self.handle, &mut prog) };
         let result = if rc == 0 {
             Ok(())
         } else {
-            Err(Error::PcapError(self.last_error()))
+            Err(Error::Failed(self.last_error()))
         };
         unsafe { (api.freecode)(&mut prog) };
         result
@@ -610,7 +610,7 @@ mod tests {
                 assert!(devs.iter().any(|d| d.flags.is_loopback()), "{devs:?}");
             }
             // Library not installed on the test machine: must be the clean error.
-            Err(e) => assert!(matches!(e, Error::LoadError(_)), "{e}"),
+            Err(e) => assert!(matches!(e, Error::NotLoaded(_)), "{e}"),
         }
     }
 

@@ -229,11 +229,11 @@ impl L2PingTab {
             self.error = Some(e);
             return;
         }
-        if let Some(v) = vlan {
-            if !self.known_vlans.contains(&v) {
-                self.known_vlans.push(v);
-                self.known_vlans.sort_unstable();
-            }
+        if let Some(v) = vlan
+            && !self.known_vlans.contains(&v)
+        {
+            self.known_vlans.push(v);
+            self.known_vlans.sort_unstable();
         }
 
         self.error = None;

@@ -200,10 +200,10 @@ impl Recorder {
         &self,
         result: Result<HandshakeSignatureValid, rustls::Error>,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        if let Err(rustls::Error::InvalidCertificate(CertificateError::BadSignature)) = result {
-            if let Some(presented) = self.presented.lock().unwrap().as_mut() {
-                presented.key_not_proven = true;
-            }
+        if let Err(rustls::Error::InvalidCertificate(CertificateError::BadSignature)) = result
+            && let Some(presented) = self.presented.lock().unwrap().as_mut()
+        {
+            presented.key_not_proven = true;
         }
         Ok(HandshakeSignatureValid::assertion())
     }

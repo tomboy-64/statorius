@@ -18,7 +18,6 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
-use super::dhcp::DhcpMessageWire;
 use super::dhcp_sniffer;
 use super::l2_engine::{self, Change, L2Job};
 use super::l2_frame::{self, InterfaceContext};
@@ -130,7 +129,7 @@ fn opened(ctx: &InterfaceContext) -> String {
 /// is another one. Starts another sniffer on each interface the engine moves to,
 /// as the one before may be deaf. Ends with the helper.
 async fn sniff(
-    mut dhcp_rx: mpsc::UnboundedReceiver<Result<DhcpMessageWire, String>>,
+    mut dhcp_rx: dhcp_sniffer::Captured,
     mut changes: mpsc::UnboundedReceiver<Change>,
     news: mpsc::UnboundedSender<L2Message>,
 ) {

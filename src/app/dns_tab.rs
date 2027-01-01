@@ -126,8 +126,8 @@ impl DnsTab {
     /// Two things live on this tab: the server list (which OS-configured
     /// and manually-added DNS servers are known and checked - checking one
     /// makes it eligible both for the Ping tab's hostname resolution and
-    /// as a target for the Query panel below), and the Query panel itself
-    /// - an actual dig-like query/`+trace` sent to those servers, with the
+    /// as a target for the Query panel below), and the Query panel itself,
+    /// an actual dig-like query/`+trace` sent to those servers, with the
     /// raw response shown back. See `ui_query_panel` for the latter.
     pub(super) fn ui(&mut self, ui: &mut egui::Ui) {
         let servers = self.combined_servers();

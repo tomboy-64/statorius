@@ -488,7 +488,7 @@ fn ns_target(record: &Record) -> Option<Name> {
 /// section (e.g. an OPT pseudo-record, or glue for an NS name that isn't
 /// part of this delegation).
 fn glue_address(record: &Record, ns_names: &[Name]) -> Option<Candidate> {
-    if !ns_names.iter().any(|n| *n == record.name) {
+    if !ns_names.contains(&record.name) {
         return None;
     }
     Some((record_address(record)?, Some(record.name.to_string())))
@@ -511,10 +511,10 @@ pub(super) fn parse_query_name(input: &str, record_type: RecordType) -> Result<N
     if trimmed.is_empty() {
         return Err("Enter a name to query".to_owned());
     }
-    if record_type == RecordType::PTR {
-        if let Ok(ip) = trimmed.parse::<IpAddr>() {
-            return Ok(Name::from(ip));
-        }
+    if record_type == RecordType::PTR
+        && let Ok(ip) = trimmed.parse::<IpAddr>()
+    {
+        return Ok(Name::from(ip));
     }
     // Only for those: IDNA refuses some ASCII names that DNS allows.
     let name = if trimmed.is_ascii() { Name::from_ascii(trimmed) } else { Name::from_utf8(trimmed) };

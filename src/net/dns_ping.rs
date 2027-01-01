@@ -290,12 +290,12 @@ impl DnsBackend {
         let Ok(Some(data)) = timeout(TCP_RETRY_TIMEOUT, fetch).await else {
             return;
         };
-        if let Some(mut full) = parse_reply(&data, id, self.query.record_type, reply.rtt) {
-            if let Some(details) = &mut full.details {
-                details.retried_over_tcp = true;
-                full.copies = reply.copies;
-                *reply = full;
-            }
+        if let Some(mut full) = parse_reply(&data, id, self.query.record_type, reply.rtt)
+            && let Some(details) = &mut full.details
+        {
+            details.retried_over_tcp = true;
+            full.copies = reply.copies;
+            *reply = full;
         }
     }
 

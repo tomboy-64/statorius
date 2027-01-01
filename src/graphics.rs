@@ -201,7 +201,7 @@ fn select_adapter(
 ) -> Result<wgpu::Adapter, String> {
     let selected = adapters
         .iter()
-        .filter(|a| surface.map_or(true, |s| a.is_surface_supported(s)))
+        .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
         .min_by_key(|a| {
             let info = a.get_info();
             adapter_rank(choice, info.backend, info.device_type)
@@ -321,11 +321,11 @@ fn fallback_order(choice: BackendChoice) -> Vec<GpuApi> {
         BackendChoice::OpenGl => Some(GpuApi::OpenGl),
         BackendChoice::Dx12 => Some(GpuApi::Dx12),
     };
-    if let Some(w) = wanted {
-        if let Some(pos) = order.iter().position(|&a| a == w) {
-            order.remove(pos);
-            order.insert(0, w);
-        }
+    if let Some(w) = wanted
+        && let Some(pos) = order.iter().position(|&a| a == w)
+    {
+        order.remove(pos);
+        order.insert(0, w);
     }
     order
 }
@@ -365,10 +365,10 @@ fn plan(
         return None;
     }
     let mut failed = marker.map(parse_failed).unwrap_or_default();
-    if marker.is_some() {
-        if let Some(current) = env_backend.and_then(GpuApi::from_env_value) {
-            failed.push(current);
-        }
+    if marker.is_some()
+        && let Some(current) = env_backend.and_then(GpuApi::from_env_value)
+    {
+        failed.push(current);
     }
     match last_selected {
         Some(selected) => failed.push(selected),
@@ -726,19 +726,18 @@ impl GraphicsPanel {
                             backend_label(info.active.backend),
                         ),
                     );
-                } else if self.env_override.is_none() {
-                    if let Some(wanted) = self.choice_at_start.wanted_backend() {
-                        if wanted != info.active.backend {
-                            ui.colored_label(
-                                egui::Color32::ORANGE,
-                                format!(
-                                    "{} was requested but is not available here - running on {} instead.",
-                                    backend_label(wanted),
-                                    backend_label(info.active.backend),
-                                ),
-                            );
-                        }
-                    }
+                } else if self.env_override.is_none()
+                    && let Some(wanted) = self.choice_at_start.wanted_backend()
+                    && wanted != info.active.backend
+                {
+                    ui.colored_label(
+                        egui::Color32::ORANGE,
+                        format!(
+                            "{} was requested but is not available here - running on {} instead.",
+                            backend_label(wanted),
+                            backend_label(info.active.backend),
+                        ),
+                    );
                 }
             }
             None => {
@@ -811,10 +810,10 @@ impl GraphicsPanel {
             if self.choice != self.choice_at_start && self.env_override.is_none() {
                 ui.horizontal(|ui| {
                     ui.label("Takes effect after a restart.");
-                    if ui.button("Restart now").clicked() {
-                        if let Err(e) = restart(ui.ctx(), self.fallback_failed.is_some()) {
-                            self.error = Some(format!("Could not restart: {e}"));
-                        }
+                    if ui.button("Restart now").clicked()
+                        && let Err(e) = restart(ui.ctx(), self.fallback_failed.is_some())
+                    {
+                        self.error = Some(format!("Could not restart: {e}"));
                     }
                 });
             }

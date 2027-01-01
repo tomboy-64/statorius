@@ -113,15 +113,15 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
     }
 
     if finished {
-        if let (Some(inward), Some(outward)) = (scan.inward_limit(), scan.outward()) {
-            if inward != outward {
-                add(Message::new(
-                    Warn,
-                    "The directions differ",
-                    format!("{outward} bytes reach the target, but only {inward} bytes come back. The two directions probably take different ways."),
-                )
-                .about_mtu());
-            }
+        if let (Some(inward), Some(outward)) = (scan.inward_limit(), scan.outward())
+            && inward != outward
+        {
+            add(Message::new(
+                Warn,
+                "The directions differ",
+                format!("{outward} bytes reach the target, but only {inward} bytes come back. The two directions probably take different ways."),
+            )
+            .about_mtu());
         }
         if let (Some(ping), Some(tcp), Some(_)) = (scan.ping.passed, scan.tcp_out.passed, scan.ping.too_big) {
             // Replies to pings that can't come back explain it as well.
@@ -133,15 +133,15 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
                 ));
             }
         }
-        if let (Some(ping), Some(tcp), Some(_)) = (scan.ping.passed, scan.tcp_out.passed, scan.tcp_out.too_big) {
-            if ping > tcp {
-                add(Message::new(
-                    Warn,
-                    "Larger packets pass with ping than with TCP",
-                    format!("{ping} instead of {tcp} bytes. A device on the way treats TCP differently, for example a firewall or a VPN."),
-                )
-                .about_mtu());
-            }
+        if let (Some(ping), Some(tcp), Some(_)) = (scan.ping.passed, scan.tcp_out.passed, scan.tcp_out.too_big)
+            && ping > tcp
+        {
+            add(Message::new(
+                Warn,
+                "Larger packets pass with ping than with TCP",
+                format!("{ping} instead of {tcp} bytes. A device on the way treats TCP differently, for example a firewall or a VPN."),
+            )
+            .about_mtu());
         }
         if let (Some((mss, or_more)), Some(mtu)) = (scan.mss, scan.mtu()) {
             let fits = mtu.saturating_sub(headers);

@@ -434,14 +434,15 @@ pub(super) fn format_value(format: &str, raw: &[u8]) -> String {
     match format {
         "empty" => String::new(),
         "ipv4" => raw
-            .chunks_exact(4)
-            .next()
-            .map(|c| Ipv4Addr::new(c[0], c[1], c[2], c[3]).to_string())
+            .first_chunk::<4>()
+            .map(|c| Ipv4Addr::from(*c).to_string())
             .unwrap_or_else(|| format_hex(raw)),
         "ipv4-list" => {
             let addrs: Vec<String> = raw
-                .chunks_exact(4)
-                .map(|c| Ipv4Addr::new(c[0], c[1], c[2], c[3]).to_string())
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| Ipv4Addr::from(*c).to_string())
                 .collect();
             if addrs.is_empty() {
                 format_hex(raw)

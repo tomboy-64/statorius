@@ -15,11 +15,14 @@ use tokio::sync::{mpsc, oneshot};
 use super::dhcp::{self, DhcpMessageWire};
 use super::dhcpv6;
 use super::l2_engine::open_capture;
+use super::l2_frame::{self, InterfaceContext};
+
+/// What the sniffer has seen: the messages, or why it has stopped.
+pub type Captured = mpsc::UnboundedReceiver<Result<DhcpMessageWire, String>>;
 
 /// BPF filter for the capture: UDP on the DHCPv4 (67/68) and DHCPv6
 /// (546/547) ports, both address families.
 const CAPTURE_FILTER: &str = "udp and (port 67 or port 68 or port 546 or port 547)";
-use super::l2_frame::{self, InterfaceContext};
 
 /// How many reads in a row may fail before the capture counts as dead, e.g.
 /// because the interface was unplugged. Each takes the read timeout, 100 ms.
@@ -39,12 +42,7 @@ const MAX_READ_ERRORS: u32 = 30;
 /// successfully (see `l2_engine::spawn_engine`) - never concurrently with
 /// it. Two capture handles opening on the same interface at the same
 /// moment isn't something every platform's capture driver handles cleanly.
-pub fn spawn_dhcp_sniffer(
-    ctx: InterfaceContext,
-) -> (
-    mpsc::UnboundedReceiver<Result<DhcpMessageWire, String>>,
-    oneshot::Receiver<Result<(), String>>,
-) {
+pub fn spawn_dhcp_sniffer(ctx: InterfaceContext) -> (Captured, oneshot::Receiver<Result<(), String>>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     tokio::task::spawn_blocking(move || sniffer_loop(ctx, tx, ready_tx));

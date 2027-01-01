@@ -22,6 +22,8 @@ use super::dhcp::DhcpMessageWire;
 /// only ever works on one at a time (see `l2_engine`), it just doesn't block
 /// the IPC connection itself while doing so.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+// Few messages exist at the same time, so their size doesn't matter.
+#[allow(clippy::large_enum_variant)]
 pub enum L2Message {
     /// Helper -> GUI: capability confirmed, ready for L2 work. Sent again
     /// whenever the helper works in another network.

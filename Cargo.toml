@@ -43,6 +43,10 @@ assets = [
     ["ico/hicolor/256x256/apps/statorius.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
 ]
 
+# Checked by `cargo clippy --all-targets`, also in the release workflow.
+[lints.clippy]
+too_many_arguments = "allow" # The L2 jobs need that many
+
 [profile.release]
 lto = true          # Link Time Optimization: merges all crates into one unit
 codegen-units = 1   # Reduces parallel compilation to allow more aggressive optimizations

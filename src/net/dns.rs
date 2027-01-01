@@ -560,14 +560,14 @@ pub(super) mod tests {
         };
         let (tx, rx) = mpsc::channel(4);
         tokio::spawn(dns_worker(rx, SharedDnsServers::new()));
-        let resolve = async |servers| {
+        let resolve = |servers| {
             let (respond_to, resolved) = oneshot::channel();
             let command = DnsCommand::Resolve { name: "example.com".to_owned(), servers, respond_to };
-            assert!(tx.send(command).await.is_ok());
+            assert!(tx.try_send(command).is_ok());
             resolved
         };
-        let mut slow = resolve(vec![DnsServer::parse("127.0.0.9").unwrap()]).await;
-        let other = resolve(Vec::new()).await;
+        let mut slow = resolve(vec![DnsServer::parse("127.0.0.9").unwrap()]);
+        let other = resolve(Vec::new());
         assert!(tokio::time::timeout(Duration::from_secs(1), other).await.unwrap().unwrap().is_err());
         assert!(slow.try_recv().is_err());
     }

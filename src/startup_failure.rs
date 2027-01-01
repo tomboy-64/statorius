@@ -89,12 +89,12 @@ fn report_text(
 pub fn handle(error: &eframe::Error, choice: BackendChoice) -> ! {
     let kind = kind_of(error);
 
-    if kind == FailureKind::Graphics {
-        if let Some((next, failed)) = graphics::plan_fallback(choice) {
-            match graphics::relaunch_with(next, &failed) {
-                Ok(()) => std::process::exit(0),
-                Err(e) => eprintln!("Could not relaunch on another graphics backend: {e}"),
-            }
+    if kind == FailureKind::Graphics
+        && let Some((next, failed)) = graphics::plan_fallback(choice)
+    {
+        match graphics::relaunch_with(next, &failed) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => eprintln!("Could not relaunch on another graphics backend: {e}"),
         }
     }
 

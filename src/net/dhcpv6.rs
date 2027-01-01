@@ -363,21 +363,21 @@ fn format_value(format: &str, raw: &[u8]) -> String {
         "ipv6" => ipv6_at(raw, 0).map_or_else(|| dhcp::format_hex(raw), |a| a.to_string()),
         "ipv6-list" => {
             let addrs: Vec<String> = raw
-                .chunks_exact(16)
+                .as_chunks::<16>().0.iter()
                 .filter_map(|c| ipv6_at(c, 0))
                 .map(|a| a.to_string())
                 .collect();
-            if addrs.is_empty() || raw.len() % 16 != 0 {
+            if addrs.is_empty() || !raw.len().is_multiple_of(16) {
                 dhcp::format_hex(raw)
             } else {
                 addrs.join("\n")
             }
         }
         "option-code-list" => {
-            if raw.is_empty() || raw.len() % 2 != 0 {
+            if raw.is_empty() || !raw.len().is_multiple_of(2) {
                 return dhcp::format_hex(raw);
             }
-            raw.chunks_exact(2)
+            raw.as_chunks::<2>().0.iter()
                 .map(|c| {
                     let code = u16::from_be_bytes([c[0], c[1]]);
                     format!("{} ({code})", option_name(code))
@@ -386,10 +386,10 @@ fn format_value(format: &str, raw: &[u8]) -> String {
                 .join("\n")
         }
         "u16-list" => {
-            if raw.is_empty() || raw.len() % 2 != 0 {
+            if raw.is_empty() || !raw.len().is_multiple_of(2) {
                 return dhcp::format_hex(raw);
             }
-            raw.chunks_exact(2)
+            raw.as_chunks::<2>().0.iter()
                 .map(|c| u16::from_be_bytes([c[0], c[1]]).to_string())
                 .collect::<Vec<_>>()
                 .join(", ")

@@ -242,7 +242,7 @@ fn ping_v4(target: Ipv4Addr, size: u32, ttl: Option<u8>, wait: Duration) -> Echo
         }
         let reply = &*reply.as_ptr().cast::<ICMP_ECHO_REPLY>();
         let from = Ipv4Addr::from(reply.Address.to_ne_bytes());
-        explain(reply.Status, Some(from.into()).filter(|_| !from.is_unspecified()), target.into(), 0, size, rtt)
+        explain(reply.Status, (!from.is_unspecified()).then_some(from.into()), target.into(), 0, size, rtt)
     }
 }
 
@@ -291,7 +291,7 @@ fn ping_v6(target: Ipv6Addr, zone: u32, size: u32, ttl: Option<u8>, wait: Durati
         }
         let reply = &*reply.as_ptr().cast::<ICMPV6_ECHO_REPLY_LH>();
         let from = Ipv6Addr::from({ reply.Address.sin6_addr }.map(u16::from_be));
-        explain(reply.Status, Some(from.into()).filter(|_| !from.is_unspecified()), target.into(), zone, size, rtt)
+        explain(reply.Status, (!from.is_unspecified()).then_some(from.into()), target.into(), zone, size, rtt)
     }
 }
 

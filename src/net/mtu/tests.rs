@@ -53,10 +53,10 @@ const RTT: Duration = Duration::from_millis(20);
 impl Path {
     fn next_is_lost(&mut self) -> bool {
         self.probes += 1;
-        if let Some((after, outward)) = self.changes {
-            if self.probes == after {
-                self.outward = outward;
-            }
+        if let Some((after, outward)) = self.changes
+            && self.probes == after
+        {
+            self.outward = outward;
         }
         self.loses.is_some_and(|n| self.probes.is_multiple_of(n))
     }

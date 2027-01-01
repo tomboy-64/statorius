@@ -382,7 +382,7 @@ fn default_interface(devices: &[crate::pcap::Device]) -> Option<String> {
 pub(crate) fn open_capture(ctx: &InterfaceContext) -> Result<crate::pcap::Capture<crate::pcap::Active>, crate::pcap::Error> {
     let device = device_of(&ctx.name, ctx.ipv4, crate::pcap::Device::list()?)
         .ok_or_else(|| {
-            crate::pcap::Error::PcapError(format!(
+            crate::pcap::Error::Failed(format!(
                 "no pcap device found matching interface '{}' (name or address {})",
                 ctx.name, ctx.ipv4
             ))
@@ -716,19 +716,18 @@ fn do_ping_v4(
                 if l2_frame::is_arp_ethertype(link.ethertype) {
                     if let Some((req_ip, req_mac, asking_about)) =
                         parse_arp_request(&packet.data[link.payload_offset..])
+                        && asking_about == source_ip
                     {
-                        if asking_about == source_ip {
-                            let reply_payload =
-                                build_arp_reply(ctx.mac, source_ip, req_mac, req_ip);
-                            let reply_frame = build_ethernet_frame(
-                                req_mac,
-                                ctx.mac,
-                                vlan,
-                                0x0806,
-                                &reply_payload,
-                            );
-                            let _ = cap.sendpacket(reply_frame);
-                        }
+                        let reply_payload =
+                            build_arp_reply(ctx.mac, source_ip, req_mac, req_ip);
+                        let reply_frame = build_ethernet_frame(
+                            req_mac,
+                            ctx.mac,
+                            vlan,
+                            0x0806,
+                            &reply_payload,
+                        );
+                        let _ = cap.sendpacket(reply_frame);
                     }
                     continue;
                 }
@@ -743,13 +742,13 @@ fn do_ping_v4(
                     continue;
                 }
                 let l4 = &packet.data[link.payload_offset + ip.l4_offset..];
-                if let Some((reply_ident, _seq)) = (message.parse_reply)(l4) {
-                    if reply_ident == identifier {
-                        return L2PingOutcome::Success {
-                            rtt: sent_at.elapsed(),
-                            neighbor: resolved.neighbor(resolve_target.into(), target.into()),
-                        };
-                    }
+                if let Some((reply_ident, _seq)) = (message.parse_reply)(l4)
+                    && reply_ident == identifier
+                {
+                    return L2PingOutcome::Success {
+                        rtt: sent_at.elapsed(),
+                        neighbor: resolved.neighbor(resolve_target.into(), target.into()),
+                    };
                 }
             }
             Err(crate::pcap::Error::TimeoutExpired) => continue,
@@ -819,43 +818,43 @@ fn do_ping_v6(
                 let l4 = &packet.data[link.payload_offset + ip.l4_offset..];
 
                 if let Some((solicited, requester_mac)) = parse_neighbor_solicitation(l4) {
-                    if solicited == source_ip {
-                        if let Some(requester_mac) = requester_mac {
-                            let na_payload =
-                                build_neighbor_advertisement(ctx.mac, source_ip, ip.source);
-                            let na_packet = build_ipv6_packet(
-                                source_ip,
-                                ip.source,
-                                l2_frame::icmpv6_protocol(),
-                                l2_frame::ndp_hop_limit(),
-                                &na_payload,
-                            );
-                            let na_frame = build_ethernet_frame(
-                                requester_mac,
-                                ctx.mac,
-                                vlan,
-                                0x86DD,
-                                &na_packet,
-                            );
-                            let _ = cap.sendpacket(na_frame);
-                        }
+                    if solicited == source_ip
+                        && let Some(requester_mac) = requester_mac
+                    {
+                        let na_payload =
+                            build_neighbor_advertisement(ctx.mac, source_ip, ip.source);
+                        let na_packet = build_ipv6_packet(
+                            source_ip,
+                            ip.source,
+                            l2_frame::icmpv6_protocol(),
+                            l2_frame::ndp_hop_limit(),
+                            &na_payload,
+                        );
+                        let na_frame = build_ethernet_frame(
+                            requester_mac,
+                            ctx.mac,
+                            vlan,
+                            0x86DD,
+                            &na_packet,
+                        );
+                        let _ = cap.sendpacket(na_frame);
+                    }
                         // No Source Link-Layer Address option means we have
                         // no MAC to send our answer to - nothing we can do
                         // for this particular solicitation.
-                    }
                     continue;
                 }
 
                 if ip.source != target || ip.destination != source_ip {
                     continue;
                 }
-                if let Some((reply_ident, _seq)) = parse_icmpv6_echo_reply(l4) {
-                    if reply_ident == identifier {
-                        return L2PingOutcome::Success {
-                            rtt: sent_at.elapsed(),
-                            neighbor: resolved.neighbor(resolve_target.into(), target.into()),
-                        };
-                    }
+                if let Some((reply_ident, _seq)) = parse_icmpv6_echo_reply(l4)
+                    && reply_ident == identifier
+                {
+                    return L2PingOutcome::Success {
+                        rtt: sent_at.elapsed(),
+                        neighbor: resolved.neighbor(resolve_target.into(), target.into()),
+                    };
                 }
             }
             Err(crate::pcap::Error::TimeoutExpired) => continue,

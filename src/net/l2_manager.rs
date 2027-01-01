@@ -398,14 +398,9 @@ async fn start_session(
     // needing to hold a direct borrow of it across `select!`.
     let (event_tx, event_rx) = mpsc::channel::<L2Message>(64);
     let reader_task = tokio::spawn(async move {
-        loop {
-            match l2_ipc::recv_message(&mut reader).await {
-                Ok(Some(msg)) => {
-                    if event_tx.send(msg).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(None) | Err(_) => break,
+        while let Ok(Some(msg)) = l2_ipc::recv_message(&mut reader).await {
+            if event_tx.send(msg).await.is_err() {
+                break;
             }
         }
         // `event_tx` drops here; the manager loop sees that as `None`.
