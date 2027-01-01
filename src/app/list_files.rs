@@ -17,23 +17,23 @@ fn directories() -> Vec<PathBuf> {
     config.into_iter().chain(program).collect()
 }
 
-pub fn save(filename: &str, contents: &str) -> Result<PathBuf, String> {
+fn save(filename: &str, contents: &str) -> Result<PathBuf, String> {
     save_in(&directories(), filename, contents)
 }
 
 /// Returns the list's path and contents.
-pub fn load(filename: &str) -> Result<(PathBuf, String), String> {
+fn load(filename: &str) -> Result<(PathBuf, String), String> {
     load_from(&directories(), filename)
 }
 
 /// Whether there is such a list, so that saving would replace it.
-pub fn exists(filename: &str) -> bool {
+fn exists(filename: &str) -> bool {
     directories().iter().any(|d| d.join(filename).exists())
 }
 
 /// The name of the file for what the user typed: with the extension (such as
 /// `.ips`), unless it is already there.
-pub fn filename(typed: &str, extension: &str) -> Result<String, String> {
+fn filename(typed: &str, extension: &str) -> Result<String, String> {
     let name = typed.trim();
     let name = name.strip_suffix(extension).unwrap_or(name);
     if name.is_empty() { Err("Enter a filename".to_owned()) } else { Ok(format!("{name}{extension}")) }
@@ -44,7 +44,7 @@ pub fn filename(typed: &str, extension: &str) -> Result<String, String> {
 /// "Cancel" closes the row. If it was `just_opened`, it gets the keyboard. Both
 /// clear the `message` about the last attempt. `id` is the field's own: it
 /// keeps the keyboard when something appears above it.
-pub fn ask_name(
+fn ask_name(
     ui: &mut egui::Ui,
     id: &str,
     label: &str,
@@ -78,7 +78,7 @@ pub fn ask_name(
 
 /// Asks whether to replace the list named `existing`; true if the user wants
 /// that.
-pub fn ask_to_overwrite(ui: &mut egui::Ui, existing: &str) -> bool {
+fn ask_to_overwrite(ui: &mut egui::Ui, existing: &str) -> bool {
     let row = ui.horizontal(|ui| {
         ui.colored_label(egui::Color32::from_rgb(210, 150, 60), format!("'{existing}' already exists."));
         ui.button("Overwrite").clicked()
@@ -232,6 +232,12 @@ impl ListDialog {
     #[cfg(test)]
     pub fn save_name(&self) -> Option<&str> {
         self.save_as.as_deref()
+    }
+
+    /// The list the user is asked about.
+    #[cfg(test)]
+    pub fn asks_to_overwrite(&self) -> Option<&str> {
+        self.overwrite.as_deref()
     }
 }
 

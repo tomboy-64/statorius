@@ -9,7 +9,7 @@ use crate::net::dns_server::DnsServer;
 use crate::net::dns_query::{DnsAnswer, QueryOptions, QueryOutcome, ResponseFlags, TraceHop, TraceOutcome};
 
 use super::widgets::enter_pressed_in;
-use super::list_files;
+use super::list_files::{ListDialog, ListRequest};
 
 /// Record types offered in the Query panel's dropdown - the common ones a
 /// network engineer would actually reach for, not every one of the ~35
@@ -61,19 +61,8 @@ pub(super) struct DnsTab {
     /// Set when `add_input` didn't parse as an IP address; rendered in
     /// red under the add field until that is edited.
     add_error: Option<String>,
-    /// `Some(filename-in-progress)` while the "save as" field is open;
-    /// `None` otherwise. Only one of this and `load_input` is open at a
-    /// time.
-    save_input: Option<String>,
-    /// The existing file that saving would replace, until the user has said
-    /// whether to do that.
-    overwrite: Option<String>,
-    /// `Some(filename-in-progress)` while the "open" field is open; `None`
-    /// otherwise.
-    load_input: Option<String>,
-    /// Result of the last save/load attempt, shown under the 💾/📁 row
-    /// until the next one begins or is cancelled - `(is_error, message)`.
-    io_message: Option<(bool, String)>,
+    /// Saves the checked servers and opens such lists.
+    lists: ListDialog,
 
     // --- Query panel ---
     /// Live text of the Query panel's "name" field.
@@ -88,8 +77,7 @@ pub(super) struct DnsTab {
     /// where the query actually goes.
     query_trace: bool,
     /// `Some` while a plain (non-trace) query is in flight - only one of
-    /// this and `trace_rx` is ever `Some` at a time, same pattern as
-    /// `save_input`/`load_input` above.
+    /// this and `trace_rx` is ever `Some` at a time.
     query_rx: Option<oneshot::Receiver<Vec<QueryOutcome>>>,
     /// `Some` while a `+trace` job is in flight.
     trace_rx: Option<oneshot::Receiver<TraceOutcome>>,
@@ -118,10 +106,7 @@ impl DnsTab {
             manual_servers: Vec::new(),
             add_input: String::new(),
             add_error: None,
-            save_input: None,
-            overwrite: None,
-            load_input: None,
-            io_message: None,
+            lists: ListDialog::new(".dns", "server"),
             query_input: String::new(),
             query_type: RecordType::A,
             query_use_tcp: false,
@@ -164,8 +149,6 @@ impl DnsTab {
         // Add-a-server field (left) and the save/load icons (right), one
         // row, directly above the server list itself.
         let mut add_now = false;
-        let mut open_save = false;
-        let mut open_load = false;
         ui.horizontal(|ui| {
             let add_clicked = ui
                 .button("+")
@@ -181,63 +164,21 @@ impl DnsTab {
                 self.add_error = None;
             }
 
-            // Claims the rest of this row from the right edge inward - see
-            // the identical pattern (and reasoning) on the L2 checkbox in
-            // `render_tab_bar`. Icons are twice the default body text size
-            // (13.0 -> 26.0) so they read as clickable controls, not stray
-            // emoji in a sentence.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                open_load = ui
-                    .button(egui::RichText::new("\u{1F4C1}").size(26.0)) // 📁
-                    .on_hover_text("Load a previously saved .dns file")
-                    .clicked();
-                open_save = ui
-                    .button(egui::RichText::new("\u{1F4BE}").size(26.0)) // 💾
-                    .on_hover_text("Save the checked servers to a .dns file")
-                    .clicked();
-            });
+            self.lists.ui_icons(ui, "Save the checked servers to a .dns file", "Load a previously saved .dns file");
         });
         if add_now {
             self.try_add_manual_server();
-        }
-        if open_save {
-            self.load_input = None;
-            self.save_input = Some(String::new());
-        }
-        if open_load {
-            self.save_input = None;
-            self.load_input = Some(String::new());
         }
         if let Some(err) = &self.add_error {
             ui.colored_label(egui::Color32::RED, err);
         }
 
-        let save_now = list_files::ask_name(ui, "dns_save", "Save as:", "Save", &mut self.save_input, open_save, &mut self.io_message);
-        if let Some(name) = save_now {
-            self.save(&name, false);
+        match self.lists.ui_rows(ui) {
+            Some(ListRequest::Save { name, overwrite }) => self.save(&name, overwrite),
+            Some(ListRequest::Open { name }) => self.load(&name),
+            None => {}
         }
-        // The question only applies to the name it was asked for.
-        let typed = self.save_input.as_ref().and_then(|name| list_files::filename(name, ".dns").ok());
-        self.overwrite.take_if(|existing| typed.as_ref() != Some(existing));
-        if let Some(existing) = self.overwrite.clone() {
-            if list_files::ask_to_overwrite(ui, &existing) {
-                self.save(&existing, true);
-            }
-        }
-
-        let load_now = list_files::ask_name(ui, "dns_open", "Open:", "Open", &mut self.load_input, open_load, &mut self.io_message);
-        if let Some(name) = load_now {
-            self.load(&name);
-        }
-
-        if let Some((is_error, message)) = &self.io_message {
-            let color = if *is_error {
-                egui::Color32::RED
-            } else {
-                egui::Color32::from_rgb(60, 170, 60)
-            };
-            ui.colored_label(color, message);
-        }
+        self.lists.ui_message(ui);
 
         ui.separator();
 
@@ -329,41 +270,15 @@ impl DnsTab {
         }
     }
 
-    /// Writes every currently-checked server, one per line, to `filename`
-    /// (appending `.dns` if it doesn't already end in that) in the
-    /// user's config directory (see `list_files`). Unless `overwrite` is set, a
-    /// list of that name is kept and the user asked first.
+    /// Saves every currently-checked server, one per line.
     fn save(&mut self, filename: &str, overwrite: bool) {
-        self.overwrite = None;
-        let filename = match list_files::filename(filename, ".dns") {
-            Ok(filename) => filename,
-            Err(e) => {
-                self.io_message = Some((true, e));
-                return;
-            }
+        let servers: Vec<String> = self.checked_servers().iter().map(DnsServer::to_string).collect();
+        let contents = if servers.is_empty() {
+            Err("No DNS servers are checked, so there is nothing to save")
+        } else {
+            Ok((servers.len(), servers.join("\n")))
         };
-        let selected: Vec<DnsServer> = self.checked_servers();
-        if selected.is_empty() {
-            self.io_message = Some((true, "No DNS servers are checked, so there is nothing to save".to_owned()));
-            return;
-        }
-        if !overwrite && list_files::exists(&filename) {
-            self.io_message = None;
-            self.overwrite = Some(filename);
-            return;
-        }
-        let contents = selected.iter().map(DnsServer::to_string).collect::<Vec<_>>().join("\n");
-
-        match list_files::save(&filename, &contents) {
-            Ok(path) => {
-                self.io_message = Some((
-                    false,
-                    format!("Saved {} server(s) to {}", selected.len(), path.display()),
-                ));
-                self.save_input = None;
-            }
-            Err(e) => self.io_message = Some((true, e)),
-        }
+        self.lists.save(filename, overwrite, contents);
     }
 
     /// Reads `filename` (appending `.dns` if needed) and restores exactly
@@ -374,14 +289,7 @@ impl DnsTab {
     /// whatever happened to already be checked. A file without any server
     /// is an error and changes nothing.
     fn load(&mut self, filename: &str) {
-        let list = list_files::filename(filename, ".dns").and_then(|filename| list_files::load(&filename));
-        let (path, contents) = match list {
-            Ok(list) => list,
-            Err(e) => {
-                self.io_message = Some((true, e));
-                return;
-            }
-        };
+        let Some((path, contents)) = self.lists.load(filename) else { return };
 
         let mut loaded = Vec::new();
         let mut bad_lines = 0u32;
@@ -397,7 +305,7 @@ impl DnsTab {
         }
 
         if loaded.is_empty() {
-            self.io_message = Some((true, format!("{} contains no server addresses", path.display())));
+            self.lists.report(true, format!("{} contains no server addresses", path.display()));
             return;
         }
 
@@ -412,19 +320,9 @@ impl DnsTab {
             self.selected.insert(*ip, true);
         }
 
-        self.io_message = Some((
-            false,
-            if bad_lines > 0 {
-                format!(
-                    "Loaded {} server(s) from {} ({bad_lines} line(s) ignored)",
-                    loaded.len(),
-                    path.display()
-                )
-            } else {
-                format!("Loaded {} server(s) from {}", loaded.len(), path.display())
-            },
-        ));
-        self.load_input = None;
+        let ignored = if bad_lines > 0 { format!(" ({bad_lines} line(s) ignored)") } else { String::new() };
+        self.lists.close();
+        self.lists.report(false, format!("Loaded {} server(s) from {}{ignored}", loaded.len(), path.display()));
     }
 
     /// The Query panel: an actual dig-like query against the servers
@@ -619,7 +517,7 @@ impl DnsTab {
     }
 
     /// Checks whether the in-flight query/trace job (if any) has finished,
-    /// same polling pattern as the Ping tab's `poll_dns_resolution`.
+    /// same polling pattern as the Ping tab's `poll_lookups`.
     /// Called once per frame from `ui_query_panel`.
     fn poll_query(&mut self) {
         if let Some(rx) = &mut self.query_rx {
@@ -797,15 +695,15 @@ mod tests {
             t.app.dns.selected.insert(ip, true);
         }
         t.app.dns.load(&file.name);
-        let (is_error, message) = t.app.dns.io_message.clone().unwrap();
+        let (is_error, message) = t.app.dns.lists.message().unwrap();
         assert!(!is_error && message.contains("3 server(s)") && message.contains("1 line(s) ignored"));
         assert_eq!(selected(&t.app), ["192.0.2.53", "2001:db8::53", "fe80::1%7"]);
 
         t.app.dns.save(&file.name, false);
-        assert_eq!(t.app.dns.overwrite.as_ref(), Some(&file.name));
+        assert_eq!(t.app.dns.lists.asks_to_overwrite(), Some(file.name.as_str()));
         assert!(std::fs::read_to_string(&file.path).unwrap().contains("nonsense"));
         t.app.dns.save(&file.name, true);
-        assert_eq!(t.app.dns.overwrite, None);
+        assert_eq!(t.app.dns.lists.asks_to_overwrite(), None);
         let saved = std::fs::read_to_string(&file.path).unwrap();
         assert_eq!(saved.lines().collect::<Vec<_>>(), selected(&t.app));
     }
@@ -915,7 +813,7 @@ mod tests {
             screen.click(icon);
             screen.type_text(&file.name);
             screen.press_enter();
-            let (is_error, message) = screen.app.dns.io_message.take().unwrap();
+            let (is_error, message) = screen.app.dns.lists.message().unwrap();
             assert!(!is_error && message.contains("2 server(s)"), "{message}");
         }
     }
@@ -1084,8 +982,8 @@ mod tests {
         screen.press_enter();
         screen.app.dns.load(&file.name);
         assert_eq!(selected(&screen.app), ["192.0.2.53"]);
-        let (is_error, message) = screen.app.dns.io_message.clone().unwrap();
-        assert!(is_error && message.contains("no server addresses"), "{message}");
+        let (is_error, message) = screen.app.dns.lists.message().unwrap();
+        assert!(*is_error && message.contains("no server addresses"), "{message}");
     }
 
     #[test]
