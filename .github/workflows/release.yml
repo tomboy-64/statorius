@@ -25,7 +25,7 @@ jobs:
   # a version mismatch fails immediately rather than at release time.
   determine_version:
     name: Determine and validate version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.cargo_version.outputs.version }}
     steps:
@@ -71,7 +71,7 @@ jobs:
       # One platform failing shouldn't hide the other's result.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-latest, windows-11-arm]
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -146,7 +146,7 @@ jobs:
       fail-fast: false
       matrix:
         # The code for Windows is only checked there.
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-24.04, windows-latest]
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -242,7 +242,7 @@ jobs:
       matrix:
         include:
           - kind: arch
-            os: ubuntu-latest
+            os: ubuntu-24.04
             artifact: statorius-arch-pkgbuild
           # On the system the binary was built on, as the package's dependencies
           # are read from the libraries installed there.
@@ -395,7 +395,7 @@ jobs:
     name: Create GitHub Release
     needs: [determine_version, package, lint]
     if: ${{ !contains(needs.determine_version.outputs.version, '-') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
