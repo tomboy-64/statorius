@@ -1,4 +1,5 @@
 use std::fmt::Write;
+use std::time::Duration;
 
 use eframe::egui;
 use egui::{Align2, Color32, FontId, RichText, Stroke, pos2, vec2};
@@ -255,7 +256,8 @@ fn facts(scan: &Scan) -> [Fact; 8] {
     let small = &scan.baseline;
     let answered = small.answered() > 0;
     let round_trip = if answered {
-        format!("{:.1} ms \u{b1} {:.1} ms", small.mean * 1000.0, small.deviation * 1000.0)
+        let [mean, deviation] = [small.mean, small.deviation].map(Duration::from_secs_f64);
+        format!("{mean:.1?} \u{b1} {deviation:.1?}")
     } else {
         none()
     };

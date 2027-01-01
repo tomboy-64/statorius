@@ -187,7 +187,7 @@ async fn a_router_that_reports_the_limit_saves_most_of_the_search() {
     assert_eq!(scan.icmp.received, Some((Some(1420), Some(ROUTER[1]))));
     assert_eq!(scan.mtu(), Some(1420));
     assert_silent_about(&scan, "Black hole");
-    assert_eq!(scan.tcp_out.note.as_deref(), Some("needs a TCP port"));
+    assert_eq!(scan.tcp_out.note.as_deref(), Some("not measured: TCP is off or has no port"));
 }
 
 #[tokio::test]
@@ -212,6 +212,12 @@ async fn loss_is_not_taken_for_a_limit() {
 async fn nothing_is_wrong_without_a_limit() {
     let scan = Path { outward: 1500, inward: 1500, ..Path::default() }.scan(|_| {}).await;
     assert_eq!((scan.mtu(), scan.exact(), &scan.limit), (Some(1500), true, &None));
+    assert_eq!(titles(&scan), ["Nothing on the path is narrower than this computer"]);
+
+    // A loopback interface has an MTU that no packet can use.
+    let path = Path { interface: 65_536, outward: 65_536, ..Path::default() };
+    let scan = path.scan(|request| (request.largest, request.port) = (Some(LARGEST), None)).await;
+    assert_eq!((scan.mtu(), scan.exact()), (Some(65_535), true));
     assert_eq!(titles(&scan), ["Nothing on the path is narrower than this computer"]);
 }
 
@@ -284,9 +290,13 @@ async fn narrow_paths_and_small_sizes_work() {
     assert_eq!((scan.base, scan.mtu(), scan.exact()), (576, Some(1000), true));
     assert_says(&scan, "Pings of 1280 bytes don't pass");
 
-    let scan = Path::default().scan(|request| request.largest = Some(1000)).await;
-    assert_eq!((scan.mtu(), scan.exact()), (Some(1000), false));
-    assert_says(&scan, "The path may carry more");
+    for port in [Some(443), None] {
+        let scan = Path::default().scan(|request| (request.largest, request.port) = (Some(1000), port)).await;
+        assert_eq!((scan.mtu(), scan.exact()), (Some(1000), false));
+        let messages = scan.messages();
+        let more = messages.iter().find(|message| message.title == "The path may carry more").unwrap();
+        assert!(more.text.contains("no more than 1000 bytes were to be tried"), "{}", more.text);
+    }
 }
 
 #[tokio::test]
@@ -430,6 +440,11 @@ async fn a_scan_can_be_stopped_and_problems_with_the_target_are_told() {
 
     tx.send(MtuCommand::Start(request("host.test", Family::Any))).unwrap();
     assert_eq!(answer(&mut lookups, Err("NXDOMAIN".to_owned())).await, ["The name can't be looked up"]);
+    let text = |state: &MtuState| state.snapshot().unwrap().problems[0].text.clone();
+    assert_eq!(text(&state), "host.test: NXDOMAIN");
+    tx.send(MtuCommand::Start(request("host.test", Family::Any))).unwrap();
+    answer(&mut lookups, Err("'host.test' does not exist".to_owned())).await;
+    assert_eq!(text(&state), "'host.test' does not exist");
     tx.send(MtuCommand::Start(request("host.test", Family::V6))).unwrap();
     assert_eq!(answer(&mut lookups, Ok(vec![ip(1)])).await, ["No address of this kind"]);
 

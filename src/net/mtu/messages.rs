@@ -52,7 +52,7 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
     let finished = scan.end.is_some();
     let headers = tcp_headers(scan.ipv6());
     let kind = if scan.ipv6() { "ICMPv6 type 2 (packet too big)" } else { "ICMP type 3 code 4 (fragmentation needed)" };
-    let interface = scan.interface.as_ref().map(|(_, mtu)| *mtu);
+    let interface = scan.interface_limit();
     let below_interface = |mtu: u32| interface.is_some_and(|interface| mtu < interface);
 
     let small = scan.baseline.clone();
@@ -244,10 +244,10 @@ pub fn explain(scan: &Scan) -> Vec<Message> {
             )
             .about_mtu(),
             None => {
-                let why =
-                    scan.tcp_out.note.clone().or_else(|| {
-                        scan.request.largest.map(|size| format!("no more than {size} bytes were to be tried"))
-                    });
+                let chosen = scan.request.largest.filter(|size| mtu >= *size);
+                let why = chosen
+                    .map(|size| format!("no more than {size} bytes were to be tried"))
+                    .or_else(|| scan.tcp_out.note.clone().filter(|_| scan.tcp_out.passed.is_some()));
                 let why = why.map_or_else(String::new, |why| format!(" ({why})"));
                 Message::new(
                     Info,

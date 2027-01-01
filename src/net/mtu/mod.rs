@@ -298,7 +298,7 @@ impl Scan {
         }
         if scan.request.port.is_none() {
             for lane in [&mut scan.tcp_out, &mut scan.tcp_in] {
-                lane.note = Some("needs a TCP port".to_owned());
+                lane.note = Some("not measured: TCP is off or has no port".to_owned());
             }
         }
         scan
@@ -331,7 +331,13 @@ impl Scan {
     pub fn exact(&self) -> bool {
         let Some(mtu) = self.mtu() else { return false };
         let next = [self.too_big(), self.tcp_in.too_big].into_iter().flatten().any(|too_big| too_big == mtu + 1);
-        next || self.interface.as_ref().is_some_and(|(_, interface)| mtu >= *interface)
+        next || self.interface_limit().is_some_and(|limit| mtu >= limit)
+    }
+
+    /// The largest packet the interface can send. A loopback interface has a
+    /// larger MTU than any packet.
+    pub fn interface_limit(&self) -> Option<u32> {
+        self.interface.as_ref().map(|(_, mtu)| (*mtu).min(LARGEST))
     }
 
     /// The smallest size that is known to be too big, unless a larger one
@@ -444,7 +450,7 @@ async fn run(request: ScanRequest, state: MtuState, dns: mpsc::Sender<DnsCommand
     state.update(|scan| {
         scan.interface = Some(interface);
         scan.largest = Some(largest);
-        scan.remembered = route.remembered.filter(|mtu| *mtu < route.mtu);
+        scan.remembered = route.remembered.filter(|mtu| *mtu < route.mtu.min(LARGEST));
     });
     match prober::open(address, zone, &request) {
         Ok(prober) => scanner::Scanner::new(prober, state.clone(), largest).run().await,
@@ -485,7 +491,8 @@ async fn find_address(
         Ok(addresses) => addresses,
         Err(e) => {
             state.update(|scan| scan.log(Probe::Name, None, String::new(), Outcome::Failed, rtt, e.clone()));
-            return Err(("The name can't be looked up", format!("{}: {e}", request.target)));
+            let text = if e.contains(&request.target) { e } else { format!("{}: {e}", request.target) };
+            return Err(("The name can't be looked up", text));
         }
     };
     let list = addresses.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", ");

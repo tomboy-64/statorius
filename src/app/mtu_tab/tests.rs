@@ -74,6 +74,7 @@ fn a_scan_is_started_shown_and_stopped() {
     assert!(matches!(screen.mtu_scans.try_recv(), Ok(MtuCommand::Stop)));
 
     scan.ping.too_big = Some(1421);
+    (scan.baseline.sent, scan.baseline.mean, scan.baseline.deviation) = (10, 0.000_074, 0.000_012);
     scan.icmp.silent = true;
     scan.end = Some((End::Finished, std::time::Duration::from_secs(3)));
     let entry = LogEntry {
@@ -88,7 +89,8 @@ fn a_scan_is_started_shown_and_stopped() {
     scan.log.push(entry);
     screen.app.mtu.state.set(scan.clone());
     screen.draw();
-    for text in ["MSS 1380", "Finished in 3.0 s", "Black hole above 1420 bytes", "no answer 3 times"] {
+    for text in ["MSS 1380", "Finished in 3.0 s", "74.0µs ± 12.0µs", "Black hole above 1420 bytes", "no answer 3 times"]
+    {
         assert!(screen.shows(text), "{text}: {:?}", screen.texts());
     }
     assert!(screen.texts().contains(&("too big".to_owned(), AMBER)));
